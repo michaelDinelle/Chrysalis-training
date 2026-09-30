@@ -38,6 +38,10 @@ class Config:
     engram_heads: int = 8        # hash heads per n-gram order
     engram_layers: tuple = (1,)  # blocks that get an Engram sublayer (early placement wins in the paper)
     tokenizer: str = "tokenizer/tokenizer.json"  # for Engram's canonical token ids
+    moe_experts: int = 0         # routed experts per MoE layer; 0 = dense MLP everywhere
+    moe_topk: int = 3            # routed experts per token (+ the shared expert: compute matches the dense MLP)
+    moe_shared: int = 1          # shared experts, always active
+    moe_dense_layers: int = 1    # the first layers stay dense (DeepSeek, Kimi, MiniMax)
 
 
 RUNGS = {  # RECIPE.md size ladder: (d, layers, d_ff)
@@ -277,13 +281,78 @@ class Engram(nn.Module):
         return F.silu(conv) + vt
 
 
+class MoE(nn.Module):
+    """Fine-grained MoE: sqrt(softplus) router scores (DeepSeek V4), top-k of E routed experts plus shared experts,
+    no token dropping. A sigmoid router saturates to ties at 1.0 that no balancing bias can split (measured).
+
+    Expert width is d_ff / (topk + shared), so active compute equals the dense MLP. Balancing is auxiliary-loss-free:
+    a selection bias picks experts but never weights them. It is set by Kimi K3's Quantile Balancing, an exact dual
+    step on the balanced-assignment problem (research/01): with alpha_t the (k+1)-th largest biased score of token t,
+    b_j = -quantile_{1-k/E}(s_tj - alpha_t) over the batch's tokens, then mean-centred; so each expert would have taken
+    exactly k/E of this batch. The step is iterated 8 times per batch, since each step moves every alpha_t.
+    DeepSeek's sign-step (gamma 1e-3) left 5x imbalance after 30 steps here.
+    Experts run as padded cuBLAS batched GEMMs: torch._grouped_mm has only a slow fallback on sm_120 (7 TFLOPS).
+    """
+
+    def __init__(self, c):
+        super().__init__()
+        self.E, self.k, self.clamp = c.moe_experts, c.moe_topk, c.clamp
+        f = c.d_ff // (c.moe_topk + c.moe_shared)
+        self.router = nn.Linear(c.d, self.E, bias=False)  # AdamW: Muon destabilized the router in Qwen's runs
+        self.register_buffer("bias", torch.zeros(self.E))
+        self.register_buffer("load", torch.zeros(self.E))
+        bound = 1 / math.sqrt(c.d)
+        self.w_gate = nn.Parameter(torch.empty(self.E, f, c.d).uniform_(-bound, bound))
+        self.w_up = nn.Parameter(torch.empty(self.E, f, c.d).uniform_(-bound, bound))
+        self.w_down = nn.Parameter(torch.zeros(self.E, c.d, f))
+        shared = Config(**{**c.__dict__, "d_ff": f * c.moe_shared})
+        self.shared = MLP(shared)
+
+    def forward(self, x):
+        n, d = x.shape
+        scores = torch.sqrt(F.softplus(self.router(x).float()))  # DeepSeek V4: unbounded, so no ties at saturation
+        idx = (scores + self.bias).topk(self.k, dim=-1).indices
+        w = scores.gather(1, idx)
+        w = w / w.sum(-1, keepdim=True)
+        e = idx.flatten()
+        order = torch.argsort(e, stable=True)
+        e_sorted, tok = e[order], order // self.k
+        counts = torch.bincount(e, minlength=self.E)
+        if self.training:
+            self.load += counts
+            with torch.no_grad():  # Quantile Balancing for the next batch, iterated: each step moves every alpha_t
+                b = self.bias.clone()
+                for _ in range(8):  # measured: extreme imbalance 3.15 -> 1.02 max/mean within 2 batches
+                    alpha = (scores + b).topk(self.k + 1, dim=-1).values[:, -1:]
+                    b = -torch.quantile(scores - alpha, 1 - self.k / self.E, dim=0)
+                    b = b - b.mean()
+                self.bias.copy_(b)  # used from the next micro-batch on; the bias is not a trained parameter
+        start = counts.cumsum(0) - counts
+        slot = torch.arange(e.numel(), device=x.device) - start[e_sorted]
+        buf = x.new_zeros(self.E, int(counts.max()), d)
+        buf[e_sorted, slot] = x[tok]
+        g = torch.bmm(buf, self.w_gate.mT).clamp(max=self.clamp)
+        u = torch.bmm(buf, self.w_up.mT).clamp(-self.clamp, self.clamp)
+        out = torch.bmm(F.silu(g) * u, self.w_down.mT)
+        y = torch.zeros(n, d, device=x.device, dtype=torch.float32)
+        y.index_add_(0, tok, out[e_sorted, slot].float() * w.flatten()[order, None])
+        return y.to(x.dtype) + self.shared(x)
+
+    @torch.no_grad()
+    def balance(self):
+        """Max load / mean load since the last call (1.0 = perfectly balanced); resets the counter."""
+        load = self.load / self.load.sum().clamp_min(1)
+        self.load.zero_()
+        return (load.max() / load.mean().clamp_min(1e-9)).item()
+
+
 class Block(nn.Module):
-    def __init__(self, c, full, engram=False):
+    def __init__(self, c, full, engram=False, moe=False):
         super().__init__()
         norm = (lambda: GatedNorm(c.d, c.d // 8)) if c.gated_norm else (lambda: RMSNorm(c.d))
         self.n1, self.n2 = norm(), norm()
         self.mix = Attention(c) if full else LinearAttention(c)
-        self.mlp = MLP(c)
+        self.mlp = MoE(c) if moe else MLP(c)
         self.engram = Engram(c) if engram else None
         self.attnres = c.residual == "attnres"
         if self.attnres:
@@ -312,7 +381,8 @@ class Model(nn.Module):
         self.c = c
         self.embed = nn.Embedding(c.vocab, c.d)
         self.blocks = nn.ModuleList(Block(c, full=i % c.attn_every == c.attn_every - 1,
-                                          engram=c.engram_rows > 0 and i in c.engram_layers) for i in range(c.layers))
+                                          engram=c.engram_rows > 0 and i in c.engram_layers,
+                                          moe=c.moe_experts > 0 and i >= c.moe_dense_layers) for i in range(c.layers))
         self.per_block = max(1, c.layers // c.attnres_blocks)  # layers per AttnRes block
         self.final_res = DepthAttn(c.d) if c.residual == "attnres" else None
         self.norm = RMSNorm(c.d)
@@ -338,9 +408,16 @@ class Model(nn.Module):
         return self.c.softcap * torch.tanh(logits / self.c.softcap)
 
 
-def matmul_params(model):
-    """Parameters that cost FLOPs per token (everything but the embedding lookup)."""
-    return sum(p.numel() for n, p in model.named_parameters() if not n.startswith("embed") and "engram.table" not in n)
+def matmul_params(model, blocks_only=False):
+    """Parameters that cost FLOPs per token: no embedding or Engram lookups, and routed experts count only for the
+    top-k share that each token actually runs. blocks_only drops the LM head (the ladder's non-embedding count)."""
+    total = 0
+    for n, p in model.named_parameters():
+        if n.startswith("embed") or "engram.table" in n or (blocks_only and not n.startswith("blocks")):
+            continue
+        share = model.c.moe_topk / model.c.moe_experts if n.split(".")[-1] in ("w_gate", "w_up", "w_down") else 1
+        total += p.numel() * share
+    return int(total)
 
 
 def flops_per_token(model, seq_len):
@@ -361,6 +438,7 @@ def to_fp8(model):
     before = [p for p in model.parameters()]
     convert_to_float8_training(model, config=Float8LinearConfig.from_recipe_name("tensorwise"),
                                module_filter_fn=lambda m, fqn: isinstance(m, nn.Linear) and fqn != "head"
+                               and not fqn.endswith("router")
                                and min(m.in_features, m.out_features) >= 256
                                and m.in_features % 16 == 0 and m.out_features % 16 == 0)
     after = {id(p) for p in model.parameters()}

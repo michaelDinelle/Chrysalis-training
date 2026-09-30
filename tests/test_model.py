@@ -4,6 +4,7 @@ import sys
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from chrysalis.data import BOS, Loader  # noqa: E402
@@ -19,26 +20,81 @@ def seq_of(lengths):
 
 
 def test_no_cross_document_leakage():
-    """Two documents packed into one stream give the same logits as each run alone."""
+    """Exact information-flow test: backprop from document B's logits; the gradient reaching document A's inputs
+    must be exactly zero. (Comparing outputs is not exact with MoE: bf16 noise from a different batch shape can flip a
+    top-k expert choice without any information crossing the boundary.)"""
     tok = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tokenizer/tokenizer.json")
-    for linear, extra in (("gdn", {}), ("kda", {}),
-                          ("gdn", dict(residual="attnres", attnres_blocks=2, engram_rows=1009, engram_layers=(0, 2)))):
+    for name, linear, extra in (("gdn", "gdn", {}), ("kda", "kda", {}),
+                                ("gdn+attnres+engram+moe", "gdn", dict(residual="attnres", attnres_blocks=2, engram_rows=1009,
+                                                                       engram_layers=(0, 2), moe_experts=8))):
         torch.manual_seed(0)
         m = Model(Config(vocab=512, d=256, layers=4, d_ff=512, attn_every=2, linear=linear, tokenizer=tok, **extra)).cuda()
         for p in m.parameters():  # zero-init output projections would hide leakage
             p.data.normal_(0, 0.05)
         a, b = torch.randint(1, 512, (300,), device="cuda"), torch.randint(1, 512, (200,), device="cuda")
+        grab = {}
+
+        def keep(mod, inp, out):
+            out.retain_grad()
+            grab["x"] = out
+
+        h = m.embed.register_forward_hook(keep)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            logits = m(torch.cat([a, b]), seq_of([300, 200]))
+        h.remove()
+        logits[300:].float().pow(2).sum().backward()
+        g = grab["x"].grad
+        assert g[300:].abs().sum() > 0, name
+        assert g[:300].abs().max().item() == 0.0, (name, g[:300].abs().max().item())
         with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
-            packed = m(torch.cat([a, b]), seq_of([300, 200]))
             alone = torch.cat([m(a, seq_of([300])), m(b, seq_of([200]))])
-            other = m(torch.cat([torch.randint(1, 512, (300,), device="cuda"), b]), seq_of([300, 200]))
-        err = ((packed - alone).norm() / alone.norm()).item()
-        assert err < 3e-2, (linear, err)
-        # Stronger: changing document a must leave document b's logits bitwise identical.
-        assert torch.equal(packed[300:], other[300:]), (linear, (packed[300:] - other[300:]).abs().max().item())
-        linear = linear + ("+attnres+engram" if extra else "")
-        print(f"ok  no leakage across documents ({linear}): packed vs alone rel.err {err:.1e} (bf16), "
-              f"doc b bitwise unchanged when doc a changes")
+        err = ((logits.detach() - alone).norm() / alone.norm()).item()
+        if "moe" not in name:
+            assert err < 3e-2, (name, err)
+        print(f"ok  no leakage across documents ({name}): gradient into doc A from doc B's logits is exactly 0; "
+              f"packed vs alone rel.err {err:.1e}")
+
+
+def test_moe_matches_naive():
+    """Batched, padded expert dispatch equals routing each token through its experts one at a time."""
+    from chrysalis.model import MoE
+    torch.manual_seed(0)
+    m = MoE(Config(d=256, d_ff=1024, moe_experts=8, moe_topk=3)).cuda()
+    m.w_down.data.normal_(0, 0.05)
+    m.bias.data.normal_(0, 0.1)  # selection bias must pick experts but not weight them
+    x = torch.randn(300, 256, device="cuda")
+    bias = m.bias.clone()  # a training forward updates the bias for the next batch
+    y = m(x)
+    scores = torch.sqrt(F.softplus(m.router(x)))
+    idx = (scores + bias).topk(3, -1).indices
+    ref = m.shared(x).clone()
+    for t in range(300):
+        w = scores[t, idx[t]] / scores[t, idx[t]].sum()
+        for j, e in enumerate(idx[t]):
+            h = F.silu((m.w_gate[e] @ x[t]).clamp(max=10)) * (m.w_up[e] @ x[t]).clamp(-10, 10)
+            ref[t] += w[j] * (m.w_down[e] @ h)
+    err = ((y - ref).norm() / ref.norm()).item()
+    assert err < 1e-4, err
+    assert m.load.sum().item() == 300 * 3
+    imb = m.balance()
+    assert m.load.sum().item() == 0 and imb >= 1.0
+    print(f"ok  MoE dispatch matches the per-token reference: rel.err {err:.1e}; balance() ran (max/mean load {imb:.2f})")
+
+
+def test_quantile_balancing():
+    """A router that strongly prefers some experts (strong enough to saturate a sigmoid) is balanced within a few batches."""
+    from chrysalis.model import MoE
+    torch.manual_seed(0)
+    m = MoE(Config(d=256, d_ff=1024, moe_experts=16, moe_topk=3)).cuda().train()
+    m.router.weight.data[:4] += 0.5  # experts 0-3 dominate without balancing
+    x = torch.randn(8192, 256, device="cuda")
+    loads = []
+    for _ in range(4):
+        with torch.no_grad():
+            m(x)
+        loads.append(m.balance())
+    assert loads[0] > 1.5 and loads[-1] < 1.1, loads
+    print(f"ok  Quantile Balancing: max/mean expert load {' -> '.join(f'{v:.2f}' for v in loads)}")
 
 
 def test_orthogonalize():
@@ -72,6 +128,8 @@ def test_loader(root="/root/data"):
 
 
 if __name__ == "__main__":
+    test_moe_matches_naive()
+    test_quantile_balancing()
     test_orthogonalize()
     test_param_groups()
     test_loader()
