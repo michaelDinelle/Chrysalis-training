@@ -62,7 +62,7 @@ lane_plain() {
   wait
 }
 
-echo "$(date +%H:%M:%S) start: training until $(date -d @$DEADLINE +%H:%M:%S), verdict by $(date -d @$((T0 + 900)) +%H:%M:%S)"
+echo "$(date +%H:%M:%S) start: training until $(date -d @$DEADLINE +%H:%M:%S), verdict by $(date -d @$((EVAL_END + 30)) +%H:%M:%S)"
 (lane_chrysalis > $R/lane-chrysalis.log 2>&1) &
 (lane_plain > $R/lane-plain.log 2>&1) &
 wait
