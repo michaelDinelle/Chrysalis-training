@@ -15,7 +15,7 @@ import time
 import torch
 
 from chrysalis.data import Loader
-from chrysalis.model import RUNGS, Config, Model, MoE, compile_blocks, flops_per_token, matmul_params, to_fp8
+from chrysalis.model import RUNGS, Model, MoE, compile_blocks, flops_per_token, make_config, matmul_params, to_fp8
 from chrysalis.optim import build, set_lr, wsd
 
 PEAK_BF16 = 209.5e12  # RTX 5090 dense BF16 spec
@@ -35,16 +35,9 @@ ap.add_argument("--warmup", type=int, default=100)
 ap.add_argument("--decay-frac", type=float, default=0.25)
 ap.add_argument("--clip", type=float, default=0.5)
 ap.add_argument("--ema", type=float, default=0.0, help="weight EMA over the decay phase (ablation; at rung A it scored worse than raw)")
-ap.add_argument("--linear", default="gdn", choices=["gdn", "kda"])
-ap.add_argument("--attn-every", type=int, default=4)
-ap.add_argument("--no-attn-gate", action="store_true")
-ap.add_argument("--no-sink", action="store_true")
-ap.add_argument("--no-gated-norm", action="store_true")
 ap.add_argument("--arch", default="chrysalis", choices=["chrysalis", "plain", "custom"],
-                help="chrysalis: the full stack; plain: a strong standard transformer; custom: only the flags below")
-ap.add_argument("--residual", default="prenorm", choices=["prenorm", "attnres"])
-ap.add_argument("--engram-rows", type=int, default=0, help="rows per Engram hash table (a prime, e.g. 262139); 0 = off")
-ap.add_argument("--moe-experts", type=int, default=0)
+                help="chrysalis: the full stack; plain: a strong standard transformer; custom: Config defaults")
+ap.add_argument("--set", default="", help="Config overrides, e.g. moe_experts=0,residual=prenorm,engram_layers=1/3")
 ap.add_argument("--compile", action="store_true", help="torch.compile each block (1.26x at rung C)")
 ap.add_argument("--fp8", action="store_true", help="FP8 hidden GEMMs via torchao (with --compile: 1.41x at rung C)")
 ap.add_argument("--eval-every", type=int, default=250)
@@ -53,18 +46,11 @@ ap.add_argument("--save-every", type=int, default=0)
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--max-steps", type=int, default=0, help="stop early (smoke tests); schedule still spans --tokens")
 args = ap.parse_args()
-if args.arch == "chrysalis":  # the chosen architecture (README / ROADMAP): every piece has a frontier-lab precedent
-    args.residual, args.engram_rows, args.moe_experts = "attnres", args.engram_rows or 262139, args.moe_experts or 32
-elif args.arch == "plain":  # full attention everywhere, pre-norm residual, dense MLP, no gates, sinks or memory
-    args.attn_every, args.no_attn_gate, args.no_sink, args.no_gated_norm = 1, True, True, True
 
 torch.manual_seed(args.seed)
 torch.backends.cuda.matmul.allow_tf32 = True
 os.makedirs(args.out, exist_ok=True)
-d, layers, d_ff = RUNGS[args.rung]
-cfg = Config(d=d, layers=layers, d_ff=d_ff, linear=args.linear, attn_every=args.attn_every,
-             attn_gate=not args.no_attn_gate, sink=not args.no_sink, gated_norm=not args.no_gated_norm,
-             residual=args.residual, engram_rows=args.engram_rows, moe_experts=args.moe_experts)
+cfg = make_config(args.rung, args.arch, args.set)
 model = Model(cfg).cuda()
 non_embed = matmul_params(model, blocks_only=True)  # active: routed experts count for their top-k share
 tokens = int(args.tokens or 20 * non_embed)
@@ -153,7 +139,7 @@ for step in range(start_step, steps):
     for o in opts:
         o.step()
     model.zero_grad(set_to_none=True)
-    moe_imbalance = max([m.balance() for m in model.modules() if isinstance(m, MoE)], default=1.0)
+    moe_imbalance = torch.stack([m.balance() for m in model.modules() if isinstance(m, MoE)] or [torch.ones(())]).max()
     if args.ema and step >= decay_start:
         if ema is None:
             ema = copy.deepcopy(model)
@@ -168,7 +154,7 @@ for step in range(start_step, steps):
         tps = tok_done / dt
         loss_v = total.item()
         emit(step=step, loss=loss_v, lr=frac * args.lr, gnorm=gnorm.item(), tok_s=round(tps), mfu=round(fpt * tps / PEAK_BF16, 3),
-             mem_gb=round(torch.cuda.max_memory_allocated() / 1e9, 1), moe_max_load=round(moe_imbalance, 2))
+             mem_gb=round(torch.cuda.max_memory_allocated() / 1e9, 1), moe_max_load=round(moe_imbalance.item(), 2))
         if not math.isfinite(loss_v):
             raise SystemExit("non-finite loss")
         t0, tok_done = time.time(), 0

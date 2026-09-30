@@ -5,6 +5,7 @@
 import argparse
 import os
 import sys
+import time
 from collections import defaultdict
 
 import torch
@@ -12,7 +13,7 @@ from torch.profiler import ProfilerActivity, profile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from chrysalis.data import Loader  # noqa: E402
-from chrysalis.model import RUNGS, Config, Model, compile_blocks, to_fp8  # noqa: E402
+from chrysalis.model import Model, compile_blocks, make_config, to_fp8  # noqa: E402
 from chrysalis.optim import build  # noqa: E402
 
 ap = argparse.ArgumentParser()
@@ -23,10 +24,11 @@ ap.add_argument("--data", default="/root/data")
 ap.add_argument("--fp8", action="store_true")
 ap.add_argument("--compile", action="store_true")
 ap.add_argument("--no-profile", action="store_true")
+ap.add_argument("--arch", default="chrysalis")
+ap.add_argument("--set", default="")
 args = ap.parse_args()
 
-d, layers, d_ff = RUNGS[args.rung]
-model = Model(Config(d=d, layers=layers, d_ff=d_ff)).cuda()
+model = Model(make_config(args.rung, args.arch, args.set)).cuda()
 muon, adamw = build(model, 0.01)
 if args.fp8:
     to_fp8(model)
@@ -54,26 +56,32 @@ for _ in range(5):  # compile Triton kernels / torch.compile graphs, warm caches
 torch.cuda.synchronize()
 
 timing = {}
-for name, fn in (("fwd+bwd (one micro-batch)", micro), ("optimizer step", opt)):
+for name, fn, reps in (("fwd+bwd (one micro-batch)", micro, 10), ("optimizer step", opt, 3)):
     s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
     s.record()
-    fn()
+    for _ in range(reps):
+        fn()
     e.record()
     torch.cuda.synchronize()
-    timing[name] = s.elapsed_time(e)
-print(f"rung {args.rung} fp8={args.fp8} compile={args.compile}: " + ", ".join(f"{k} {v:.1f} ms" for k, v in timing.items())
-      + f", peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB")
+    timing[name] = s.elapsed_time(e) / reps
+print(f"rung {args.rung} {args.arch} {args.set} fp8={args.fp8} compile={args.compile}: " + ", ".join(f"{k} {v:.1f} ms" for k, v in timing.items())
+      + f", peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB, "
+      + f"{args.micro_tokens / timing['fwd+bwd (one micro-batch)'] * 1e3:,.0f} tok/s before optimizer")
 if args.no_profile:
     raise SystemExit
 
+t_wall = time.time()
 with profile(activities=[ProfilerActivity.CUDA]) as prof:
     micro()
-    opt()
     torch.cuda.synchronize()
+t_wall = (time.time() - t_wall) * 1e3
 
 # Bucket kernels by what they are, so the answer is "which kernel to write", not a list of 300 names.
 buckets = defaultdict(float)
-rules = [("lm head + softcap + cross-entropy", ("cross_entropy", "log_softmax", "nll_loss", "tanh")),
+rules = [("K1 head + CE kernel", ("softcap_ce",)),
+         ("MoE dispatch/combine/sort/topk (index, scatter, gather, sort, topk, kthvalue)",
+          ("index", "scatter", "gather", "sort", "topk", "kthvalue", "radix", "bincount", "cumsum")),
+         ("lm head + softcap + cross-entropy", ("cross_entropy", "log_softmax", "nll_loss", "tanh")),
          ("FLA linear attention (Triton)", ("chunk", "recompute_w_u", "wy_", "solve_tril", "kkt", "causal_conv", "conv1d")),
          ("full attention (flash varlen)", ("flash", "fmha", "attn")),
          ("GEMM (cuBLAS)", ("gemm", "sm90_xmma", "sm120", "cutlass", "ampere", "nvjet")),
@@ -92,7 +100,9 @@ for ev in prof.key_averages():
             break
     else:
         buckets["other"] += t
-print(f"\nGPU time by category (one micro-batch + optimizer step, {total:.1f} ms of kernels):")
+print(f"\nOne micro-batch: {total:.1f} ms of GPU kernels in {t_wall:.1f} ms wall-clock under the profiler "
+      f"(GPU idle ~{max(0, 1 - total / t_wall):.0%}: launch overhead and host syncs)")
+print("GPU time by category:")
 for b, t in sorted(buckets.items(), key=lambda kv: -kv[1]):
     print(f"  {b:<36} {t:8.1f} ms  {100 * t / total:5.1f}%")
 print("\nTop kernels:")

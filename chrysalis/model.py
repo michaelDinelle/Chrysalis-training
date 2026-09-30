@@ -11,6 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.attention.varlen import AuxRequest, varlen_attn
 
+from kernels.grouped_gemm import grouped_linear, tile_map
 from kernels.linear_ce import linear_softcap_ce
 
 
@@ -48,6 +49,24 @@ RUNGS = {  # RECIPE.md size ladder: (d, layers, d_ff)
     "A": (512, 8, 1408), "B": (768, 12, 2048), "C": (1024, 16, 2816),
     "D": (1280, 20, 3456), "E": (1536, 24, 4096), "F": (2048, 24, 5504),
 }
+
+ARCHS = {  # presets; every chrysalis piece has a frontier-lab precedent (README / ROADMAP)
+    "chrysalis": dict(residual="attnres", engram_rows=262139, moe_experts=32),
+    "plain": dict(attn_every=1, attn_gate=False, sink=False, gated_norm=False),  # a strong standard transformer
+    "custom": {},
+}
+
+
+def make_config(rung, arch="chrysalis", overrides=""):
+    """Config for a ladder rung and preset, then "key=value,key=value" overrides of any Config field."""
+    d, layers, d_ff = RUNGS[rung]
+    c = dict(d=d, layers=layers, d_ff=d_ff, **ARCHS[arch])
+    fields = Config.__dataclass_fields__
+    for kv in filter(None, overrides.split(",")):
+        k, v = kv.split("=")
+        t = type(fields[k].default)
+        c[k] = (v.lower() in ("1", "true", "yes")) if t is bool else tuple(int(x) for x in v.split("/")) if t is tuple else t(v)
+    return Config(**c)
 
 
 @dataclass
@@ -289,9 +308,10 @@ class MoE(nn.Module):
     a selection bias picks experts but never weights them. It is set by Kimi K3's Quantile Balancing, an exact dual
     step on the balanced-assignment problem (research/01): with alpha_t the (k+1)-th largest biased score of token t,
     b_j = -quantile_{1-k/E}(s_tj - alpha_t) over the batch's tokens, then mean-centred; so each expert would have taken
-    exactly k/E of this batch. The step is iterated 8 times per batch, since each step moves every alpha_t.
+    exactly k/E of this batch. Each step moves every alpha_t, so it is iterated (warm-started, every micro-batch).
     DeepSeek's sign-step (gamma 1e-3) left 5x imbalance after 30 steps here.
-    Experts run as padded cuBLAS batched GEMMs: torch._grouped_mm has only a slow fallback on sm_120 (7 TFLOPS).
+    Experts run on K6, a Triton grouped GEMM: cuBLAS batched GEMM on sm_120 uses WMMA kernels (45-69 TFLOPS) and
+    needs padding; torch._grouped_mm on sm_120 is a 7 TFLOPS fallback.
     """
 
     def __init__(self, c):
@@ -314,36 +334,45 @@ class MoE(nn.Module):
         idx = (scores + self.bias).topk(self.k, dim=-1).indices
         w = scores.gather(1, idx)
         w = w / w.sum(-1, keepdim=True)
-        e = idx.flatten()
+        e = idx.flatten()  # assignment a = token * k + j
         order = torch.argsort(e, stable=True)
-        e_sorted, tok = e[order], order // self.k
         counts = torch.bincount(e, minlength=self.E)
         if self.training:
             self.load += counts
-            with torch.no_grad():  # Quantile Balancing for the next batch, iterated: each step moves every alpha_t
-                b = self.bias.clone()
-                for _ in range(8):  # measured: extreme imbalance 3.15 -> 1.02 max/mean within 2 batches
-                    alpha = (scores + b).topk(self.k + 1, dim=-1).values[:, -1:]
-                    b = -torch.quantile(scores - alpha, 1 - self.k / self.E, dim=0)
-                    b = b - b.mean()
-                self.bias.copy_(b)  # used from the next micro-batch on; the bias is not a trained parameter
-        start = counts.cumsum(0) - counts
-        slot = torch.arange(e.numel(), device=x.device) - start[e_sorted]
-        buf = x.new_zeros(self.E, int(counts.max()), d)
-        buf[e_sorted, slot] = x[tok]
-        g = torch.bmm(buf, self.w_gate.mT).clamp(max=self.clamp)
-        u = torch.bmm(buf, self.w_up.mT).clamp(-self.clamp, self.clamp)
-        out = torch.bmm(F.silu(g) * u, self.w_down.mT)
-        y = torch.zeros(n, d, device=x.device, dtype=torch.float32)
-        y.index_add_(0, tok, out[e_sorted, slot].float() * w.flatten()[order, None])
+            self._rebalance(scores)
+        # K6 grouped GEMM over expert-sorted rows: no padding, no zero-fill, no host sync (kernels/grouped_gemm.py).
+        offs = F.pad(counts.cumsum(0), (1, 0)).to(torch.int32)
+        tiles = tile_map(counts, n * self.k)
+        bf = torch.bfloat16
+        xs = x.to(bf).unsqueeze(1).expand(n, self.k, d).reshape(n * self.k, d)[order]  # unique indices: deterministic
+        f = self.w_gate.shape[1]
+        g, u = grouped_linear(xs, torch.cat([self.w_gate, self.w_up], 1), offs, tiles).split(f, dim=-1)
+        h = (F.silu(g.clamp(max=self.clamp)) * u.clamp(-self.clamp, self.clamp)).to(bf)
+        out = grouped_linear(h, self.w_down, offs, tiles)
+        per_assignment = torch.empty_like(out)
+        per_assignment[order] = out
+        y = (per_assignment.view(n, self.k, d).float() * w[..., None]).sum(1)
         return y.to(x.dtype) + self.shared(x)
 
     @torch.no_grad()
+    def _rebalance(self, scores, iters=4, stride=4):
+        """Quantile Balancing, warm-started from the current bias: 4 dual steps per micro-batch on every 4th token.
+        kthvalue is a selection, not a sort (measured 2.5x faster than torch.quantile)."""
+        s = scores[::stride]
+        kth = int((1 - self.k / self.E) * (s.shape[0] - 1)) + 1
+        b = self.bias.clone()
+        for _ in range(iters):
+            alpha = (s + b).topk(self.k + 1, dim=-1).values[:, -1:]
+            b = -torch.kthvalue(s - alpha, kth, dim=0).values
+            b = b - b.mean()
+        self.bias.copy_(b)  # used from the next micro-batch on; the bias is not a trained parameter
+
+    @torch.no_grad()
     def balance(self):
-        """Max load / mean load since the last call (1.0 = perfectly balanced); resets the counter."""
+        """Max load / mean load since the last call (1.0 = perfectly balanced), as a tensor (no host sync); resets."""
         load = self.load / self.load.sum().clamp_min(1)
         self.load.zero_()
-        return (load.max() / load.mean().clamp_min(1e-9)).item()
+        return load.max() / load.mean().clamp_min(1e-9)
 
 
 class Block(nn.Module):
