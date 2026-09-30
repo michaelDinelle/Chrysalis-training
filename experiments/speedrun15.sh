@@ -10,16 +10,17 @@
 set -euo pipefail
 source "$(dirname "$0")/speedrun.sh"
 R=runs/speedrun15
-declare -A STEPS=([384]=72 [512]=160)  # 1.8 and 1.6 tokens per plain non-embedding parameter, 262k tokens a step
-declare -A WARM=([384]=6 [512]=12)
+SIZES=${SIZES:-"384 512"}  # SIZES=640 adds the third size to the same run directory and report
+declare -A STEPS=([384]=72 [512]=160 [640]=304)  # 1.8, 1.6, 1.6 tokens per plain non-embedding parameter, 262k a step
+declare -A WARM=([384]=6 [512]=12 [640]=24)
 PER_TASK=40  # CORE examples per task for answer loss (paired across the two architectures)
 T0=$(date +%s)
-DEADLINE=$(( T0 + 690 ))   # training ends by 11:30
-EVAL_END=$(( T0 + 855 ))   # answer loss by 14:15, report after
+DEADLINE=$(( T0 + ${TRAIN_SECONDS:-690} ))            # training ends by 11:30
+EVAL_END=$(( DEADLINE + ${EVAL_SECONDS:-165} ))       # answer loss by 14:15, report after
 if [ "${1:-}" = "--preflight" ]; then
   R=runs/preflight
-  STEPS=([384]=8 [512]=8)
-  WARM=([384]=1 [512]=1)
+  STEPS=([384]=8 [512]=8 [640]=8)
+  WARM=([384]=1 [512]=1 [640]=1)
   PER_TASK=12  # 10-shot tasks need 11+ examples to draw shots from
   rm -rf $R
 fi
@@ -40,20 +41,24 @@ answers() {  # CORE answer loss for a finished run, cut at EVAL_END
 }
 
 lane_chrysalis() {
-  run 384-chrysalis-lr0.008 chrysalis 384 0.008
-  answers 384-chrysalis-lr0.008 &  # scored while the 512x8 model trains
-  run 512-chrysalis-lr0.008 chrysalis 512 0.008
-  answers 512-chrysalis-lr0.008
+  local w
+  for w in $SIZES; do
+    run $w-chrysalis-lr0.008 chrysalis $w 0.008
+    answers $w-chrysalis-lr0.008 &  # scored while the next size trains
+  done
   wait
 }
 
 lane_plain() {
-  local lr
-  for lr in 0.008 0.004 0.016; do run 384-plain-lr$lr plain 384 $lr; done
-  lr=$(python experiments/speedrun15_report.py best $R/384-plain-lr)
-  answers 384-plain-lr$lr &
-  run 512-plain-lr$lr plain 512 $lr
-  answers 512-plain-lr$lr
+  local lr w
+  if [[ " $SIZES " == *" 384 "* ]]; then
+    for lr in 0.008 0.004 0.016; do run 384-plain-lr$lr plain 384 $lr; done
+  fi
+  lr=$(python experiments/speedrun15_report.py best $R/384-plain-lr)  # the bracket's winner, from this or an earlier run
+  for w in $SIZES; do
+    [ $w = 384 ] || run $w-plain-lr$lr plain $w $lr
+    answers $w-plain-lr$lr &
+  done
   wait
 }
 

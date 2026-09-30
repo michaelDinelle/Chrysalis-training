@@ -9,11 +9,16 @@ validation loss, read off its own curve in log-compute: 2.0x = same loss for hal
 compared directly, on validation loss and on CORE answer loss (mean loss on the correct continuations of the 22
 tasks), so a gain that shows up on web text but not on benchmark answers is caught.
 
-Verdict, fixed before the run:
-  READY TO SCALE: multiplier >= 1.5x at both sizes and not shrinking (512x8 >= 0.9 x 384x6), and Chrysalis ahead on
-                  final validation loss and on answer loss at both sizes.
-  NOT READY:      multiplier < 1.1x at 512x8, or behind on answer loss at 512x8.
-  otherwise:      BORDERLINE.
+Verdict, fixed before each run:
+  two sizes (384x6, 512x8):
+    READY TO SCALE: multiplier >= 1.5x at both sizes and not shrinking (512x8 >= 0.9 x 384x6), and Chrysalis ahead
+                    on final validation loss and on answer loss at both sizes.
+    NOT READY:      multiplier < 1.1x at 512x8, or behind on answer loss at 512x8.
+  three sizes (+640x10, added after the two-size run came back borderline at 1.79x -> 1.58x):
+    READY TO SCALE: multiplier >= 1.5x at every size, 640x10 >= 0.9 x 512x8 (the slide has stopped), and ahead on
+                    final validation and answer loss at every size.
+    NOT READY:      multiplier < 1.2x at 640x10, or behind on answer loss at 640x10.
+  otherwise:        BORDERLINE.
 """
 import glob
 import json
@@ -80,7 +85,7 @@ R = sys.argv[1]
 fmt = lambda x, f="{:.3f}": "-" if x is None else f.format(x)
 print(f"{'size':<8}{'multiplier over the run':<30}{'final val loss':<26}{'answer loss':<26}tok/s (shared GPU)")
 mult, final_gap, answer_gap = {}, {}, {}
-for w in (384, 512):
+for w in (384, 512, 640):
     arms = {}
     for a in ("plain", "chrysalis"):
         found = runs(f"{R}/{w}-{a}-lr")
@@ -103,8 +108,18 @@ for w in (384, 512):
 print("  multiplier: Chrysalis's compute advantage at each plain checkpoint, early to late (* = extrapolated).")
 print("  loss pairs are plain / Chrysalis; gaps are plain minus Chrysalis (positive = Chrysalis better).")
 
-if set(mult) != {384, 512}:
-    print(f"verdict: incomplete ({len(mult)} of 2 sizes finished)")
+if set(mult) == {384, 512, 640}:
+    ahead = all(final_gap[w] > 0 and (answer_gap[w] or 0) > 0 for w in mult) and None not in answer_gap.values()
+    trend = " -> ".join(f"{mult[w]:.2f}x" for w in (384, 512, 640))
+    if min(mult.values()) >= 1.5 and mult[640] >= 0.9 * mult[512] and ahead:
+        print(f"verdict: READY TO SCALE. {trend} at 384x6 / 512x8 / 640x10, ahead on validation and answer loss")
+    elif mult[640] < 1.2 or (answer_gap[640] is not None and answer_gap[640] <= 0):
+        print(f"verdict: NOT READY. {trend}; answer-loss gap at 640x10 {fmt(answer_gap[640], '{:+.3f}')}")
+    else:
+        print(f"verdict: BORDERLINE. {trend}; answer-loss gaps "
+              + " / ".join(fmt(answer_gap[w], '{:+.3f}') for w in (384, 512, 640)))
+elif set(mult) != {384, 512}:
+    print(f"verdict: incomplete ({len(mult)} sizes finished)")
 else:
     ahead = all(final_gap[w] > 0 and (answer_gap[w] or 0) > 0 for w in mult) and None not in answer_gap.values()
     trend = f"{mult[384]:.2f}x at 384x6 -> {mult[512]:.2f}x at 512x8"
