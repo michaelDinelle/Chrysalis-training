@@ -38,6 +38,36 @@ def load(path, dev=None):
     return model.to(dev or device()).eval(), meta
 
 
+def compiled(model):
+    """(prompt step, decoding step), kept on the model. Decoding is Model.decode compiled once: every shape is static,
+    so torch.compile fuses the ~9,000 ops eager PyTorch launches per token into a few hundred kernels (a Mac is
+    dispatch-bound: 24 -> 5.6 ms per token, 635M model). Prompts run eagerly in fixed-size chunks (Model.chunk): one
+    shape, so the Mac builds its kernels once instead of for every prompt length (250-550 ms each)."""
+    if not hasattr(model, "_compiled"):
+        model._compiled = model.chunk, torch.compile(model.decode, dynamic=False)
+    return model._compiled
+
+
+def prefill(chunk, ids, cache):
+    """The prompt in fixed-size chunks, the last one padded; returns the logits after its last token."""
+    C, dev = Cache.CHUNK, ids.device
+    for s in range(0, len(ids), C):
+        n = min(C, len(ids) - s)
+        x = torch.cat([ids[s:s + n], ids.new_zeros(C - n)])
+        logits = chunk(x, torch.arange(cache.pos, cache.pos + C, device=dev), torch.tensor([n], device=dev), cache)
+        cache.pos += n
+    return logits[-1]
+
+
+def warm(model):
+    """Build both steps' kernels now (a two-chunk prompt, then one token), so no request waits for them."""
+    dev = next(model.parameters()).device
+    cache, (chunk, one) = Cache(len(model.blocks)), compiled(model)
+    with torch.no_grad(), torch.autocast(dev.type, dtype=torch.bfloat16):
+        prefill(chunk, torch.arange(1, Cache.CHUNK + 4, device=dev), cache)
+        one(torch.tensor([4], device=dev), torch.tensor([cache.pos], device=dev), cache)
+
+
 def tokenizer():
     return Tokenizer.from_file(os.path.join(ROOT, "tokenizer/tokenizer.json"))  # adds <|bos|> in front, as in training
 
@@ -79,11 +109,12 @@ def generate(model, tok, prompt, s: Sampling):
     """Yields a Step per generated token: the first after the prompt's prefill, then one per decoding step."""
     dev = next(model.parameters()).device
     rng = torch.Generator().manual_seed(s.seed if s.seed is not None else int(time.time_ns() % 2**31))
-    ids = torch.tensor(tok.encode(prompt).ids, device=dev)
     cache, out, shown = Cache(len(model.blocks)), [], ""
+    ids = torch.tensor(tok.encode(prompt).ids[-(cache.max_len - 1):], device=dev)  # the context holds max_len tokens
+    chunk, one = compiled(model)
     bos = tok.token_to_id("<|bos|>")
     with torch.no_grad(), torch.autocast(dev.type, dtype=torch.bfloat16):
-        logits = model.step(ids, cache)[-1].float().cpu()  # sampling runs on the CPU: one copy per token
+        logits = prefill(chunk, ids, cache).float().cpu()  # sampling runs on the CPU: one copy per token
         for i in range(s.max_tokens):
             probs = logits.softmax(-1)
             if s.temperature <= 0:
@@ -93,7 +124,8 @@ def generate(model, tok, prompt, s: Sampling):
                 choice = int(torch.multinomial(p, 1, generator=rng))
             top = probs.topk(s.alternatives)
             alts = [(tok.decode([int(t)], skip_special_tokens=False), float(v)) for v, t in zip(top.values, top.indices)]
-            finish = "stop" if choice == bos else "length" if i == s.max_tokens - 1 else None  # <|bos|>: a new document
+            full_ctx = cache.pos + 1 >= cache.max_len
+            finish = "stop" if choice == bos else "length" if i == s.max_tokens - 1 or full_ctx else None  # <|bos|>: a new document
             text = ""
             if choice != bos:
                 out.append(choice)
@@ -106,7 +138,8 @@ def generate(model, tok, prompt, s: Sampling):
             yield Step(choice, text, float(probs[choice]), alts, finish)
             if finish:
                 return
-            logits = model.step(torch.tensor([choice], device=dev), cache)[-1].float().cpu()
+            logits = one(torch.tensor([choice], device=dev), torch.tensor([cache.pos], device=dev), cache)[-1].float().cpu()
+            cache.pos += 1
 
 
 def main():

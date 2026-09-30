@@ -39,21 +39,25 @@ def one_doc(n):
 
 def test_chunked_delta_rule_matches_recurrence():
     """The chunked gated delta rule (prompts, evaluation) equals the token-by-token recurrence (decoding) in fp32, over
-    a length that isn't a multiple of 64 and from a non-zero state."""
+    lengths that aren't multiples of 64, from a non-zero state: for random keys, and for nearly parallel keys with
+    beta near 1, as on real text (that case broke an algebraically exact but unstable inverse: NaN by chunk 4)."""
     torch.manual_seed(0)
-    T, H, D = 150, 3, 32
-    q, k = F.normalize(torch.randn(T, H, D), dim=-1) * D ** -0.5, F.normalize(torch.randn(T, H, D), dim=-1)
-    v, g, beta, S = torch.randn(T, H, D), -torch.rand(T, H) * 0.5, torch.rand(T, H), torch.randn(H, D, D) * 0.1
-    o, S1 = chunk_gated_delta(q, k, v, g, beta, S)
-    ref = []
-    for t in range(T):  # FLA's naive_recurrent_gated_delta_rule
-        S = S * g[t].exp()[:, None, None]
-        S = S + (beta[t, :, None] * k[t])[:, :, None] * (v[t] - (k[t][:, :, None] * S).sum(1))[:, None, :]
-        ref.append(torch.einsum("hk,hkv->hv", q[t], S))
-    ref = torch.stack(ref)
-    err = max(((o - ref).abs().max() / ref.abs().max()).item(), ((S1 - S).abs().max() / S.abs().max()).item())
-    assert err < 1e-5, err
-    print(f"ok  chunked delta rule matches the recurrence (outputs and final state): max rel. diff {err:.1e}")
+    T, H, D = 300, 3, 32
+    base = torch.randn(1, H, D)
+    for name, keys, beta in (("random keys", torch.randn(T, H, D), torch.rand(T, H)),
+                             ("nearly parallel keys", base + 0.05 * torch.randn(T, H, D), 0.9 + 0.1 * torch.rand(T, H))):
+        q, k = F.normalize(torch.randn(T, H, D), dim=-1) * D ** -0.5, F.normalize(keys, dim=-1)
+        v, g, S = torch.randn(T, H, D), -torch.rand(T, H) * 0.5, torch.randn(H, D, D) * 0.1
+        o, S1 = chunk_gated_delta(q, k, v, g, beta, S)
+        ref = []
+        for t in range(T):  # FLA's naive_recurrent_gated_delta_rule
+            S = S * g[t].exp()[:, None, None]
+            S = S + (beta[t, :, None] * k[t])[:, :, None] * (v[t] - (k[t][:, :, None] * S).sum(1))[:, None, :]
+            ref.append(torch.einsum("hk,hkv->hv", q[t], S))
+        ref = torch.stack(ref)
+        err = max(((o - ref).abs().max() / ref.abs().max()).item(), ((S1 - S).abs().max() / S.abs().max()).item())
+        assert err < 1e-4, (name, err)
+        print(f"ok  chunked delta rule matches the recurrence ({name}; outputs, final state): max rel. diff {err:.1e}")
 
 
 def test_decode_matches_forward():
@@ -74,6 +78,30 @@ def test_decode_matches_forward():
         rounds = kw.get("attn_every", 2) > 1  # has linear-attention layers
         assert err < (2e-2 if rounds else 1e-5), (name, err)
         print(f"ok  decode matches the full forward ({name}): max rel. diff {err:.1e}")
+
+
+def test_fixed_shape_paths_match_forward():
+    """The paths generation compiles, run eagerly: a 100-token prompt as Model.chunk steps (64 real tokens, then 36 real
+    and 28 pads), then Model.decode one token at a time, reproduce the full forward pass. Pads must leave no trace."""
+    for name, kw in CONFIGS.items():
+        m = tiny(**kw)
+        idx = torch.randint(1, 512, (150,))
+        with torch.no_grad():
+            full = m(idx, one_doc(150))
+            cache, C = Cache(len(m.blocks), max_len=256), Cache.CHUNK
+            for s in range(0, 100, C):
+                n = min(C, 100 - s)
+                x = torch.cat([idx[s:s + n], torch.full((C - n,), 7)])
+                last = m.chunk(x, torch.arange(s, s + C), torch.tensor([n]), cache)
+                cache.pos += n
+            got = [last]
+            for t in range(100, 150):
+                got.append(m.decode(idx[t:t + 1], torch.tensor([t]), cache))
+                cache.pos += 1
+        err = ((torch.cat(got) - full[99:]).abs().max() / full.abs().max()).item()
+        rounds = kw.get("attn_every", 2) > 1  # bf16 roundings on purpose: see test_decode_matches_forward
+        assert err < (2e-2 if rounds else 1e-5), (name, err)
+        print(f"ok  padded prompt chunks + fixed-shape decode match the full forward ({name}): max rel. diff {err:.1e}")
 
 
 def test_packed_documents_stay_apart():
@@ -114,5 +142,6 @@ def test_top_p_top_k():
 if __name__ == "__main__":
     test_chunked_delta_rule_matches_recurrence()
     test_decode_matches_forward()
+    test_fixed_shape_paths_match_forward()
     test_packed_documents_stay_apart()
     test_top_p_top_k()

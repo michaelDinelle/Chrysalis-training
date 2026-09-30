@@ -97,6 +97,7 @@ class Seq:
     pos: torch.Tensor   # [N] position within its segment
     max_len: int
     cu_cpu: torch.Tensor | None = None  # cu64 on the host: FLA then builds its chunk indices without a device sync
+    valid: torch.Tensor | None = None  # decoding a padded prompt chunk (Model.chunk): which tokens are real
 
 
 class Proj(nn.Linear):
@@ -170,10 +171,15 @@ class Attention(nn.Module):
         if cache is None and x.is_cuda:
             y, lse = varlen_attn(q, k, v, seq.cu32, seq.cu32, seq.max_len, seq.max_len, window_size=(-1, 0),
                                  enable_gqa=True, return_aux=AuxRequest(lse=True))
-        elif cache is not None:  # decoding: attend over every key this sequence has produced
-            k = cache["k"] = torch.cat([cache["k"], k]) if "k" in cache else k
-            v = cache["v"] = torch.cat([cache["v"], v]) if "v" in cache else v
-            y, lse = self._attend(q, k, v, seq.pos, torch.arange(k.shape[0], device=k.device))
+        elif cache is not None:  # decoding: keys and values in fixed-size buffers (static shapes compile); slots past
+            if "k" not in cache:  # the current position are masked by position
+                cache["k"] = k.new_zeros(cache["cap"], self.kvh, self.hd)
+                cache["v"] = v.new_zeros(cache["cap"], self.kvh, self.hd)
+                cache["kpos"] = torch.arange(cache["cap"], device=k.device)
+            cache["k"].index_copy_(0, seq.pos, k)
+            cache["v"].index_copy_(0, seq.pos, v)
+            nk = seq.max_len  # keys that can exist: the sequence so far (eager), or the whole buffer (compiled steps)
+            y, lse = self._attend(q, cache["k"][:nk], cache["v"][:nk], seq.pos, cache["kpos"][:nk])
         else:  # no flash attention here (a Mac): one document at a time
             cu = seq.cu64.tolist()
             parts = [self._attend(q[s:e], k[s:e], v[s:e], seq.pos[s:e], seq.pos[s:e]) for s, e in zip(cu, cu[1:])]
@@ -209,9 +215,12 @@ def chunk_gated_delta(q, k, v, g, beta, S, chunk=64):
     q, k = q.view(H, n, chunk, D), k.view(H, n, chunk, D)
     g = g.view(H, n, chunk).cumsum(-1)
     decay = (g[..., :, None] - g[..., None, :]).tril().exp().tril()  # [H, n, c, c]
+    # A = (I + tril(beta k k^T * decay, -1))^-1 by a triangular solve: forward substitution, stable. (Its finite
+    # Neumann product (I - L)(I + L^2)(I + L^4)... is exact on paper but cancels catastrophically in fp32 on real text,
+    # where consecutive keys are nearly parallel: NaN by the 4th chunk.)
     eye = torch.eye(chunk, device=q.device).expand(H, n, chunk, chunk)
     A = torch.linalg.solve_triangular(eye + ((kb @ k.transpose(-1, -2)) * decay).tril(-1), eye, upper=False,
-                                      unitriangular=True)  # (I + tril(beta k k^T * decay, -1))^-1
+                                      unitriangular=True)
     u, w = A @ v, A @ (kb * g.exp()[..., None])
     o = torch.empty_like(u)
     for i in range(n):
@@ -298,14 +307,19 @@ class LinearAttention(nn.Module):
         else:
             z = self.a(x).float().view(n, self.h, self.hd) + self.dt_bias.view(self.h, self.hd)
             decay = (-5.0 * torch.sigmoid(self.A_log.exp()[:, None] * z)).to(bf).float()  # [n, H, D]
+        if seq.valid is not None:  # a padded prompt chunk: pad tokens neither decay nor update the state
+            beta, decay = beta * seq.valid[:, None], decay * seq.valid[:, None, None]
         cu = [0, n] if cache is not None else seq.cu64.tolist()
         outs = []
         for s, e in zip(cu, cu[1:]):
             st = cache if cache is not None else {}
             window = torch.cat([st.get("conv", u.new_zeros(K - 1, u.shape[1])), u[s:e]])  # zeros before a document
-            st["conv"] = window[-(K - 1):]
-            with torch.autocast(x.device.type, enabled=False):  # fp32 weights and sums, bf16 out, as FLA's kernel
-                y = F.silu(F.conv1d(window.float().T[None], self.conv.weight.float(), groups=window.shape[1])[0].T).to(bf)
+            real = e - s if seq.valid is None else seq.valid.sum()  # the window to keep ends at the last real token
+            st["conv"] = window.index_select(0, real + torch.arange(K - 1, device=x.device))
+            # the depthwise causal convolution as K shifted multiply-adds: fp32 weights and sums, bf16 out, as FLA's
+            # kernel (and no convolution op, which torch.compile + autocast on MPS mis-types)
+            w = self.conv.weight.float()[:, 0]  # [C, K]
+            y = F.silu(sum(window[j:j + e - s].float() * w[:, j] for j in range(K))).to(bf)
             q, k, v = y.view(e - s, 3, self.h, self.hd).unbind(1)
             q = F.normalize(q.float(), dim=-1).to(bf).float() * self.hd ** -0.5
             k, v = F.normalize(k.float(), dim=-1).to(bf).float(), v.to(bf).float()
@@ -406,9 +420,11 @@ class Engram(nn.Module):
     def forward(self, h, idx, seq, cache=None):
         """cache (decoding): this sequence's last tokens and convolution inputs, which new n-grams and taps reach."""
         tok, pos, past = self.canon[idx], seq.pos, 0
-        if cache:
-            past = cache["tok"].shape[0]
-            tok, pos = torch.cat([cache["tok"], tok]), torch.cat([cache["pos"], pos])
+        back, taps = max(self.orders) - 1, 3 * self.dilation
+        if cache is not None:  # fixed-size history (static shapes compile); rows before the sequence start are never
+            if not cache:  # read, as shift() masks any tap that reaches back past position 0
+                cache.update(tok=tok.new_full((back,), self.pad), pos=pos.new_full((back,), -1))
+            past, tok, pos = back, torch.cat([cache["tok"], tok]), torch.cat([cache["pos"], pos])
         z = []
         for oi, n in enumerate(self.orders):
             hk = torch.zeros(tok.shape[0], self.heads, dtype=torch.int64, device=idx.device)
@@ -421,11 +437,12 @@ class Engram(nn.Module):
         vt = alpha.to(v.dtype) * v
         u, upos, upast = self.vn(vt), seq.pos, 0
         if cache is not None:
-            if "u" in cache:
-                upast = cache["u"].shape[0]
-                u, upos = torch.cat([cache["u"], u]), torch.cat([cache["upos"], upos])
-            back, taps = max(self.orders) - 1, 3 * self.dilation
-            cache.update(tok=tok[-back:], pos=pos[-back:], u=u[-taps:], upos=upos[-taps:])
+            if "u" not in cache:
+                cache.update(u=u.new_zeros(taps, u.shape[1]), upos=upos.new_full((taps,), -1))
+            upast, u, upos = taps, torch.cat([cache["u"], u]), torch.cat([cache["upos"], upos])
+            real = idx.shape[0] if seq.valid is None else seq.valid.sum()  # windows end at the last real token
+            rows = lambda x, n: x.index_select(0, real + torch.arange(n, device=x.device))  # noqa: E731
+            cache.update(tok=rows(tok, back), pos=rows(pos, back), u=rows(u, taps), upos=rows(upos, taps))
         conv = sum(self.conv[j].to(u.dtype) * shift(u, j * self.dilation, upos) for j in range(4))[upast:]
         return F.silu(conv) + vt
 
@@ -521,14 +538,22 @@ class MoE(nn.Module):
         return y.to(x.dtype) + self.shared(x)
 
     def _experts_portable(self, x, idx, w):
-        """The routed experts in plain PyTorch: the kernels' bf16 matmuls, fp32 mixing. A few tokens (decoding) gather
-        their experts' weights, with no host sync; more (a prompt, an evaluation) go one active expert at a time."""
+        """The routed experts in plain PyTorch: the kernels' bf16 matmuls, fp32 mixing. Decoding gathers the chosen
+        experts' weights; a prompt runs every expert densely; an evaluation pack goes one active expert at a time."""
         xb, bf = x.to(torch.bfloat16), torch.bfloat16
         if idx.numel() <= 64:
             g, u = torch.einsum("nd,nkfd->nkf", xb, self.wb_gu[idx]).split(self.f, dim=-1)
             h = (F.silu(g.clamp(max=self.clamp)) * u.clamp(-self.clamp, self.clamp)).to(bf)
             return (torch.einsum("nkf,nkdf->nkd", h, self.wb_down[idx]).float() * w[..., None]).sum(1).to(x.dtype)
-        y = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
+        n = x.shape[0]
+        if n <= 2048:  # a prompt: every expert on every token as two large matmuls, the unchosen ones weighted 0.
+            # ~E/k times the expert FLOPs, but no host sync and no per-expert launches
+            g, u = (xb @ self.wb_gu.view(-1, x.shape[1]).T).view(n, self.E, 2 * self.f).split(self.f, dim=-1)
+            h = (F.silu(g.clamp(max=self.clamp)) * u.clamp(-self.clamp, self.clamp)).to(bf)  # [n, E, f]
+            out = torch.bmm(h.transpose(0, 1), self.wb_down.transpose(1, 2))  # [E, n, d]
+            weight = torch.zeros(n, self.E, device=x.device).scatter(1, idx, w)  # [n, E]
+            return (out.float() * weight.T[..., None]).sum(0).to(x.dtype)
+        y = torch.zeros(x.shape, dtype=torch.float32, device=x.device)  # an evaluation pack: one expert at a time
         for e in idx.unique().tolist():
             rows, slot = (idx == e).nonzero(as_tuple=True)
             g, u = (xb[rows] @ self.wb_gu[e].T).split(self.f, dim=-1)
@@ -616,8 +641,13 @@ class Cache:
     the linear-attention layers' delta-rule state and convolution window, Engram's recent tokens), so a new token
     costs one step instead of a pass over the whole context. Model.step fills it."""
 
-    def __init__(self, layers):
-        self.pos, self.blocks = 0, [{} for _ in range(layers)]
+    CHUNK = 64  # prompt tokens per compiled prefill step (Model.chunk)
+
+    def __init__(self, layers, max_len=4096):
+        """max_len: the longest sequence it can hold (4096 = the training context). The attention layers' key and value
+        buffers have a chunk more, for the pads of a prompt's last chunk."""
+        self.pos, self.max_len, self.slots = 0, max_len, max_len + self.CHUNK
+        self.blocks = [{"mix": {"cap": self.slots}} for _ in range(layers)]
 
 
 class Model(nn.Module):
@@ -650,9 +680,23 @@ class Model(nn.Module):
         n = idx.shape[0]
         cu = torch.tensor([0, n], device=idx.device)
         pos = torch.arange(cache.pos, cache.pos + n, device=idx.device)
-        logits = self.logits(self.trunk(idx, Seq(cu.int(), cu, pos, n), cache))
+        logits = self.logits(self.trunk(idx, Seq(cu.int(), cu, pos, cache.pos + n), cache))
         cache.pos += n
         return logits
+
+    def decode(self, idx, pos, cache):
+        """Logits for one token (idx, pos: [1] tensors) with every shape fixed, for torch.compile. The caller advances
+        cache.pos."""
+        cu = torch.tensor([0, 1], device=idx.device)
+        return self.logits(self.trunk(idx, Seq(cu.int(), cu, pos, cache.slots), cache))
+
+    def chunk(self, idx, pos, n, cache):
+        """Logits after a prompt chunk of Cache.CHUNK tokens whose first n (a [1] tensor) are real and the rest pads (any
+        token): pads leave the state as it was. Fixed shapes, for torch.compile. The caller advances cache.pos by n."""
+        c = idx.shape[0]
+        cu = torch.tensor([0, c], device=idx.device)
+        seq = Seq(cu.int(), cu, pos, cache.slots, valid=torch.arange(c, device=idx.device) < n)
+        return self.logits(self.trunk(idx, seq, cache).index_select(0, n - 1))
 
     def logits(self, h):
         """Softcapped logits for final hidden states (any subset of rows, so evaluation can go in chunks)."""
@@ -661,8 +705,9 @@ class Model(nn.Module):
 
     def trunk(self, idx, seq, cache=None):
         """Final hidden states, after the last norm and before the LM head. cache: see Model.step."""
-        for m in self.moes:  # eager, before the compiled blocks: refresh bf16 expert weights after an optimizer step
-            m.sync()
+        if not torch.compiler.is_compiling():  # eager, before the compiled blocks: refresh bf16 expert weights after an
+            for m in self.moes:  # optimizer step. (A compiled decoding step skips it: the eager prompt pass synced them.)
+                m.sync()
         x = self.embed(idx)
         ck = self.c.recompute and self.training and torch.is_grad_enabled()
         run = (lambda b, *a: torch.utils.checkpoint.checkpoint(b, *a, use_reentrant=False)) if ck else (lambda b, *a: b(*a))

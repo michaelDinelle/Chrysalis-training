@@ -19,7 +19,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from chrysalis.generate import Sampling, device, generate, load, tokenizer
+from chrysalis.generate import Sampling, device, generate, load, tokenizer, warm
 
 
 ARCH = {"chrysalis": "Chrysalis", "plain": "Standard transformer", "custom": "Custom model"}
@@ -87,7 +87,9 @@ class Worker(threading.Thread):
                         raise StopIteration
                     if job["gen"] is None:
                         if job["model"] not in self.loaded:
-                            self.loaded[job["model"]] = load(self.models[job["model"]]["path"])[0]
+                            model = load(self.models[job["model"]]["path"])[0]
+                            warm(model)  # compile the decoding step before the first token
+                            self.loaded[job["model"]] = model
                         job["gen"] = generate(self.loaded[job["model"]], self.tok, job["prompt"], job["sampling"])
                     job["out"].put(next(job["gen"]))
                 except StopIteration:
