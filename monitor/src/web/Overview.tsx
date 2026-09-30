@@ -23,9 +23,11 @@ const refsFor = (best: number | null): Ref[] => {
   return [below, above].filter((r) => r != null).map(([label, y]) => ({ label, y }));
 };
 
-const BENCH: Record<string, { sub: (examples: number) => string; y: string; refs?: boolean }> = {
-  CORE: { sub: (n) => `22 tasks${n > 0 ? `, ${n} examples each` : ""} · higher is better`, y: "centered accuracy", refs: true },
-  "CORE answer loss": { sub: () => "on the correct answers · lower is better", y: "loss (nats per token)" },
+const BENCH: Record<string, { sub: (examples: number) => string; hint: string; y: string; core?: boolean }> = {
+  CORE: { sub: (n) => `22 tasks${n > 0 ? ` × ${n}` : ""}`, y: "centered accuracy", core: true,
+    hint: "DCLM's 22-task suite, scored as nanochat scores it; 0 = chance, 1 = perfect; higher is better" },
+  "CORE answer loss": { sub: () => "lower is better", y: "nats per token",
+    hint: "loss on the correct answers of the same 22 tasks; moves smoothly even while accuracy is near chance" },
 };
 
 export function Overview({ state, colors, view, setView, theme }: {
@@ -113,6 +115,8 @@ function Benchmarks({ state, colors, view, theme }: { state: State; colors: stri
   const evals = state.runs.flatMap((r) => r.evals);
   const keys = [...new Set(evals.flatMap((e) => Object.keys(e.bench)))];
   const cores = evals.map((e) => e.bench.CORE).filter((x): x is number => x != null);
+  const now = Math.max(...state.runs.map((r) => (view.x === "tokens" ? r.tokens : view.x === "step" ? r.step
+    : r.started ? (r.last - r.started) / 3600 : 0))); // the axis reaches the present, not just the last score
   const live = state.runs.map((r) => r.evaluating).find((e) => e != null);
   return (
     <>
@@ -122,9 +126,10 @@ function Benchmarks({ state, colors, view, theme }: { state: State; colors: stri
       {keys.length ? (
         <div className="grid">
           {keys.map((k) => (
-            <Chart key={k} title={k} sub={BENCH[k]?.sub(evals.at(-1)?.examples ?? -1)} series={evalSeries(state.runs, colors, k, view)}
-              xName={view.x} xLabel={xLabel(view)} yLabel={BENCH[k]?.y ?? k} xFmt={xFmt(view)} theme={theme} delta
-              refs={BENCH[k]?.refs ? refsFor(cores.length ? Math.max(...cores) : null) : []} />
+            <Chart key={k} title={k} sub={BENCH[k]?.sub(evals.at(-1)?.examples ?? -1)} hint={BENCH[k]?.hint}
+              series={evalSeries(state.runs, colors, k, view)} xName={view.x} xLabel={xLabel(view)} yLabel={BENCH[k]?.y ?? k}
+              xFmt={xFmt(view)} theme={theme} delta xMax={now} zero={BENCH[k]?.core}
+              refs={BENCH[k]?.core ? refsFor(cores.length ? Math.max(...cores) : null) : []} />
           ))}
         </div>
       ) : (

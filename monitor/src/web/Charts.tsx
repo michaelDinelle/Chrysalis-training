@@ -5,9 +5,10 @@ import { sourceColors } from "./Composition.tsx";
 import { ema, short } from "./format.ts";
 
 export type View = { x: "step" | "tokens" | "time"; log: boolean; smooth: number };
-export type Panel = { title: string; sub?: string; y: string; series: Series[]; clock?: boolean; tail?: boolean };
+/** y: the axis title with its unit. hint: the longer explanation, shown as the title's tooltip. */
+export type Panel = { title: string; sub?: string; hint?: string; y: string; series: Series[]; clock?: boolean; tail?: boolean };
 
-const LOSS = "loss (nats per token)";
+const LOSS = "nats per token";
 const CLOCK = "hours since start"; // GPU telemetry always runs on wall-clock time
 
 type Pt = { step: number; tokens: number | null; t: number | null };
@@ -27,7 +28,7 @@ function trainSeries(runs: Run[], colors: string[], key: keyof TrainPoint, view:
 
 const valSeries = (runs: Run[], colors: string[], view: View): Series[] => runs.map((r, i) => {
   const x = xOf(r, view), pts = r.val.filter((p) => x(p) != null);
-  return { label: r.title, x: pts.map((p) => x(p)!), y: pts.map((p) => p.mean ?? null), color: colors[i]! };
+  return { label: r.title, x: pts.map((p) => x(p)!), y: pts.map((p) => p.mean ?? null), color: colors[i]!, points: true };
 });
 
 /** Validation loss per data source; with several runs, each run gets its own dash pattern. */
@@ -43,10 +44,11 @@ export const evalSeries = (runs: Run[], colors: string[], key: string, view: Vie
   return { label: r.title, x: pts.map((p) => x(p)!), y: pts.map((p) => p.bench[key] ?? null), color: colors[i]!, points: true };
 });
 
-const gpuSeries = (s: State, fields: [keyof State["telemetry"][number], string][]): Series[] => {
+const gpuSeries = (s: State, fields: [keyof State["telemetry"][number], string][], scale = 1): Series[] => {
   const t0 = Math.min(...s.runs.map((r) => r.started ?? Infinity), s.telemetry[0]?.time ?? Infinity);
   return fields.map(([f, label], i) => ({ label, x: s.telemetry.map((p) => (p.time - t0) / 3600),
-    y: s.telemetry.map((p) => p[f] as number | null), color: i ? "#8a8a8a" : "#4f8ff7", dash: i ? [4, 4] : undefined }));
+    y: s.telemetry.map((p) => (p[f] == null ? null : (p[f] as number) * scale)), color: i ? "#8a8a8a" : "#4f8ff7",
+    dash: i ? [4, 4] : undefined }));
 };
 
 const live = (list: Panel[]) => list.filter((p) => p.series.some((x) => x.y.some((v) => v != null)));
@@ -54,13 +56,15 @@ const live = (list: Panel[]) => list.filter((p) => p.series.some((x) => x.y.some
 export function training(s: State, colors: string[], view: View): Panel[] {
   const runs = s.runs, clip = runs[0]?.args.clip;
   return live([
-    { title: "loss / train", y: LOSS, series: trainSeries(runs, colors, "loss", view, true), tail: true },
-    { title: "loss / validation", sub: "mean over sources", y: LOSS, series: valSeries(runs, colors, view), tail: true },
+    { title: "loss / train", y: LOSS, hint: "training loss per logging window; the faint line is unsmoothed",
+      series: trainSeries(runs, colors, "loss", view, true), tail: true },
+    { title: "loss / validation", y: LOSS, hint: "held-out loss, averaged over the data sources",
+      series: valSeries(runs, colors, view), tail: true },
     { title: "loss / validation by source", y: LOSS, series: sourceSeries(runs, view), tail: true },
     { title: "optim / learning rate", y: "learning rate", series: trainSeries(runs, colors, "lr", view) },
     { title: "optim / grad norm", sub: clip ? `before clipping at ${clip}` : undefined, y: "L2 norm",
       series: trainSeries(runs, colors, "gnorm", view, true), tail: true },
-    { title: "moe / max expert load", sub: "busiest expert's tokens ÷ the mean", y: "max ÷ mean",
+    { title: "moe / max expert load", y: "busiest ÷ mean", hint: "tokens routed to the busiest expert ÷ the mean, worst layer",
       series: trainSeries(runs, colors, "moe", view, true), tail: true },
   ]);
 }
@@ -68,13 +72,16 @@ export function training(s: State, colors: string[], view: View): Panel[] {
 export function hardware(s: State, colors: string[], view: View): Panel[] {
   const runs = s.runs;
   return live([
-    { title: "perf / tokens per second", y: "tokens per second", series: trainSeries(runs, colors, "tokS", view) },
-    { title: "perf / MFU", sub: "model FLOPs ÷ the bf16 peak", y: "fraction of peak", series: trainSeries(runs, colors, "mfu", view) },
-    { title: "gpu / utilization", y: "% of time busy", series: gpuSeries(s, [["util", "utilization"]]), clock: true },
-    { title: "gpu / power", sub: "draw and cap", y: "watts", series: gpuSeries(s, [["power", "power"], ["powerLimit", "cap"]]), clock: true },
-    { title: "gpu / SM clock", sub: "actual and maximum", y: "MHz", series: gpuSeries(s, [["smClock", "clock"], ["smClockMax", "max"]]), clock: true },
+    { title: "perf / tokens per second", y: "tokens / s", series: trainSeries(runs, colors, "tokS", view) },
+    { title: "perf / MFU", y: "fraction of peak", hint: "model FLOPs per second ÷ the GPU's dense bf16 peak",
+      series: trainSeries(runs, colors, "mfu", view) },
+    { title: "gpu / memory", y: "GiB", hint: "used by every process on the GPU (trainer and benchmark), and the total",
+      series: gpuSeries(s, [["memUsed", "used"], ["memTotal", "total"]], 1 / 1024), clock: true },
+    { title: "gpu / power", y: "watts", series: gpuSeries(s, [["power", "draw"], ["powerLimit", "cap"]]), clock: true },
+    { title: "gpu / SM clock", y: "MHz", series: gpuSeries(s, [["smClock", "clock"], ["smClockMax", "max"]]), clock: true },
     { title: "gpu / temperature", y: "°C", series: gpuSeries(s, [["temp", "temperature"]]), clock: true },
-    { title: "sys / peak GPU memory", sub: "allocated by the trainer", y: "GB", series: trainSeries(runs, colors, "mem", view) },
+    { title: "gpu / utilization", y: "% busy", hint: "share of time a kernel was running (nvidia-smi)",
+      series: gpuSeries(s, [["util", "utilization"]]), clock: true },
   ]);
 }
 
@@ -108,7 +115,7 @@ export function Grid({ list, view, theme }: { list: Panel[]; view: View; theme: 
   return (
     <div className="grid">
       {list.map((p) => (
-        <Chart key={p.title} title={p.title} sub={p.sub} series={p.series} theme={theme} log={view.log} tail={p.tail}
+        <Chart key={p.title} title={p.title} sub={p.sub} hint={p.hint} series={p.series} theme={theme} log={view.log} tail={p.tail}
           xName={p.clock ? "clock" : view.x} xLabel={p.clock ? CLOCK : xLabel(view)} yLabel={p.y}
           xFmt={p.clock ? (v) => `${short(v)}h` : xFmt(view)} />
       ))}
