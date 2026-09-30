@@ -17,11 +17,18 @@ if [ "${cuda_major:-0}" -lt 13 ]; then
   exit 1
 fi
 
-python3 -m pip install -q uv 2>/dev/null || python3 -m pip install -q --break-system-packages uv
-python3 -m uv venv -q --python 3.12 .venv
+# Vast's base images keep pip and uv in /venv/main, which non-interactive ssh doesn't activate.
+[ -f /venv/main/bin/activate ] && . /venv/main/bin/activate
+if command -v uv >/dev/null; then
+  uv=$(command -v uv)
+else
+  python3 -m pip install -q uv 2>/dev/null || python3 -m pip install -q --break-system-packages uv
+  uv="$(command -v python3) -m uv"  # absolute python, so it still resolves after the venv below is activated
+fi
+$uv venv -q --python 3.12 .venv
 . .venv/bin/activate
-python3 -m uv pip install -q torch==2.14.0 --index-url https://download.pytorch.org/whl/cu130
-python3 -m uv pip install -q fla-core==0.5.2 einops
+$uv pip install -q torch==2.14.0 --index-url https://download.pytorch.org/whl/cu130
+$uv pip install -q fla-core==0.5.2 einops
 python -c 'import torch, fla; print("torch", torch.__version__, "| cuda", torch.version.cuda, "| fla", fla.__version__, "|",
   torch.cuda.get_device_name(), "sm_%d%d" % torch.cuda.get_device_capability())' | tee "$out/env.txt"
 
