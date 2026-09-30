@@ -35,6 +35,20 @@ def finephrase_text(row):
     return None
 
 
+# Essential-Web v1.0 document types that are rarely worth learning from (labels from its eai_taxonomy).
+EW_SKIP_TYPES = {1, 5, 6, 11, 17, 19, 20, 21, 22, 24}  # about-org, comments, listings, legal, product, spam, data, support, truncated, reviews
+
+
+def ew_hq(row):
+    """Our own high-quality tier from Essential-Web's per-document labels: clean extraction, some reasoning, not
+    technically flawed, informative document type. Keeps ~15% of documents (measured on CC-MAIN-2024-38)."""
+    t = row["eai_taxonomy"]
+    c = lambda k: int(t[k]["primary"]["code"])
+    ok = (c("extraction_artifacts") == 0 and c("missing_content") == 0 and c("reasoning_depth") in (2, 3, 4)
+          and c("technical_correctness") not in (1, 2) and c("document_type_v2") not in EW_SKIP_TYPES)
+    return row["text"] if ok else None
+
+
 # name: (repo, file prefix, file suffix, columns to read, row -> text)
 SOURCES = {
     "dclm": ("mlfoundations/dclm-baseline-1.0", "global-shard_", ".jsonl.zst", None, lambda r: r["text"]),
@@ -42,6 +56,12 @@ SOURCES = {
     "finepdfs": ("HuggingFaceFW/finepdfs-edu", "data/eng_Latn/train/", ".parquet", ["text"], lambda r: r["text"]),
     "math": ("openbmb/UltraData-Math", "data/UltraData-Math-L3/", ".parquet", ["content"], lambda r: r["content"]),
     "code": ("openbmb/UltraData-Code", "data/UltraData-Code-L3/", ".parquet", ["full_content"], lambda r: r["full_content"]),
+    "ew_hq": ("EssentialAI/essential-web-v1.0", "data/crawl=", ".parquet", ["text", "eai_taxonomy"], ew_hq),
+    "ufw_qa": ("openbmb/Ultra-FineWeb-L3", "data/ultrafineweb_en_l3/qa/", ".parquet", ["content"], lambda r: r["content"]),
+    "ufw_style": ("openbmb/Ultra-FineWeb-L3", "data/ultrafineweb_en_l3/multi_style/", ".parquet", ["content"],
+                  lambda r: r["content"]),
+    "nemo_spec": ("nvidia/Nemotron-Pretraining-Specialized-v1.2", "Nemotron-Pretraining-", ".parquet", ["text"],
+                  lambda r: r["text"]),  # CC-BY, ungated
     # Nemotron-CC v2.1 (gated; NVIDIA Data Agreement: training OK, models ours, the data itself and our shards must
     # never be redistributed, so they stay on the training box). Needs `hf auth login` on the box.
     "nemo_hq": ("nvidia/Nemotron-CC-v2.1", "High-Quality/", ".parquet", ["text"], lambda r: r["text"]),
