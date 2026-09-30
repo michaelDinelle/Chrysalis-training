@@ -99,6 +99,7 @@ for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGUSR1):
 
 
 def emit(**rec):
+    rec["time"] = round(time.time(), 2)  # wall clock, for the dashboard (monitor/server.py) and incident timelines
     print(json.dumps(rec), flush=True)
     log.write(json.dumps(rec) + "\n")
     log.flush()

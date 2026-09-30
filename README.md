@@ -45,6 +45,21 @@ Every piece has a precedent in a September 2026 frontier model.
   - Non-finite gradient steps are skipped.
 - **Tests:** [tests/](tests/) checks zero cross-document gradient, kernels against fp32 references, MoE dispatch and balancing, and exact resume.
 
+## Monitoring
+
+A live dashboard, laid out like Xiaomi's public MiMo-V2.6 RL dashboard ([mimo.xiaomi.com/rl](https://mimo.xiaomi.com/rl/)):
+notices (trainer events, automatic alerts for loss spikes, slow throughput and skipped updates, and hand-written notes),
+a card per run with progress, ETA and GPU cost, charts with step / tokens / hours axes, log scale, smoothing and a
+comparison run, GPU telemetry (power, clock, temperature, utilization), the data mix with epochs per source, a live
+feed and benchmark results. [monitor/server.py](monitor/server.py) runs on the GPU box, reads the run logs and never
+touches training; it binds to localhost, so it is reached through an SSH tunnel:
+
+```bash
+monitor/open.sh PORT root@HOST    # then open http://localhost:8686
+```
+
+Hand-written notices go in `runs/<run>/notices.jsonl` as `{"time": <unix seconds>, "text": "..."}`.
+
 ## Decisions
 
 | Date | Decision | Why |
