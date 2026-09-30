@@ -31,7 +31,9 @@ A state-of-the-art small-scale LLM pretraining recipe built from the open labs' 
 
 ## Next steps
 
-1. First 5090 rental (~1 h, <$1): FP8 vs BF16 GEMM benchmark, FLA GDN/KDA gradient check on sm_120, and cuDNN vs FA2/FA4 attention.
+1. First 5090 rental (~20 min, <$0.50): FP8 vs BF16 GEMM benchmark, FLA GDN/KDA gradient check on sm_120, and SDPA attention backends.
+   - `python3 rental/find_offers.py --dc` lists hosts. Rent one in the Vast console with your SSH key added.
+   - `rental/remote.sh PORT USER@HOST` copies `bench/` over, runs [rental/bootstrap.sh](rental/bootstrap.sh) there, and pulls `results/` back.
 2. Tokenizer (65,536-token BPE) and uint16 token shards in object storage.
 3. A single-file trainer with every recipe component behind a flag, checked for correctness on Mac MPS.
 4. Rung A baseline, then the data-mixture search, then the ladder ablations.
