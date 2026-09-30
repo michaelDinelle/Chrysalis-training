@@ -42,8 +42,12 @@ EW_SKIP_TYPES = {1, 5, 6, 11, 17, 19, 20, 21, 22, 24}  # about-org, comments, li
 def ew_hq(row):
     """Our own high-quality tier from Essential-Web's per-document labels: clean extraction, some reasoning, not
     technically flawed, informative document type. Keeps ~15% of documents (measured on CC-MAIN-2024-38)."""
-    t = row["eai_taxonomy"]
-    c = lambda k: int(t[k]["primary"]["code"])
+    t = row["eai_taxonomy"] or {}
+
+    def c(k):  # a missing label counts as failing the filter
+        code = ((t.get(k) or {}).get("primary") or {}).get("code")
+        return int(code) if code is not None else -99
+
     ok = (c("extraction_artifacts") == 0 and c("missing_content") == 0 and c("reasoning_depth") in (2, 3, 4)
           and c("technical_correctness") not in (1, 2) and c("document_type_v2") not in EW_SKIP_TYPES)
     return row["text"] if ok else None
@@ -88,20 +92,26 @@ def texts(name, files):
     _, _, suffix, columns, extract = SOURCES[name]
     with ThreadPoolExecutor(1) as pool:
         nxt = pool.submit(fetch, name, files[0])
-        for i in range(len(files)):
-            path = nxt.result()
-            if i + 1 < len(files):
-                nxt = pool.submit(fetch, name, files[i + 1])
-            if suffix == ".parquet":
-                rows = (r for b in pq.ParquetFile(path).iter_batches(batch_size=1024, columns=columns) for r in b.to_pylist())
-            else:
-                fh = open(path, "rb")
-                rows = map(json.loads, io.TextIOWrapper(zstandard.ZstdDecompressor().stream_reader(fh), encoding="utf-8"))
-            for r in rows:
-                t = extract(r)
-                if t:
-                    yield t
-            os.remove(path)
+        path = None
+        try:
+            for i in range(len(files)):
+                path = nxt.result()
+                if i + 1 < len(files):
+                    nxt = pool.submit(fetch, name, files[i + 1])
+                if suffix == ".parquet":
+                    rows = (r for b in pq.ParquetFile(path).iter_batches(batch_size=1024, columns=columns) for r in b.to_pylist())
+                else:
+                    fh = open(path, "rb")
+                    rows = map(json.loads, io.TextIOWrapper(zstandard.ZstdDecompressor().stream_reader(fh), encoding="utf-8"))
+                for r in rows:
+                    t = extract(r)
+                    if t:
+                        yield t
+                os.remove(path)
+        finally:  # the consumer usually stops mid-file: delete the current and the prefetched file too
+            for p in (path, nxt.result() if not nxt.cancelled() else None):
+                if p and os.path.exists(p):
+                    os.remove(p)
 
 
 def train_tokenizer(sample_gb):
