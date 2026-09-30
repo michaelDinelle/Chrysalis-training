@@ -184,7 +184,9 @@ def main():
         docs = torch.tensor([0, 700, 1300, 2048], device="cuda")  # packed documents, as in training
         verdicts.append(compare(kind, 1, 2048, 8, 128, cu_seqlens=docs))
         verdicts.append(long_run(kind))
-    print("\nOVERALL:", "FAIL" if "FAIL" in verdicts else "WARN" if "WARN" in verdicts else "PASS")
+    # kda-kimi (FLA's in-kernel Kimi gate) is checked to track the upstream bug; the model never uses it (kda-kimi-pt).
+    used = [v for k, v in zip([k for k in args.kinds.split(",") for _ in range(4)], verdicts) if k != "kda-kimi"]
+    print("\nOVERALL (kernels the model uses):", "FAIL" if "FAIL" in used else "WARN" if "WARN" in used else "PASS")
 
 
 if __name__ == "__main__":
