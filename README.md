@@ -32,9 +32,10 @@ Every piece has a precedent in a September 2026 frontier model.
 
 ## Kernels and systems
 
-- **K1** ([kernels/linear_ce.py](kernels/linear_ce.py)): fused LM head + softcap + cross-entropy. Never materializes the logits.
-- **K6** ([kernels/grouped_gemm.py](kernels/grouped_gemm.py)): Triton grouped GEMM for MoE experts. No padding and no host sync.
-- **K7** ([kernels/depth_attn.py](kernels/depth_attn.py)): fused Attention Residuals. One pass over the earlier layers' outputs serves both of a block's queries; exact to 1e-6. It took Chrysalis from 80 to 71 ms per 16k-token micro-batch at 512×8.
+- **Fused LM head + loss** ([kernels/linear_ce.py](kernels/linear_ce.py)): head matmul, softcap and cross-entropy without materializing the logits; the head's weight gradient accumulates in fp32 inside the matmul.
+- **MoE grouped matmul** ([kernels/grouped_gemm.py](kernels/grouped_gemm.py)): every expert's matmul in one Triton launch, no padding and no host sync. FP8 (e4m3, tensorwise) or bf16. Large expert layers add their weight gradient into the stored fp32 gradient in place.
+- **Quantile Balancing** ([kernels/moe_balance.py](kernels/moe_balance.py)): the router's balancing step as two small kernels, bit-identical to the PyTorch version.
+- **Fused Attention Residuals** ([kernels/depth_attn.py](kernels/depth_attn.py)): one pass over the earlier layers' outputs serves both of a block's queries; exact to 1e-6. It took Chrysalis from 80 to 71 ms per 16k-token micro-batch at 512×8.
 - **FP8 GEMMs** via torchao, compiled blocks, and document-masked varlen attention everywhere.
 - **Harness** ([chrysalis/ckpt.py](chrysalis/ckpt.py), [train.py](train.py)):
   - Checkpoints in safetensors, written asynchronously and atomically.
@@ -52,7 +53,7 @@ Every piece has a precedent in a September 2026 frontier model.
 | 2026-09-29 | Develop on a rented RTX 5090 | ~20× the M4 Max for training; same CUDA stack as the clusters |
 | 2026-09-29 | Commercial-safe data only; no ClimbMix | ClimbMix is CC BY-NC ([research/07](research/07-data-and-license-decision.md)) |
 | 2026-09-30 | No Nemotron-CC (contact-info gate); Essential-Web HQ filter, Ultra-FineWeb-L3 and Nemotron-Specialized instead | Ungated, commercial-safe |
-| 2026-09-30 | Libraries first. Custom Triton kernels where the profiler shows a library falling short: K1, and K6, because cuBLAS batched GEMM on sm_120 only gets WMMA kernels | [research/06](research/06-rtx5090-kernels.md); bench/profile_step.py |
+| 2026-09-30 | Libraries first. Custom Triton kernels where the profiler shows a library falling short: the fused LM head + loss, and the MoE grouped matmul, because cuBLAS batched GEMM on sm_120 only gets WMMA kernels | [research/06](research/06-rtx5090-kernels.md); bench/profile_step.py |
 | 2026-09-30 | Chrysalis is ready to scale: it reaches a tuned plain transformer's loss with 1.79× / 1.58× / 1.73× less compute at 384×6 / 512×8 / 640×10, and its lead on benchmark answer loss grows with size (+0.08 / +0.20 / +0.57) | [results/2026-09-30_speedrun15](results/2026-09-30_speedrun15/report.txt), pre-registered rule in experiments/speedrun15_report.py |
 | 2026-09-30 | Learning rate calibrated once at rung A (0.008), then transferred via Muon's RMS-matched updates. No per-rung sweeps | [experiments/a_lr_sweep.sh](experiments/a_lr_sweep.sh) |
 

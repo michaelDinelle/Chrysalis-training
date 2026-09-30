@@ -13,7 +13,8 @@ import torch.utils.checkpoint
 from torch.nn.attention.varlen import AuxRequest, varlen_attn
 
 from kernels.depth_attn import depth_attn, merge
-from kernels.grouped_gemm import grouped_linear, tile_map
+from kernels.moe_balance import quantile_balance, reference as quantile_balance_reference
+from kernels.grouped_gemm import FP8, grouped_linear, grouped_linear_fp8, quantize_weight, tile_map
 from kernels.linear_ce import linear_softcap_ce
 
 
@@ -46,6 +47,7 @@ class Config:
     moe_shared: int = 1          # shared experts, always active
     moe_dense_layers: int = 1    # the first layers stay dense (DeepSeek, Kimi, MiniMax)
     moe_recompute: bool = False  # recompute the expert FFN in backward instead of storing it (memory for compute)
+    moe_fp8: bool = True         # with --fp8, expert matmuls in FP8 too from 1024 wide (results/2026-09-30_moe_fp8)
     recompute: bool = False      # activation checkpointing per block: store block inputs, recompute the rest in backward
 
 
@@ -344,6 +346,8 @@ class MoE(nn.Module):
         self.register_buffer("wb_gu", torch.empty(self.w_gu.shape, dtype=torch.bfloat16), persistent=False)
         self.register_buffer("wb_down", torch.empty(self.w_down.shape, dtype=torch.bfloat16), persistent=False)
         self._synced = None
+        self.fp8, self.fp8_ok = False, c.moe_fp8  # to_fp8() switches the expert matmuls to FP8 (kernels/grouped_gemm.py)
+        self.fuse_wgrad = self.w_gu.numel() + self.w_down.numel() >= 40e6  # see kernels/grouped_gemm._weight_grad
         shared = Config(**{**c.__dict__, "d_ff": f * c.moe_shared})
         self.shared = MLP(shared)
 
@@ -354,9 +358,25 @@ class MoE(nn.Module):
         compiled code sees buffers that never change identity. Writes through .data bypass the version counter."""
         key = tuple((w._version, w.data_ptr()) for w in (self.w_gu, self.w_down))
         if key != self._synced:
-            self.wb_gu.copy_(self.w_gu)
-            self.wb_down.copy_(self.w_down)
+            if self.fp8:
+                for name in ("gu", "down"):
+                    for buf, val in zip(("w8_", "w8t_", "amax_"), quantize_weight(getattr(self, "w_" + name))):
+                        getattr(self, buf + name).copy_(val)
+            else:
+                self.wb_gu.copy_(self.w_gu)
+                self.wb_down.copy_(self.w_down)
             self._synced = key
+
+    def use_fp8(self):
+        """Switch the expert matmuls to FP8: e4m3 weight caches (and their transposes) replace the bf16 ones."""
+        self.fp8, self._synced = True, None
+        for name in ("gu", "down"):
+            w = getattr(self, "w_" + name)
+            E, N, K = w.shape
+            self.register_buffer("w8_" + name, torch.empty(E, N, K, dtype=FP8, device=w.device), persistent=False)
+            self.register_buffer("w8t_" + name, torch.empty(E, K, N, dtype=FP8, device=w.device), persistent=False)
+            self.register_buffer("amax_" + name, torch.empty(E, device=w.device), persistent=False)
+            self.register_buffer("wb_" + name, torch.empty(0, device=w.device), persistent=False)
 
     def forward(self, x):
         if not torch.compiler.is_compiling():
@@ -385,22 +405,24 @@ class MoE(nn.Module):
 
     def _experts(self, xs, offs, tiles):
         """Routed experts on expert-sorted rows: gate and up as one grouped GEMM, then down."""
-        g, u = grouped_linear(xs, self.w_gu, offs, tiles, self.wb_gu).split(self.f, dim=-1)
+        if self.fp8:
+            gu = grouped_linear_fp8(xs, self.w_gu, self.w8_gu, self.w8t_gu, self.amax_gu, offs, tiles, self.fuse_wgrad)
+        else:
+            gu = grouped_linear(xs, self.w_gu, offs, tiles, self.wb_gu, self.fuse_wgrad)
+        g, u = gu.split(self.f, dim=-1)
         h = (F.silu(g.clamp(max=self.clamp)) * u.clamp(-self.clamp, self.clamp)).to(torch.bfloat16)
-        return grouped_linear(h, self.w_down, offs, tiles, self.wb_down)
+        if self.fp8:
+            return grouped_linear_fp8(h, self.w_down, self.w8_down, self.w8t_down, self.amax_down, offs, tiles,
+                                      self.fuse_wgrad)
+        return grouped_linear(h, self.w_down, offs, tiles, self.wb_down, self.fuse_wgrad)
 
     @torch.no_grad()
     def _rebalance(self, scores, iters=4, stride=4):
         """Quantile Balancing, warm-started from the current bias: 4 dual steps per micro-batch on every 4th token.
-        kthvalue is a selection, not a sort (measured 2.5x faster than torch.quantile). Returns the next bias."""
-        s = scores[::stride]
-        kth = int((1 - self.k / self.E) * (s.shape[0] - 1)) + 1
-        b = self.bias.clone()
-        for _ in range(iters):
-            alpha = (s + b).topk(self.k + 1, dim=-1).values[:, -1:]
-            b = -torch.kthvalue(s - alpha, kth, dim=0).values
-            b = b - b.mean()
-        return b
+        Two Triton kernels per step, exact (kernels/moe_balance.py). Returns the next bias."""
+        if scores.is_cuda:
+            return quantile_balance(scores, self.bias, self.k, iters, stride)
+        return quantile_balance_reference(scores, self.bias, self.k, iters, stride)
 
     @torch.no_grad()
     def commit(self):
@@ -525,6 +547,9 @@ def to_fp8(model):
                                and m.in_features % 16 == 0 and m.out_features % 16 == 0)
     after = {id(p) for p in model.parameters()}
     assert all(id(p) in after for p in before), "FP8 conversion replaced parameters; optimizers would go stale"
+    for m in model.modules():  # expert matmuls in FP8 from 1024 wide, where they pay (results/2026-09-30_moe_fp8)
+        if isinstance(m, MoE) and m.fp8_ok and m.w_gu.shape[2] >= 1024:
+            m.use_fp8()
     return model
 
 

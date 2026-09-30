@@ -24,7 +24,7 @@ def _block(D):
 
 
 @triton.jit
-def _fwd_kernel(PTRS, Q, OUT, LSE, N, D, eps, S: tl.constexpr, NQ: tl.constexpr,
+def _depth_attn_fwd_kernel(PTRS, Q, OUT, LSE, N, D, eps, S: tl.constexpr, NQ: tl.constexpr,
                 BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr):
     rows = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     cols = tl.arange(0, BLOCK_D)
@@ -64,7 +64,7 @@ def _fwd_kernel(PTRS, Q, OUT, LSE, N, D, eps, S: tl.constexpr, NQ: tl.constexpr,
 
 
 @triton.jit
-def _bwd_kernel(PTRS, GPTRS, Q, OUT, DOUT, LSE, DLSE, DQP, N, D, eps, S: tl.constexpr, NQ: tl.constexpr,
+def _depth_attn_bwd_kernel(PTRS, GPTRS, Q, OUT, DOUT, LSE, DLSE, DQP, N, D, eps, S: tl.constexpr, NQ: tl.constexpr,
                 BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr):
     """d logit_qj = a_qj (dout_q . src_j - dout_q . out_q + dlse_q); d src_j = sum_q a_qj dout_q + d logit_qj dlogit/dsrc."""
     pid = tl.program_id(0)
@@ -116,7 +116,7 @@ def _depth_attn(sources: list[torch.Tensor], qs: torch.Tensor, eps: float) -> tu
     out = torch.empty(NQ, N, D, device=qs.device, dtype=torch.float32)
     lse = torch.empty(NQ, N, device=qs.device, dtype=torch.float32)
     bn, bd = _block(D)
-    _fwd_kernel[(triton.cdiv(N, bn),)](_ptrs(sources, qs.device), qs, out, lse, N, D, eps,
+    _depth_attn_fwd_kernel[(triton.cdiv(N, bn),)](_ptrs(sources, qs.device), qs, out, lse, N, D, eps,
                                        S=len(sources), NQ=NQ, BLOCK_N=bn, BLOCK_D=bd, num_warps=8)
     return out, lse
 
@@ -136,7 +136,7 @@ def _depth_attn_bwd(sources: list[torch.Tensor], qs: torch.Tensor, out: torch.Te
     grid = triton.cdiv(N, bn)
     grads = [torch.empty_like(s) for s in sources]
     dq_part = torch.empty(grid, NQ, D, device=qs.device, dtype=torch.float32)
-    _bwd_kernel[(grid,)](_ptrs(sources, qs.device), _ptrs(grads, qs.device), qs, out, dout, lse, dlse, dq_part,
+    _depth_attn_bwd_kernel[(grid,)](_ptrs(sources, qs.device), _ptrs(grads, qs.device), qs, out, dout, lse, dlse, dq_part,
                          N, D, eps, S=len(sources), NQ=NQ, BLOCK_N=bn, BLOCK_D=bd, num_warps=8)
     return [dq_part.sum(0)] + grads
 

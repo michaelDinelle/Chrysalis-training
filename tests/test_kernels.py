@@ -9,8 +9,10 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bench"))
 from kernels.depth_attn import depth_attn, merge as depth_merge, reference as depth_reference  # noqa: E402
-from kernels.grouped_gemm import grouped_linear, reference as gmm_reference, tile_map  # noqa: E402
+from kernels.grouped_gemm import (grouped_linear, grouped_linear_fp8, quantize_weight,  # noqa: E402
+                                  reference as gmm_reference, tile_map)
 from kernels.linear_ce import linear_softcap_ce, reference  # noqa: E402
+from kernels.moe_balance import quantile_balance, reference as balance_reference  # noqa: E402
 from timing import timed  # noqa: E402
 
 
@@ -35,7 +37,7 @@ def test_linear_ce_numerics():
     assert gw.dtype == torch.float32
     with torch.no_grad():  # the eval path skips gradient work and must give the same loss
         assert abs(linear_softcap_ce(h, w, t, cap, chunk=1024).item() - loss.item()) < 1e-5
-    print("ok  K1 fused linear+softcap+CE vs fp32 reference: " + ", ".join(f"{k} {v:.1e}" for k, v in errs.items()))
+    print("ok  fused LM head + softcap + loss vs fp32 reference: " + ", ".join(f"{k} {v:.1e}" for k, v in errs.items()))
 
 
 def bench_linear_ce(n=16384, d=1024, V=65536, cap=15.0):
@@ -74,17 +76,63 @@ def test_grouped_gemm():
     tiles = tile_map(counts, M)
     x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     w = (torch.randn(E, N, K, device="cuda") / K**0.5).requires_grad_()
-    y = grouped_linear(x, w, offs, tiles)
-    gy = torch.randn_like(y)
-    gx, gw = torch.autograd.grad(y, (x, w), gy)
+    gy = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
+    for _ in range(2):  # the weight gradient accumulates in place across backward passes (micro-batches)
+        y = grouped_linear(x, w, offs, tiles, fuse=True)
+        y.backward(gy)
+    gx, gw = x.grad / 2, w.grad / 2
     x32, w32 = x.detach().float().requires_grad_(), w.detach().bfloat16().float().requires_grad_()
     ref = gmm_reference(x32, w32, offs)
     rx, rw = torch.autograd.grad(ref, (x32, w32), gy.float())
     errs = dict(y=rel(y, ref), dx=rel(gx, rx), dw=rel(gw, rw))
     assert all(e < 1e-2 for e in errs.values()), errs
     assert gw.dtype == torch.float32 and gw[1].abs().max() == 0  # the empty expert gets no gradient
-    print("ok  K6 grouped GEMM vs per-expert fp32 matmuls (uneven + empty experts): "
+    print("ok  MoE grouped matmul vs per-expert fp32 matmuls (uneven + empty experts, gradient accumulated twice): "
           + ", ".join(f"{k} {v:.1e}" for k, v in errs.items()))
+
+
+def test_grouped_gemm_fp8():
+    """FP8 expert matmuls (e4m3, tensorwise): forward, dX and accumulated dW against fp32, within FP8 precision."""
+    torch.manual_seed(0)
+    E, K, N = 8, 512, 352
+    counts = torch.tensor([700, 0, 129, 1, 1500, 64, 333, 900], device="cuda")
+    M = int(counts.sum())
+    offs = torch.nn.functional.pad(counts.cumsum(0), (1, 0)).to(torch.int32)
+    tiles = tile_map(counts, M)
+    x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w = (torch.randn(E, N, K, device="cuda") / K**0.5).requires_grad_()
+    gy = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
+    w8, w8t, amax = quantize_weight(w)
+    for _ in range(2):
+        y = grouped_linear_fp8(x, w, w8, w8t, amax, offs, tiles, fuse=True)
+        y.backward(gy)
+    gx_fused, gw_fused = x.grad.clone(), w.grad.clone()
+    x.grad, w.grad = None, None
+    for _ in range(2):  # unfused: autograd accumulates the returned gradient; must match the fused path
+        grouped_linear_fp8(x, w, w8, w8t, amax, offs, tiles).backward(gy)
+    assert torch.equal(x.grad, gx_fused) and rel(w.grad, gw_fused) < 1e-6
+    x32, w32 = x.detach().float().requires_grad_(), w.detach().float().requires_grad_()
+    ref = gmm_reference(x32, w32, offs)
+    rx, rw = torch.autograd.grad(ref, (x32, w32), gy.float())
+    errs = dict(y=rel(y, ref), dx=rel(x.grad / 2, rx), dw=rel(w.grad / 2, rw))
+    assert all(e < 6e-2 for e in errs.values()), errs
+    assert w.grad[1].abs().max() == 0
+    print("ok  FP8 MoE grouped matmul vs fp32 (e4m3 precision, gradient accumulated twice): "
+          + ", ".join(f"{k} {v:.1e}" for k, v in errs.items()))
+
+
+def test_quantile_balance():
+    """Quantile Balancing kernels vs the PyTorch top-k / k-th value version: same bias, including skewed routers."""
+    torch.manual_seed(0)
+    worst = 0.0
+    for E, k in ((32, 3), (16, 3), (8, 2)):
+        scores = torch.sqrt(torch.nn.functional.softplus(torch.randn(16384, E, device="cuda") * 2 + torch.arange(E, device="cuda") * 0.1))
+        bias = torch.randn(E, device="cuda") * 0.1
+        bias -= bias.mean()
+        got, want = quantile_balance(scores, bias, k), balance_reference(scores, bias, k)
+        worst = max(worst, (got - want).abs().max().item())
+    assert worst < 1e-5, worst
+    print(f"ok  Quantile Balancing kernels vs PyTorch reference (8-32 experts): max abs diff {worst:.1e}")
 
 
 def test_depth_attn():
@@ -108,7 +156,7 @@ def test_depth_attn():
     direct = depth_reference([*srcs, partial], qs[-1:])[0][0]
     errs["merge"] = rel(merged, direct)
     assert errs["merge"] < 1e-5, errs
-    print("ok  K7 depth attention vs fp32 reference (1-11 sources, 1-2 queries, D up to 640; merge exact): "
+    print("ok  fused Attention Residuals vs fp32 reference (1-11 sources, 1-2 queries, D up to 640; merge exact): "
           + ", ".join(f"{k} {v:.1e}" for k, v in errs.items()))
 
 
@@ -151,6 +199,8 @@ def bench_grouped_gemm(E=32, n=16384, k=3, d=512, f=352):
 
 
 if __name__ == "__main__":
+    test_quantile_balance()
+    test_grouped_gemm_fp8()
     test_depth_attn()
     bench_depth_attn()
     test_grouped_gemm()

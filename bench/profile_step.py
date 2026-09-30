@@ -94,8 +94,9 @@ t_wall = (time.time() - t_wall) * 1e3
 
 # Bucket kernels by what they are, so the answer is "which kernel to write", not a list of 300 names.
 buckets = defaultdict(float)
-rules = [("K1 head + CE kernel", ("softcap_ce",)),
-         ("K6 MoE expert GEMMs (Triton)", ("_gmm_kernel", "_wgrad_kernel")),
+rules = [("fused LM head + loss (Triton part)", ("softcap_ce",)),
+         ("MoE expert matmuls (Triton)", ("_gmm_kernel", "_wgrad_kernel", "_cast_kernel", "_amax_kernel")),
+         ("Attention Residuals (Triton)", ("depth_attn",)),
          ("MoE dispatch/combine/sort/topk (index, scatter, gather, sort, topk, kthvalue)",
           ("index", "scatter", "gather", "sort", "topk", "kthvalue", "radix", "bincount", "cumsum")),
          ("lm head + softcap + cross-entropy", ("cross_entropy", "log_softmax", "nll_loss", "tanh")),
