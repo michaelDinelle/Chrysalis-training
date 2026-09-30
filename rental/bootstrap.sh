@@ -28,7 +28,7 @@ fi
 $uv venv -q --python 3.12 .venv
 . .venv/bin/activate
 $uv pip install -q torch==2.14.0 --index-url https://download.pytorch.org/whl/cu130
-$uv pip install -q fla-core==0.5.2 einops
+$uv pip install -q fla-core==0.5.2 einops packaging numpy  # fla imports packaging but does not declare it
 python -c 'import torch, fla; print("torch", torch.__version__, "| cuda", torch.version.cuda, "| fla", fla.__version__, "|",
   torch.cuda.get_device_name(), "sm_%d%d" % torch.cuda.get_device_capability())' | tee "$out/env.txt"
 
