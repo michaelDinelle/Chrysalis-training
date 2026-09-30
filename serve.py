@@ -77,7 +77,17 @@ class Worker(threading.Thread):
         self.inbox.put(job)
         return job
 
+    def model(self, name):
+        if name not in self.loaded:
+            model = load(self.models[name]["path"])[0]
+            warm(model)  # compile the decoding step before the first token
+            self.loaded[name] = model
+        return self.loaded[name]
+
     def run(self):
+        newest = max(self.models.values(), key=lambda m: m["step"], default=None)
+        if newest:  # have the newest checkpoint loaded and compiled before anyone asks
+            self.model(newest["id"])
         while True:
             while not self.inbox.empty() or not self.active:
                 self.active.append(self.inbox.get())
@@ -86,11 +96,7 @@ class Worker(threading.Thread):
                     if job["cancelled"]:
                         raise StopIteration
                     if job["gen"] is None:
-                        if job["model"] not in self.loaded:
-                            model = load(self.models[job["model"]]["path"])[0]
-                            warm(model)  # compile the decoding step before the first token
-                            self.loaded[job["model"]] = model
-                        job["gen"] = generate(self.loaded[job["model"]], self.tok, job["prompt"], job["sampling"])
+                        job["gen"] = generate(self.model(job["model"]), self.tok, job["prompt"], job["sampling"])
                     job["out"].put(next(job["gen"]))
                 except StopIteration:
                     job["out"].put(None)
@@ -150,16 +156,25 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
-        text, tokens, first = [], [], None
+        text, tokens, first, done = [], [], None, False
         try:
-            while (step := job["out"].get()) is not None:
-                if isinstance(step, Exception):
-                    raise step
-                first = first or time.time() - t0
-                tokens.append(step)
-                text.append(step.text)
+            while not done:
+                batch = [job["out"].get()]  # then whatever else is already waiting: one write for several tokens
+                while not job["out"].empty():
+                    batch.append(job["out"].get())
+                for step in batch:
+                    if step is None:
+                        done = True
+                        break
+                    if isinstance(step, Exception):
+                        raise step
+                    first = first or time.time() - t0
+                    tokens.append(step)
+                    text.append(step.text)
+                    if stream:
+                        self.send_event(cid, created, model, [step] if want else [], step.text, step.finish, flush=False)
                 if stream:
-                    self.send_event(cid, created, model, [step] if want else [], step.text, step.finish)
+                    self.wfile.flush()
             n = len(tokens)
             usage = dict(prompt_tokens=len(self.worker.tok.encode(prompt).ids), completion_tokens=n,
                          total_tokens=len(self.worker.tok.encode(prompt).ids) + n)
@@ -188,14 +203,15 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.reply(500, {"error": message})
 
-    def send_event(self, cid, created, model, steps, text, finish):
+    def send_event(self, cid, created, model, steps, text, finish, flush=True):
         self.write_event({"id": cid, "object": "text_completion", "created": created, "model": model,
                           "choices": [{"index": 0, "text": text, "finish_reason": finish,
-                                       "logprobs": logprobs(steps) if steps else None}]})
+                                       "logprobs": logprobs(steps) if steps else None}]}, flush)
 
-    def write_event(self, body):
+    def write_event(self, body, flush=True):
         self.wfile.write(b"data: " + json.dumps(body).encode() + b"\n\n")
-        self.wfile.flush()
+        if flush:
+            self.wfile.flush()
 
 
 def logprobs(steps):
