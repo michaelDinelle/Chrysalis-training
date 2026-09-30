@@ -1,11 +1,12 @@
-// The overview, in the order of Xiaomi's public MiMo-V2.6 RL dashboard: notices, run cards, benchmarks, the key
-// training charts, then the batch composition.
+// The whole dashboard on one page, in the order of Xiaomi's public MiMo-V2.6 RL dashboard: notices, run cards,
+// benchmarks, training and hardware charts, the batch composition, then each run's setup.
 import { useState } from "react";
 import type { Run, State } from "../types.ts";
 import { Chart, type Ref } from "./Chart.tsx";
+import { Controls, evalSeries, Grid, hardware, training, type View, xFmt, xLabel } from "./Charts.tsx";
 import { Composition } from "./Composition.tsx";
 import { ago, dur, fmt, int, local } from "./format.ts";
-import { Controls, evalSeries, Grid, panels, type View, xFmt } from "./Metrics.tsx";
+import { Setup } from "./Setup.tsx";
 
 // CORE of the GPT-2 models (measured) and the GPT-3 models (estimated from the six tasks the GPT-3 paper shares with
 // CORE), from nanochat's miniseries v1: https://github.com/karpathy/nanochat/discussions/420
@@ -22,9 +23,9 @@ const refsFor = (best: number | null): Ref[] => {
   return [below, above].filter((r) => r != null).map(([label, y]) => ({ label, y }));
 };
 
-const BENCH: Record<string, { sub: (examples: number) => string; refs?: boolean }> = {
-  CORE: { sub: (n) => `22 tasks${n > 0 ? `, ${n} examples each` : ""} · centered accuracy`, refs: true },
-  "CORE answer loss": { sub: () => "loss on the correct answers · lower is better" },
+const BENCH: Record<string, { sub: (examples: number) => string; y: string; refs?: boolean }> = {
+  CORE: { sub: (n) => `22 tasks${n > 0 ? `, ${n} examples each` : ""} · higher is better`, y: "centered accuracy", refs: true },
+  "CORE answer loss": { sub: () => "on the correct answers · lower is better", y: "loss (nats per token)" },
 };
 
 export function Overview({ state, colors, view, setView, theme }: {
@@ -33,12 +34,15 @@ export function Overview({ state, colors, view, setView, theme }: {
   return (
     <>
       <Notices state={state} />
-      {state.runs.map((r, i) => <RunCard key={r.name} r={r} color={colors[i]!} now={state.now} />)}
+      {state.runs.map((r, i) => <RunCard key={r.name} r={r} color={state.runs.length > 1 ? colors[i]! : null} now={state.now} />)}
       <Benchmarks state={state} colors={colors} view={view} theme={theme} />
       <h2 className="section">training</h2>
       <Controls view={view} setView={setView} runs={state.runs} colors={colors} />
-      <Grid list={panels(state, colors, view, false)} view={view} theme={theme} />
+      <Grid list={training(state, colors, view)} view={view} theme={theme} />
+      <h2 className="section">throughput and hardware</h2>
+      <Grid list={hardware(state, colors, view)} view={view} theme={theme} />
       <Composition runs={state.runs} colors={colors} />
+      <Setup runs={state.runs} />
     </>
   );
 }
@@ -63,7 +67,8 @@ function Notices({ state }: { state: State }) {
   );
 }
 
-function RunCard({ r, color, now }: { r: Run; color: string; now: number }) {
+/** The dot shows the run's status; with several runs, a swatch in its chart colour tells the lines apart. */
+function RunCard({ r, color, now }: { r: Run; color: string | null; now: number }) {
   const v = r.val.at(-1)?.mean ?? null, prev = r.val.at(-2), v0 = prev?.mean ?? null;
   const e = r.evals.at(-1), core = e?.bench.CORE ?? null, core0 = r.evals.at(-2)?.bench.CORE ?? null;
   const running = r.status === "running" || r.status === "stalled";
@@ -71,7 +76,9 @@ function RunCard({ r, color, now }: { r: Run; color: string; now: number }) {
   return (
     <section className="card run">
       <div className="runhead">
-        <span className="runname"><span className="dot" style={{ background: color }} />{r.title}</span>
+        <span className="runname">
+          <span className={`dot ${r.status}`} title={r.status} />{color && <span className="swatch" style={{ background: color }} />}{r.title}
+        </span>
         <span className={`status ${r.status}`}>{r.status}</span>
         <span className="big">step {int(r.step)}<span className="muted"> / {int(r.steps)}</span></span>
         <span className="num">{dur(elapsed)}</span>
@@ -116,7 +123,7 @@ function Benchmarks({ state, colors, view, theme }: { state: State; colors: stri
         <div className="grid">
           {keys.map((k) => (
             <Chart key={k} title={k} sub={BENCH[k]?.sub(evals.at(-1)?.examples ?? -1)} series={evalSeries(state.runs, colors, k, view)}
-              xName={view.x} xFmt={xFmt(view)} theme={theme} delta
+              xName={view.x} xLabel={xLabel(view)} yLabel={BENCH[k]?.y ?? k} xFmt={xFmt(view)} theme={theme} delta
               refs={BENCH[k]?.refs ? refsFor(cores.length ? Math.max(...cores) : null) : []} />
           ))}
         </div>

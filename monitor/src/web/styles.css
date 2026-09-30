@@ -14,9 +14,8 @@ code { font-family: var(--mono); font-size: 12.5px; }
 
 header { position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--border);
   display: flex; align-items: center; gap: 24px; padding: 0 20px; min-height: 52px; flex-wrap: wrap; }
-nav button { background: none; border: 0; color: var(--muted); font: inherit; margin-right: 18px; padding: 15px 0;
-  border-bottom: 2px solid transparent; cursor: pointer; }
-nav button.on { color: var(--text); border-color: var(--text); }
+.brand { font-weight: 600; font-size: 14px; }
+.brand .muted { font-weight: 400; margin-left: 4px; }
 .hstat { margin-left: auto; display: flex; gap: 22px; align-items: center; }
 .hstat > div { text-align: right; }
 .lab { font-size: 10.5px; color: var(--muted); letter-spacing: 0.06em; text-transform: uppercase; }
@@ -26,6 +25,8 @@ button.theme { background: none; border: 0; color: var(--muted); font-size: 16px
 
 main { max-width: 1440px; margin: 0 auto; padding: 18px 16px; }
 footer { color: var(--faint); font-size: 12px; padding: 4px 16px 28px; max-width: 1440px; margin: 0 auto; }
+details.how { margin-top: 6px; } details.how summary { font-size: 12px; color: var(--faint); }
+details.how ul { margin: 6px 0 0; padding-left: 18px; color: var(--muted); line-height: 1.5; } details.how li { margin: 3px 0; }
 .muted { color: var(--muted); }
 .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px 16px; margin-bottom: 14px; overflow-x: auto; }
 .card h3 { margin: 0 0 6px; font-size: 13px; font-weight: 600; }
@@ -41,6 +42,10 @@ button.more:hover { color: var(--text); }
 
 .runhead { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
 .dot, .ldot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 7px; vertical-align: 1px; }
+.dot { width: 9px; height: 9px; margin-right: 9px; background: var(--faint); }
+.dot.running { background: var(--good); box-shadow: 0 0 0 3px color-mix(in srgb, var(--good) 25%, transparent); }
+.dot.stalled { background: var(--warn); } .dot.done { background: var(--note); }
+.swatch { width: 14px; height: 3px; border-radius: 2px; display: inline-block; margin-right: 8px; vertical-align: 3px; }
 .runname { font-family: var(--mono); font-size: 15px; font-weight: 600; }
 .status { color: var(--muted); font-size: 13px; } .status.stalled { color: var(--warn); }
 .big { font-family: var(--mono); font-size: 18px; font-weight: 600; }
@@ -84,15 +89,16 @@ pre { font-family: var(--mono); font-size: 12px; white-space: pre-wrap; color: v
 .split { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 12px; }
 .bars svg { display: block; }
 .bars .axis { fill: var(--muted); font: 10.5px var(--mono); }
+.bars .axislabel { fill: var(--muted); font: 11px -apple-system, BlinkMacSystemFont, sans-serif; }
 .bars .gridline { stroke: var(--border); }
 .bars .marker { stroke: var(--muted); stroke-dasharray: 3 3; }
 .bars .now { stroke: var(--text); fill: var(--text); }
 .mixtable td .ldot { width: 7px; height: 7px; }
 
-table.about th { text-align: left; width: 150px; padding-left: 0; vertical-align: top; border-bottom: 1px solid var(--border); }
-table.about td { white-space: normal; font-family: inherit; }
+dl.setup { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 420px), 1fr)); gap: 0 28px; margin: 0; }
+dl.setup > div { display: grid; grid-template-columns: 112px 1fr; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--border); font-size: 12.5px; }
+dl.setup dt { color: var(--muted); } dl.setup dd { margin: 0; }
 details { margin-top: 10px; } summary { cursor: pointer; font-size: 12.5px; }
-ul.how { margin: 4px 0 0; padding-left: 18px; color: var(--muted); font-size: 13px; } ul.how li { margin: 4px 0; }
 
 /* uPlot, themed */
 .uplot { font-family: var(--mono); }

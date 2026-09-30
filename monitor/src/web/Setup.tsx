@@ -1,6 +1,5 @@
-// The about tab: each run's setup in plain words (the raw configuration is folded away under it), and where the
-// page's numbers come from.
-import type { Run, State } from "../types.ts";
+// The setup section (each run's configuration in plain words) and the footer's note on where the numbers come from.
+import type { Run } from "../types.ts";
 import { fmt, int, pct } from "./format.ts";
 
 const sci = (x: number) => x.toExponential(2).replace("e+", "e");
@@ -48,37 +47,45 @@ function describe(r: Run): [string, string][] {
   return rows;
 }
 
-export function About({ state }: { state: State }) {
+/** Each run's setup in plain words, as a compact grid at the bottom of the page; the raw configuration folds away. */
+export function Setup({ runs }: { runs: Run[] }) {
   return (
     <>
-      {state.runs.map((r) => (
+      <h2 className="section">setup <span className="muted">what is being trained, and how</span></h2>
+      {runs.map((r) => (
         <section className="card" key={r.name}>
-          <h3>{r.title}</h3>
-          <table className="about">
-            <tbody>{describe(r).map(([k, v]) => <tr key={k}><th>{k}</th><td className="l">{v}</td></tr>)}</tbody>
-          </table>
+          {runs.length > 1 && <h3>{r.title}</h3>}
+          <dl className="setup">
+            {describe(r).map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}
+          </dl>
           <details>
             <summary className="muted">raw configuration</summary>
             <pre>{JSON.stringify({ config: r.config, args: r.args }, null, 2)}</pre>
           </details>
         </section>
       ))}
-      <section className="card">
-        <h3>how this page works</h3>
-        <ul className="how">
-          <li>It reads each run's training log (<code>runs/&lt;run&gt;/log.jsonl</code>, from train.py) and benchmark log
-            (<code>evals.jsonl</code>, from eval/core.py) every 5 seconds, and never writes to a run.</li>
-          <li>Main runs are the top-level folders in <code>runs/</code>. Experiments grouped as <code>runs/&lt;group&gt;/&lt;name&gt;</code>{" "}
-            stay off this page; moving a finished run into <code>runs/archive/</code> retires it.</li>
-          <li>Benchmarks: CORE, the DCLM paper's 22 tasks scored the way nanochat scores them, on checkpoints while the run
-            trains, on the same GPU. Reference lines: GPT-2 as measured, GPT-3 as estimated, both from nanochat.</li>
-          <li>Notices: trainer events, benchmark results, loss spikes (above the median + 6 MADs of the previous 20 windows),
-            slowdowns (two or more windows under 80% of the rate before, not counting benchmark scoring), and notes written
-            to <code>runs/&lt;run&gt;/notices.jsonl</code>.</li>
-          <li>GPU telemetry from nvidia-smi every 10 seconds. Cost is GPU time × ${state.price} an hour. Times are in your time zone.</li>
-          <li>Layout after Xiaomi's public MiMo-V2.6 RL dashboard (mimo.xiaomi.com/rl).</li>
-        </ul>
-      </section>
     </>
+  );
+}
+
+/** Where the numbers come from, folded into the footer. */
+export function HowItWorks({ price }: { price: number }) {
+  return (
+    <details className="how">
+      <summary>how this page works</summary>
+      <ul>
+        <li>It reads each run's training log (<code>runs/&lt;run&gt;/log.jsonl</code>, from train.py) and benchmark log
+          (<code>evals.jsonl</code>, from eval/core.py) every 5 seconds, and never writes to a run.</li>
+        <li>Main runs are the top-level folders in <code>runs/</code>. Experiments grouped as <code>runs/&lt;group&gt;/&lt;name&gt;</code>{" "}
+          stay off this page; moving a finished run into <code>runs/archive/</code> retires it.</li>
+        <li>Benchmarks: CORE, the DCLM paper's 22 tasks scored the way nanochat scores them, on checkpoints while the run
+          trains, on the same GPU. Reference lines: GPT-2 as measured, GPT-3 as estimated, both from nanochat.</li>
+        <li>Notices: trainer events, benchmark results, loss spikes (above the median + 6 MADs of the previous 20 windows),
+          slowdowns (two or more windows under 80% of the rate before, not counting benchmark scoring), and notes written
+          to <code>runs/&lt;run&gt;/notices.jsonl</code>.</li>
+        <li>GPU telemetry from nvidia-smi every 10 seconds. Cost is GPU time × ${price} an hour. Times are in your time zone.</li>
+        <li>Layout after Xiaomi's public MiMo-V2.6 RL dashboard (mimo.xiaomi.com/rl).</li>
+      </ul>
+    </details>
   );
 }

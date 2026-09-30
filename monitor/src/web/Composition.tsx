@@ -155,7 +155,7 @@ function Bars({ m, list, mode }: { m: Mix; list: Row[]; mode: string }) {
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
-  const H = 230, L = 52, R = 10, T = 22, B = 24, N = Math.max(12, Math.min(60, Math.floor((w - L - R) / 9)));
+  const H = 244, L = 64, R = 10, T = 22, B = 38, N = Math.max(12, Math.min(60, Math.floor((w - L - R) / 9)));
   const iw = Math.max(50, w - L - R), ih = H - T - B, bw = iw / N, total = m.steps * m.batch;
   const x = (step: number) => L + (iw * step) / m.steps;
   const ticks = [0, 0.25, 0.5, 0.75, 1];
@@ -170,7 +170,11 @@ function Bars({ m, list, mode }: { m: Mix; list: Row[]; mode: string }) {
             <text x={L - 6} y={T + ih * (1 - f) + 3.5} textAnchor="end" className="axis">{mode === "share" ? `${100 * f}%` : short(total * f)}</text>
           </g>
         ))}
-        {steps.map((s) => <text key={s} x={x(s)} y={H - 6} textAnchor={s ? "middle" : "start"} className="axis">{short(s)}</text>)}
+        {steps.map((s) => <text key={s} x={x(s)} y={T + ih + 15} textAnchor={s ? "middle" : "start"} className="axis">{short(s)}</text>)}
+        <text x={L + iw / 2} y={H - 4} textAnchor="middle" className="axislabel">step</text>
+        <text transform={`translate(12 ${T + ih / 2}) rotate(-90)`} textAnchor="middle" className="axislabel">
+          {mode === "share" ? "share of each batch" : "tokens drawn"}
+        </text>
         {[...Array(N)].map((_, b) => {
           const a = (b * m.steps) / N, e = ((b + 1) * m.steps) / N;
           const inDecay = Math.min(1, Math.max(0, (e - m.decayStart) / (e - a)));

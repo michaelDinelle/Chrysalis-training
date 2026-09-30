@@ -1,20 +1,19 @@
 import { useCallback, useEffect, useState } from "react";
 import type { State } from "../types.ts";
-import { About } from "./About.tsx";
+import type { View } from "./Charts.tsx";
 import { local } from "./format.ts";
-import { Metrics, type View } from "./Metrics.tsx";
 import { Overview } from "./Overview.tsx";
+import { HowItWorks } from "./Setup.tsx";
 
-const TABS = ["overview", "metrics", "about"] as const;
-type Tab = (typeof TABS)[number];
 const RUN_COLORS = ["#f0703c", "#4f8ff7", "#3fb950", "#d2a8ff", "#e3b341", "#56d4bc", "#f778ba", "#a5a5a5"];
 
 const stored = (k: string) => { try { return localStorage.getItem(k); } catch { return null; } };
 const store = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { /* private window */ } };
+/** Applied to the page before React re-renders, so charts rebuilt for the new theme read its colours, not the old. */
+const applyTheme = (t: string) => { document.documentElement.dataset.theme = t; store("theme", t); return t; };
 
 export function App() {
-  const [tab, setTab] = useState<Tab>(() => (TABS as readonly string[]).includes(stored("tab") ?? "") ? stored("tab") as Tab : "overview");
-  const [theme, setTheme] = useState(stored("theme") ?? "dark");
+  const [theme, setTheme] = useState(() => applyTheme(stored("theme") ?? "dark"));
   const [view, setView] = useState<View>({ x: "tokens", log: false, smooth: 0.6 });
   const [state, setState] = useState<State | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -35,29 +34,26 @@ export function App() {
     const id = setInterval(poll, 5000);
     return () => clearInterval(id);
   }, [poll]);
-  useEffect(() => { document.documentElement.dataset.theme = theme; store("theme", theme); }, [theme]);
-  useEffect(() => store("tab", tab), [tab]);
 
   const colors = state?.runs.map((_, i) => RUN_COLORS[i % RUN_COLORS.length]!) ?? [];
   const since = state && Math.min(...state.runs.map((r) => r.started ?? Infinity));
   return (
     <>
-      <Header state={state} tab={tab} setTab={setTab} toggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")} />
+      <Header state={state} toggleTheme={() => setTheme(applyTheme(theme === "dark" ? "light" : "dark"))} />
       <main>
         {!state ? <div className="card muted">{error ?? "loading…"}</div> : !state.runs.length ? (
           <div className="card muted">No runs yet: this page shows each runs/&lt;name&gt;/ that train.py writes.</div>
-        ) : (
-          <>
-            {tab === "overview" && <Overview state={state} colors={colors} view={view} setView={setView} theme={theme} />}
-            {tab === "metrics" && <Metrics state={state} colors={colors} view={view} setView={setView} theme={theme} />}
-            {tab === "about" && <About state={state} />}
-          </>
-        )}
+        ) : <Overview state={state} colors={colors} view={view} setView={setView} theme={theme} />}
       </main>
       <footer>
         {error ? <span className="lvl-alert">connection lost: {error}</span> : state && (
-          <>Chrysalis pretraining{since && Number.isFinite(since) ? ` · streaming since ${local(since)}` : ""} · {state.gpu.replace(/^NVIDIA (GeForce )?/, "")}
-            {" "}at ${state.price}/h · updated {new Date(state.now * 1000).toLocaleTimeString()}</>
+          <>
+            <div>
+              Chrysalis pretraining{since && Number.isFinite(since) ? ` · streaming since ${local(since)}` : ""} ·{" "}
+              {state.gpu.replace(/^NVIDIA (GeForce )?/, "")} at ${state.price}/h · updated {new Date(state.now * 1000).toLocaleTimeString()}
+            </div>
+            <HowItWorks price={state.price} />
+          </>
         )}
       </footer>
     </>
@@ -70,16 +66,12 @@ function useNow() {
   return now;
 }
 
-function Header({ state, tab, setTab, toggleTheme }: {
-  state: State | null; tab: Tab; setTab: (t: Tab) => void; toggleTheme: () => void;
-}) {
+function Header({ state, toggleTheme }: { state: State | null; toggleTheme: () => void }) {
   const now = useNow();
   const zone = now.toLocaleTimeString([], { timeZoneName: "short" }).split(" ").at(-1);
   return (
     <header>
-      <nav>
-        {TABS.map((t) => <button key={t} className={t === tab ? "on" : ""} onClick={() => setTab(t)}>{t}</button>)}
-      </nav>
+      <div className="brand">Chrysalis <span className="muted">pretraining</span></div>
       <div className="hstat">
         <Stat label="gpu cost" value={state ? `$${state.runs.reduce((x, r) => x + r.cost, 0).toFixed(2)}` : "—"} />
         <Stat label={zone ?? "local"} value={now.toLocaleTimeString([], { hour12: false })} />

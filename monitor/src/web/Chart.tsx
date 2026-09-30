@@ -11,17 +11,19 @@ export type Series = {
 };
 export type Ref = { label: string; y: number };
 
-const HEIGHT = 200;
+const HEIGHT = 216;
 const cssVar = (v: string) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 const lastIdx = (ys: ArrayLike<number | null | undefined>, before = ys.length) => {
   for (let i = before - 1; i >= 0; i--) if (ys[i] != null) return i;
   return -1;
 };
 
-/** tail: scale the y-axis to the last 90% of the x-range, so a loss curve isn't flattened by its first few steps. */
-export function Chart({ title, sub, series, xName, xFmt = short, log = false, theme, refs = [], delta = false, tail = false }: {
-  title: string; sub?: string; series: Series[]; xName: string; xFmt?: (v: number) => string; log?: boolean;
-  theme: string; refs?: Ref[]; delta?: boolean; tail?: boolean;
+/** xName keys the shared cursor and the hover readout; xLabel and yLabel title the axes. tail: scale the y-axis to
+ * the last 90% of the x-range, so a loss curve isn't flattened by its first few steps. */
+export function Chart({ title, sub, series, xName, xLabel, yLabel, xFmt = short, log = false, theme, refs = [], delta = false,
+  tail = false }: {
+  title: string; sub?: string; series: Series[]; xName: string; xLabel: string; yLabel: string; xFmt?: (v: number) => string;
+  log?: boolean; theme: string; refs?: Ref[]; delta?: boolean; tail?: boolean;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const legend = useRef<HTMLDivElement>(null);
@@ -31,14 +33,16 @@ export function Chart({ title, sub, series, xName, xFmt = short, log = false, th
   const data = useMemo(() => (live.length
     ? uPlot.join(live.map((s) => [s.x, log ? s.y.map((v) => (v != null && v > 0 ? v : null)) : s.y] as uPlot.AlignedData))
     : null), [series, log]); // eslint-disable-line react-hooks/exhaustive-deps
-  const shape = JSON.stringify([live.map((s) => [s.label, s.color, s.dash, s.faint, s.points, s.width]), log, theme, refs, xName, tail]);
+  const shape = JSON.stringify([live.map((s) => [s.label, s.color, s.dash, s.faint, s.points, s.width]), log, theme, refs, xName,
+    xLabel, yLabel, tail]);
 
   useEffect(() => { // (re)build when the series set, scale or theme changes; new data alone updates in place below
     const el = box.current;
     if (!el || !data) return;
     const dpr = devicePixelRatio, grid = cssVar("--border"), muted = cssVar("--muted"), faint = cssVar("--faint");
     const font = "10.5px ui-monospace, Menlo, monospace";
-    const axis = { stroke: muted, font, grid: { stroke: grid, width: 1 }, ticks: { stroke: grid, width: 1, size: 4 } };
+    const axis = { stroke: muted, font, grid: { stroke: grid, width: 1 }, ticks: { stroke: grid, width: 1, size: 4 },
+      labelFont: "11px -apple-system, BlinkMacSystemFont, sans-serif", labelSize: 16, labelGap: 2 };
     const showValues = (u: uPlot) => { // legend: values under the cursor, else each line's latest
       const idx = u.cursor.idx;
       legend.current?.querySelectorAll<HTMLElement>("[data-i]").forEach((el) => {
@@ -99,7 +103,8 @@ export function Chart({ title, sub, series, xName, xFmt = short, log = false, th
         x: { time: false },
         y: log ? { distr: 3 } : tail || refs.length ? { range: yRange } : {},
       },
-      axes: [{ ...axis, values: (_u, vs) => vs.map((v) => xFmt(v)) }, { ...axis, size: 56, values: (_u, vs) => vs.map((v) => short(v)) }],
+      axes: [{ ...axis, label: xLabel, size: 26, values: (_u, vs) => vs.map((v) => xFmt(v)) },
+        { ...axis, label: yLabel, size: 48, values: (_u, vs) => vs.map((v) => short(v)) }],
       series: [{ label: xName },
         ...live.map((s) => ({ label: s.label, stroke: s.faint ? `${s.color}40` : s.color, width: s.width ?? 1.6, dash: s.dash,
           spanGaps: true, points: s.points ? { show: true, size: 5, fill: s.color, stroke: s.color } : { show: false } }))],

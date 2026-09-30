@@ -1,16 +1,19 @@
-// Training charts: the key ones sit on the overview, the metrics tab has all of them. Every chart overlays the main
-// runs, one colour each, like MiMo's pro and flash runs.
+// The training and hardware charts. Every chart overlays the main runs, one colour each, like MiMo's pro and flash.
 import type { Run, State, TrainPoint } from "../types.ts";
 import { Chart, type Series } from "./Chart.tsx";
 import { sourceColors } from "./Composition.tsx";
 import { ema, short } from "./format.ts";
 
 export type View = { x: "step" | "tokens" | "time"; log: boolean; smooth: number };
-export type Panel = { title: string; sub?: string; series: Series[]; xName?: string; tail?: boolean };
+export type Panel = { title: string; sub?: string; y: string; series: Series[]; clock?: boolean; tail?: boolean };
+
+const LOSS = "loss (nats per token)";
+const CLOCK = "hours since start"; // GPU telemetry always runs on wall-clock time
 
 type Pt = { step: number; tokens: number | null; t: number | null };
 const xOf = (r: Run, view: View) => (p: Pt) =>
   view.x === "tokens" ? p.tokens : view.x === "time" ? (p.t == null || r.started == null ? null : (p.t - r.started) / 3600) : p.step;
+export const xLabel = (view: View) => (view.x === "time" ? CLOCK : view.x);
 export const xFmt = (view: View) => (view.x === "time" ? (v: number) => `${short(v)}h` : short);
 
 function trainSeries(runs: Run[], colors: string[], key: keyof TrainPoint, view: View, smooth = false): Series[] {
@@ -46,29 +49,33 @@ const gpuSeries = (s: State, fields: [keyof State["telemetry"][number], string][
     y: s.telemetry.map((p) => p[f] as number | null), color: i ? "#8a8a8a" : "#4f8ff7", dash: i ? [4, 4] : undefined }));
 };
 
-export function panels(s: State, colors: string[], view: View, all: boolean): Panel[] {
+const live = (list: Panel[]) => list.filter((p) => p.series.some((x) => x.y.some((v) => v != null)));
+
+export function training(s: State, colors: string[], view: View): Panel[] {
   const runs = s.runs, clip = runs[0]?.args.clip;
-  const out: Panel[] = [
-    { title: "loss / train", series: trainSeries(runs, colors, "loss", view, true), tail: true },
-    { title: "loss / validation", sub: "mean over sources", series: valSeries(runs, colors, view), tail: true },
-    { title: "optim / learning rate", series: trainSeries(runs, colors, "lr", view) },
-    { title: "optim / grad norm", sub: clip ? `before clipping at ${clip}` : undefined, series: trainSeries(runs, colors, "gnorm", view, true),
-      tail: true },
-    { title: "perf / tokens per second", series: trainSeries(runs, colors, "tokS", view) },
-    { title: "perf / MFU", sub: "of the bf16 peak", series: trainSeries(runs, colors, "mfu", view) },
-  ];
-  if (all)
-    out.splice(2, 0, { title: "loss / validation by source", series: sourceSeries(runs, view), tail: true });
-  if (all)
-    out.push(
-      { title: "moe / max expert load", sub: "busiest expert ÷ mean", series: trainSeries(runs, colors, "moe", view, true), tail: true },
-      { title: "sys / peak GPU memory", sub: "GB", series: trainSeries(runs, colors, "mem", view) },
-      { title: "gpu / power", sub: "W", series: gpuSeries(s, [["power", "power"], ["powerLimit", "limit"]]), xName: "hours" },
-      { title: "gpu / SM clock", sub: "MHz", series: gpuSeries(s, [["smClock", "clock"], ["smClockMax", "max"]]), xName: "hours" },
-      { title: "gpu / temperature", sub: "°C", series: gpuSeries(s, [["temp", "temperature"]]), xName: "hours" },
-      { title: "gpu / utilization", sub: "%", series: gpuSeries(s, [["util", "utilization"]]), xName: "hours" },
-    );
-  return out.filter((p) => p.series.some((x) => x.y.some((v) => v != null)));
+  return live([
+    { title: "loss / train", y: LOSS, series: trainSeries(runs, colors, "loss", view, true), tail: true },
+    { title: "loss / validation", sub: "mean over sources", y: LOSS, series: valSeries(runs, colors, view), tail: true },
+    { title: "loss / validation by source", y: LOSS, series: sourceSeries(runs, view), tail: true },
+    { title: "optim / learning rate", y: "learning rate", series: trainSeries(runs, colors, "lr", view) },
+    { title: "optim / grad norm", sub: clip ? `before clipping at ${clip}` : undefined, y: "L2 norm",
+      series: trainSeries(runs, colors, "gnorm", view, true), tail: true },
+    { title: "moe / max expert load", sub: "busiest expert's tokens ÷ the mean", y: "max ÷ mean",
+      series: trainSeries(runs, colors, "moe", view, true), tail: true },
+  ]);
+}
+
+export function hardware(s: State, colors: string[], view: View): Panel[] {
+  const runs = s.runs;
+  return live([
+    { title: "perf / tokens per second", y: "tokens per second", series: trainSeries(runs, colors, "tokS", view) },
+    { title: "perf / MFU", sub: "model FLOPs ÷ the bf16 peak", y: "fraction of peak", series: trainSeries(runs, colors, "mfu", view) },
+    { title: "gpu / utilization", y: "% of time busy", series: gpuSeries(s, [["util", "utilization"]]), clock: true },
+    { title: "gpu / power", sub: "draw and cap", y: "watts", series: gpuSeries(s, [["power", "power"], ["powerLimit", "cap"]]), clock: true },
+    { title: "gpu / SM clock", sub: "actual and maximum", y: "MHz", series: gpuSeries(s, [["smClock", "clock"], ["smClockMax", "max"]]), clock: true },
+    { title: "gpu / temperature", y: "°C", series: gpuSeries(s, [["temp", "temperature"]]), clock: true },
+    { title: "sys / peak GPU memory", sub: "allocated by the trainer", y: "GB", series: trainSeries(runs, colors, "mem", view) },
+  ]);
 }
 
 export function Controls({ view, setView, runs, colors }: { view: View; setView: (v: View) => void; runs: Run[]; colors: string[] }) {
@@ -102,19 +109,9 @@ export function Grid({ list, view, theme }: { list: Panel[]; view: View; theme: 
     <div className="grid">
       {list.map((p) => (
         <Chart key={p.title} title={p.title} sub={p.sub} series={p.series} theme={theme} log={view.log} tail={p.tail}
-          xName={p.xName ?? view.x} xFmt={p.xName ? (v) => `${short(v)}h` : xFmt(view)} />
+          xName={p.clock ? "clock" : view.x} xLabel={p.clock ? CLOCK : xLabel(view)} yLabel={p.y}
+          xFmt={p.clock ? (v) => `${short(v)}h` : xFmt(view)} />
       ))}
     </div>
-  );
-}
-
-export function Metrics({ state, colors, view, setView, theme }: {
-  state: State; colors: string[]; view: View; setView: (v: View) => void; theme: string;
-}) {
-  return (
-    <>
-      <Controls view={view} setView={setView} runs={state.runs} colors={colors} />
-      <Grid list={panels(state, colors, view, true)} view={view} theme={theme} />
-    </>
   );
 }

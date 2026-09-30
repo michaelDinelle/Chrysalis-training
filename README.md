@@ -47,21 +47,24 @@ Every piece has a precedent in a September 2026 frontier model.
 
 ## Monitoring
 
-A live dashboard, laid out like Xiaomi's public MiMo-V2.6 RL dashboard ([mimo.xiaomi.com/rl](https://mimo.xiaomi.com/rl/)),
-top to bottom:
+A live dashboard on one page, laid out like Xiaomi's public MiMo-V2.6 RL dashboard
+([mimo.xiaomi.com/rl](https://mimo.xiaomi.com/rl/)), top to bottom:
 
 - **Notices:** trainer events, each benchmark result with what it cost the trainer, alerts (non-finite loss, loss
   spikes, slowdowns that no benchmark explains, skipped updates), and hand-written notes.
-- **A card per run:** its plain name (architecture and size), progress, ETA in your time zone, latest validation
-  loss and CORE, tokens, throughput and GPU cost.
+- **A card per run:** a status dot, the run's plain name (architecture and size), progress, ETA in your time zone,
+  latest validation loss and CORE, tokens, throughput and GPU cost.
 - **Benchmarks:** CORE and its answer loss over training, with GPT-2 (measured) and GPT-3 (estimated) reference lines
   from nanochat.
-- **Training charts:** step / tokens / time axes, log scale, smoothing, drag-to-zoom; every main run overlaid.
+- **Training:** train and validation loss (overall and per source), learning rate, gradient norm and MoE load.
+  Axes can be step, tokens or time, on a linear or log scale, with smoothing and drag-to-zoom. Every main run is
+  overlaid.
+- **Throughput and hardware:** tokens per second, MFU, GPU utilization, power, clock, temperature and memory.
 - **Batch composition:** each step's mix by category or source across the whole schedule, with tokens drawn and
   epochs per pool.
+- **Setup:** each run's configuration in plain words, with the raw config folded away.
 
-The metrics tab adds validation loss per source, MoE load, memory and GPU telemetry. The about tab describes each
-run in plain words.
+Every chart has labelled axes.
 
 Main runs are the top-level folders in `runs/`. Experiments grouped as `runs/<group>/<name>` stay off the page, and
 moving a finished run into `runs/archive/` retires it. Checkpoints are scored while the run trains, on the same GPU,
