@@ -18,3 +18,4 @@ Read README.md and RECIPE.md first. The research notes in research/ are dated 20
 - **Scale test.** A technique counts only if its compute multiplier holds across at least three ladder rungs.
 - **Portable kernels.** Keep kernels portable across sm_120, sm_90 and sm_100. Use libraries first, Triton for custom kernels, and give every custom op a PyTorch reference and a numerics test.
 - **Data licenses.** Use commercial-safe data only; no CC BY-NC sources.
+- **Just fix it.** When you notice something broken in this repo, fix it, commit it and push it to the working branch. Don't ask first, and don't end with "want me to fix/commit that?".
