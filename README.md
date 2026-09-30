@@ -69,7 +69,8 @@ Every chart has labelled axes.
 Main runs are the top-level folders in `runs/`. Experiments grouped as `runs/<group>/<name>` stay off the page, and
 moving a finished run into `runs/archive/` retires it. Checkpoints are scored while the run trains, on the same GPU,
 by an evaluator started next to `train.py`. It caps its own memory (5.3 GiB measured) and appends to
-`runs/<run>/evals.jsonl`:
+`runs/<run>/evals.jsonl`. It also keeps the weights of every checkpoint it scores in `runs/<run>/scored/step_N/`
+(hard links), because the trainer keeps only its last three checkpoints:
 
 ```bash
 python eval/core.py runs/<run> --watch 1000 --max-per-task 500   # every 1000 steps; ~5-7 min each at ~70% training speed

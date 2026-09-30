@@ -5,7 +5,9 @@ Runs on the GPU box.
   python eval/core.py runs/a-chrysalis [--ema] [--max-per-task 500]    # a run dir (its latest checkpoint) or a checkpoint dir
   python eval/core.py runs/a-chrysalis --watch 1000 --max-per-task 500  # next to train.py: every 1000 steps as it trains
 
-Scores of checkpoints inside a run land in RUN/evals.jsonl, which the dashboard (monitor/) charts over training.
+Scores of checkpoints inside a run land in RUN/evals.jsonl, which the dashboard (monitor/) charts over training. The
+watcher also keeps the weights of every checkpoint it scores in RUN/scored/step_N/ (hard links, 2.5 GB each for the
+635M model), since the trainer deletes all but its last few checkpoints.
 Many examples are packed into one forward pass as separate documents; tests/test_model.py proves packed
 documents can't see each other, so this matches one-example-at-a-time scoring.
 """
@@ -253,9 +255,14 @@ def watch(run, every, tok, bundle, args):
             with open(marker, "w") as f:
                 json.dump(dict(step=step, started=round(started, 2)), f)
             try:
-                try:
-                    model, meta = load(model, path, args.ema)
-                except Exception as e:  # rotated away (the trainer keeps only the last few) before we read it
+                try:  # the trainer keeps only its last few checkpoints; hard links keep every scored one's weights
+                    kept = os.path.join(run, "scored", os.path.basename(path))  # for evaluations added later
+                    os.makedirs(kept, exist_ok=True)
+                    for f in ["model.safetensors", "meta.json"] + (["ema.safetensors"] if args.ema else []):
+                        if not os.path.exists(os.path.join(kept, f)):
+                            os.link(os.path.join(path, f), os.path.join(kept, f))
+                    model, meta = load(model, kept, args.ema)
+                except Exception as e:  # rotated away before we got to it
                     print(f"step {step}: checkpoint gone before it was read ({e})", flush=True)
                     continue
                 print(f"== step {step}", flush=True)
