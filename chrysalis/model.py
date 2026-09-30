@@ -36,6 +36,7 @@ class Config:
     softcap: float = 15.0        # logits = c * tanh(logits / c)
     clamp: float = 10.0          # SwiGLU pre-activation clamp (DeepSeek V4, GLM-5)
     residual: str = "prenorm"    # prenorm | attnres (Block Attention Residuals, Kimi; arXiv 2603.15031)
+    attnres_bf16: bool = True    # store AttnRes sources (embedding, block sums) in bf16: half the depth-attention traffic
     attnres_blocks: int = 8      # target number of AttnRes blocks (the paper: ~8 recovers most of the gain)
     engram_rows: int = 0         # rows per Engram hash table; 0 = off (DeepSeek Engram; arXiv 2601.07372)
     engram_orders: tuple = (2, 3)
@@ -499,12 +500,15 @@ class Model(nn.Module):
             for b in self.blocks:
                 x = run(b, x, seq, idx)
         else:  # Block AttnRes: sources = [embedding, completed block sums...], x = the current block's partial sum
-            sources, x = [x], None
+            dt = torch.bfloat16 if self.c.attnres_bf16 else torch.float32  # one cast per source, not per use
+            sources, x = [x.to(dt)], None
             for i, b in enumerate(self.blocks):
                 if i > 0 and i % self.per_block == 0:
-                    sources, x = sources + [x.float()], None  # fp32 once, not per DepthAttn call
+                    sources, x = sources + [x.to(dt)], None
                 x = run(b, x, seq, idx, sources)
-            x = self.final_res(sources + [x])
+            q = self.final_res.q()
+            o, lse = depth_attn(sources, q[None])
+            x = merge(o[0], lse[0], x, q)
         h = self.norm(x)
         if targets is not None:  # K1: never materializes the [N, vocab] logits
             return linear_softcap_ce(h.to(torch.bfloat16), self.head.weight, targets, self.c.softcap)
@@ -531,6 +535,11 @@ def flops_per_token(model, seq_len):
     return 6 * matmul_params(model) + 6 * n_full * (c.d // c.head_dim) * c.head_dim * seq_len
 
 
+# Smallest weight (in x out) that runs in FP8: below 512x1024 the scaling work costs more than the faster matmul saves
+# (measured at 512 wide: best for both Chrysalis and the plain transformer).
+FP8_MIN_ELEMS = 512 * 1024
+
+
 def to_fp8(model):
     """Run the big hidden-layer GEMMs in FP8 (torchao, tensorwise scaling: 2.0-2.9x BF16 on the 5090).
 
@@ -544,6 +553,7 @@ def to_fp8(model):
                                module_filter_fn=lambda m, fqn: isinstance(m, nn.Linear) and fqn != "head"
                                and not fqn.endswith("router")
                                and min(m.in_features, m.out_features) >= 256
+                               and m.in_features * m.out_features >= FP8_MIN_ELEMS
                                and m.in_features % 16 == 0 and m.out_features % 16 == 0)
     after = {id(p) for p in model.parameters()}
     assert all(id(p) in after for p in before), "FP8 conversion replaced parameters; optimizers would go stale"

@@ -9,7 +9,8 @@ Forward reads each source once; backward reads it once more, recomputes the scor
 (sum_j a_j g_j = dout . out, so nothing per source is saved). The unfused version cost 16 ms of an 80 ms 512x8
 micro-batch. A torch.library op, so torch.compile keeps it in-graph.
 
-Sources: fp32, contiguous, same [N, D] shape, up to MAX_S, passed as a device array of pointers.
+Sources: all fp32 or all bf16 (then their gradients are bf16 too), contiguous, same [N, D] shape, up to MAX_S,
+passed as a device array of pointers. Scores, softmax, outputs and accumulation are fp32 either way.
 """
 import torch
 import triton
@@ -24,7 +25,7 @@ def _block(D):
 
 
 @triton.jit
-def _depth_attn_fwd_kernel(PTRS, Q, OUT, LSE, N, D, eps, S: tl.constexpr, NQ: tl.constexpr,
+def _depth_attn_fwd_kernel(PTRS, Q, OUT, LSE, N, D, eps, S: tl.constexpr, NQ: tl.constexpr, BF16: tl.constexpr,
                 BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr):
     rows = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     cols = tl.arange(0, BLOCK_D)
@@ -41,7 +42,8 @@ def _depth_attn_fwd_kernel(PTRS, Q, OUT, LSE, N, D, eps, S: tl.constexpr, NQ: tl
         l2 = tl.zeros((BLOCK_N,), tl.float32)
         acc2 = tl.zeros((BLOCK_N, BLOCK_D), tl.float32)
     for j in tl.static_range(S):
-        x = tl.load(tl.load(PTRS + j).to(tl.pointer_type(tl.float32)) + offs, mask=mask, other=0.0)
+        x = tl.load(tl.load(PTRS + j).to(tl.pointer_type(tl.bfloat16 if BF16 else tl.float32)) + offs,
+                    mask=mask, other=0.0).to(tl.float32)
         r = tl.rsqrt(tl.sum(x * x, 1) / D + eps)
         logit = tl.sum(x * q1[None, :], 1) * r
         m_new = tl.maximum(m1, logit)
@@ -65,7 +67,7 @@ def _depth_attn_fwd_kernel(PTRS, Q, OUT, LSE, N, D, eps, S: tl.constexpr, NQ: tl
 
 @triton.jit
 def _depth_attn_bwd_kernel(PTRS, GPTRS, Q, OUT, DOUT, LSE, DLSE, DQP, N, D, eps, S: tl.constexpr, NQ: tl.constexpr,
-                BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr):
+                BF16: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr):
     """d logit_qj = a_qj (dout_q . src_j - dout_q . out_q + dlse_q); d src_j = sum_q a_qj dout_q + d logit_qj dlogit/dsrc."""
     pid = tl.program_id(0)
     rows = pid * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -84,8 +86,9 @@ def _depth_attn_bwd_kernel(PTRS, GPTRS, Q, OUT, DOUT, LSE, DLSE, DQP, N, D, eps,
         c2 = tl.load(DLSE + N + rows, mask=rm, other=0.0) - tl.sum(do2 * tl.load(OUT + N * D + offs, mask=mask, other=0.0), 1)
         lse2 = tl.load(LSE + N + rows, mask=rm, other=0.0)
         dq2 = tl.zeros((BLOCK_D,), tl.float32)
+    ptr_t = tl.pointer_type(tl.bfloat16 if BF16 else tl.float32)
     for j in tl.static_range(S):
-        x = tl.load(tl.load(PTRS + j).to(tl.pointer_type(tl.float32)) + offs, mask=mask, other=0.0)
+        x = tl.load(tl.load(PTRS + j).to(ptr_t) + offs, mask=mask, other=0.0).to(tl.float32)
         r = tl.rsqrt(tl.sum(x * x, 1) / D + eps)
         rx = (r * r * r / D)[:, None] * x  # logit = (x . q) r(x), dr/dx = -r^3 x / D
         s = tl.sum(x * q1[None, :], 1)
@@ -99,7 +102,8 @@ def _depth_attn_bwd_kernel(PTRS, GPTRS, Q, OUT, DOUT, LSE, DLSE, DQP, N, D, eps,
             dl = a * (tl.sum(do2 * x, 1) + c2)
             dx += a[:, None] * do2 + dl[:, None] * (q2[None, :] * r[:, None] - s[:, None] * rx)
             dq2 += tl.sum(dl[:, None] * r[:, None] * x, 0)
-        tl.store(tl.load(GPTRS + j).to(tl.pointer_type(tl.float32)) + offs, dx, mask=mask)
+        g_ptr = tl.load(GPTRS + j).to(ptr_t)
+        tl.store(g_ptr + offs, dx.to(g_ptr.dtype.element_ty), mask=mask)
     tl.store(DQP + pid.to(tl.int64) * NQ * D + cols, dq1, mask=cm)
     if NQ == 2:
         tl.store(DQP + pid.to(tl.int64) * NQ * D + D + cols, dq2, mask=cm)
@@ -117,14 +121,15 @@ def _depth_attn(sources: list[torch.Tensor], qs: torch.Tensor, eps: float) -> tu
     lse = torch.empty(NQ, N, device=qs.device, dtype=torch.float32)
     bn, bd = _block(D)
     _depth_attn_fwd_kernel[(triton.cdiv(N, bn),)](_ptrs(sources, qs.device), qs, out, lse, N, D, eps,
-                                       S=len(sources), NQ=NQ, BLOCK_N=bn, BLOCK_D=bd, num_warps=8)
+                                       S=len(sources), NQ=NQ, BF16=sources[0].dtype == torch.bfloat16,
+                                       BLOCK_N=bn, BLOCK_D=bd, num_warps=8)
     return out, lse
 
 
 @_depth_attn.register_fake
 def _(sources, qs, eps):
     (N, D), NQ = sources[0].shape, qs.shape[0]
-    return sources[0].new_empty(NQ, N, D), sources[0].new_empty(NQ, N)
+    return qs.new_empty(NQ, N, D, dtype=torch.float32), qs.new_empty(NQ, N, dtype=torch.float32)  # fp32 for any source dtype
 
 
 @torch.library.custom_op("chrysalis::depth_attn_bwd", mutates_args=())
@@ -137,7 +142,8 @@ def _depth_attn_bwd(sources: list[torch.Tensor], qs: torch.Tensor, out: torch.Te
     grads = [torch.empty_like(s) for s in sources]
     dq_part = torch.empty(grid, NQ, D, device=qs.device, dtype=torch.float32)
     _depth_attn_bwd_kernel[(grid,)](_ptrs(sources, qs.device), _ptrs(grads, qs.device), qs, out, dout, lse, dlse, dq_part,
-                         N, D, eps, S=len(sources), NQ=NQ, BLOCK_N=bn, BLOCK_D=bd, num_warps=8)
+                         N, D, eps, S=len(sources), NQ=NQ, BF16=sources[0].dtype == torch.bfloat16,
+                         BLOCK_N=bn, BLOCK_D=bd, num_warps=8)
     return [dq_part.sum(0)] + grads
 
 
@@ -181,7 +187,8 @@ def depth_attn(sources, qs, eps=1e-6):
     Returns (out [NQ, N, D], lse [NQ, N]) in fp32: K7 on CUDA, the PyTorch math elsewhere."""
     if not sources[0].is_cuda or len(sources) > MAX_S:
         return reference(sources, qs, eps)
-    return _depth_attn([s.float().contiguous() for s in sources], qs.float().contiguous(), eps)
+    dt = torch.bfloat16 if all(s.dtype == torch.bfloat16 for s in sources) else torch.float32
+    return _depth_attn([s.to(dt).contiguous() for s in sources], qs.float().contiguous(), eps)
 
 
 def merge(out, lse, partial, q, eps=1e-6):

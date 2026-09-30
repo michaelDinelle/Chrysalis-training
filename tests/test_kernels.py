@@ -151,6 +151,14 @@ def test_depth_attn():
         errs = dict(out=rel(out, rout), lse=rel(lse, rlse), dsrc=max(rel(a, b) for a, b in zip(got[:-1], want[:-1])),
                     dq=rel(got[-1], want[-1]))
         assert all(e < 1e-4 for e in errs.values()), (S, D, NQ, errs)
+    srcs16 = [s.detach().bfloat16().requires_grad_() for s in srcs]  # bf16 sources: same math on the rounded values
+    out16, lse16 = depth_attn(srcs16, qs)
+    got16 = torch.autograd.grad(loss(out16, lse16), srcs16)
+    ref16 = [s.detach().float().requires_grad_() for s in srcs16]
+    want16 = torch.autograd.grad(loss(*depth_reference(ref16, qs)), ref16)
+    errs["bf16 out"] = rel(out16, depth_reference(ref16, qs)[0])
+    errs["bf16 dsrc"] = max(rel(a, b) for a, b in zip(got16, want16))
+    assert errs["bf16 out"] < 1e-5 and errs["bf16 dsrc"] < 1e-2 and got16[0].dtype == torch.bfloat16, errs
     partial = torch.randn(1000, D, device="cuda")
     merged = depth_merge(out[-1], lse[-1], partial, qs[-1])
     direct = depth_reference([*srcs, partial], qs[-1:])[0][0]
