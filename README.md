@@ -47,15 +47,38 @@ Every piece has a precedent in a September 2026 frontier model.
 
 ## Monitoring
 
-A live dashboard, laid out like Xiaomi's public MiMo-V2.6 RL dashboard ([mimo.xiaomi.com/rl](https://mimo.xiaomi.com/rl/)):
-notices (trainer events, automatic alerts for non-finite loss, loss spikes, slow throughput and skipped updates, and
-hand-written notes), a card per run with progress, ETA and GPU cost, uPlot charts with step / tokens / hours axes, log
-scale, smoothing, drag-to-zoom and a comparison run, GPU telemetry (power, clock, temperature, utilization), the data
-mix with epochs per source, a live feed and benchmark results.
+A live dashboard, laid out like Xiaomi's public MiMo-V2.6 RL dashboard ([mimo.xiaomi.com/rl](https://mimo.xiaomi.com/rl/)),
+top to bottom:
 
-[monitor/](monitor/) is a Bun + React + TypeScript app: `src/server.ts` (Bun.serve) reads the run logs and samples
-nvidia-smi on the GPU box and never touches training; `src/web/` is the React front end, bundled by Bun;
-`bun test` covers the log parsing and alerts. It binds to localhost and is reached through an SSH tunnel:
+- **Notices:** trainer events, each benchmark result with what it cost the trainer, alerts (non-finite loss, loss
+  spikes, slowdowns that no benchmark explains, skipped updates), and hand-written notes.
+- **A card per run:** its plain name (architecture and size), progress, ETA in your time zone, latest validation
+  loss and CORE, tokens, throughput and GPU cost.
+- **Benchmarks:** CORE and its answer loss over training, with GPT-2 (measured) and GPT-3 (estimated) reference lines
+  from nanochat.
+- **Training charts:** step / tokens / time axes, log scale, smoothing, drag-to-zoom; every main run overlaid.
+- **Batch composition:** each step's mix by category or source across the whole schedule, with tokens drawn and
+  epochs per pool.
+
+The metrics tab adds validation loss per source, MoE load, memory and GPU telemetry. The about tab describes each
+run in plain words.
+
+Main runs are the top-level folders in `runs/`. Experiments grouped as `runs/<group>/<name>` stay off the page, and
+moving a finished run into `runs/archive/` retires it. Checkpoints are scored while the run trains, on the same GPU,
+by an evaluator started next to `train.py`. It caps its own memory (5.3 GiB measured) and appends to
+`runs/<run>/evals.jsonl`:
+
+```bash
+python eval/core.py runs/<run> --watch 1000 --max-per-task 500   # every 1000 steps; ~5-7 min each at ~70% training speed
+```
+
+[monitor/](monitor/) is a Bun + React + TypeScript app:
+
+- `src/server.ts` (Bun.serve) reads the run logs and samples nvidia-smi on the GPU box. It never touches training.
+- `src/web/` is the React front end, bundled by Bun.
+- `bun test` covers log parsing, alerts, benchmarks, ETA and the data mix.
+
+It binds to localhost and is reached through an SSH tunnel:
 
 ```bash
 monitor/open.sh PORT root@HOST    # syncs, (re)starts it on the box, tunnels; open http://localhost:8686

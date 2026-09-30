@@ -3,39 +3,10 @@
 export type Status = "running" | "stalled" | "done" | "stopped";
 export type Level = "info" | "note" | "warn" | "alert";
 
-export interface RunSummary {
-  name: string;
-  status: Status;
-  arch?: string;
-  step: number;
-  steps: number;
-  tokens: number;
-  target: number;
-  tokS: number;
-  eta: number | null;
-  started: number | null;
-  last: number;
-  elapsed: number;
-  gpuHours: number;
-  cost: number;
-  loss: number | null;
-  loss0: number | null;
-  val: number | null;
-  val0: number | null;
-  mfu: number | null;
-  mem: number | null;
-  moe: number | null;
-  skipped: number;
-  batch: number | null;
-  seq: number | null;
-  params: number | null;
-  active: number | null;
-  benchmarks: Record<string, number>;
-}
-
 export interface TrainPoint {
   step: number;
   t: number | null;
+  tokens: number | null;
   loss: number | null;
   lr: number | null;
   gnorm: number | null;
@@ -43,11 +14,65 @@ export interface TrainPoint {
   mfu: number | null;
   mem: number | null;
   moe: number | null;
-  tokens: number | null;
 }
 
-/** step, t and one validation loss per data source plus "mean". */
-export type ValPoint = { step: number; t: number | null } & Record<string, number | null>;
+/** step, t, tokens, and one validation loss per data source plus "mean". */
+export type ValPoint = { step: number; t: number | null; tokens: number } & Record<string, number | null>;
+
+/** One benchmark evaluation of a checkpoint (eval/core.py writes RUN/evals.jsonl). */
+export interface EvalPoint {
+  step: number;
+  tokens: number;
+  t: number | null; // when training reached this checkpoint
+  examples: number; // per task; -1 = all
+  bench: Record<string, number>;
+}
+
+export interface Source {
+  key: string;
+  name: string;
+  category: string;
+  stable: number; // share of each batch in the stable phase
+  decay: number; // and in the decay phase
+  pool: number | null; // training tokens available
+  drawn: number; // tokens drawn so far
+  epochs: number | null;
+  val: number | null; // latest validation loss
+}
+
+export interface Mix {
+  sources: Source[];
+  step: number;
+  steps: number;
+  decayStart: number;
+  batch: number;
+}
+
+export interface Run {
+  name: string; // directory under runs/; an identifier, never shown
+  title: string; // plain name for people
+  status: Status;
+  step: number;
+  steps: number;
+  tokens: number;
+  target: number;
+  tokS: number;
+  eta: number | null; // seconds of training left
+  started: number | null;
+  last: number;
+  gpuHours: number;
+  cost: number;
+  params: number | null;
+  active: number | null;
+  flopsPerToken: number | null;
+  train: TrainPoint[];
+  val: ValPoint[];
+  evals: EvalPoint[];
+  evaluating: { step: number; started: number } | null; // a benchmark being scored right now
+  mix: Mix | null;
+  config: Record<string, any>;
+  args: Record<string, any>;
+}
 
 export interface GpuSample {
   time: number;
@@ -66,30 +91,14 @@ export interface Notice {
   time: number;
   level: Level;
   text: string;
-}
-
-export interface DataRow {
-  source: string;
-  stable: number;
-  decay: number;
-  pool: number | null;
-  drawn: number;
-  epochs: number | null;
-  val: number | null;
+  run: string; // title of the run it belongs to
 }
 
 export interface State {
   now: number;
   gpu: string;
   price: number;
-  totalCost: number;
-  runs: RunSummary[];
+  runs: Run[];
+  notices: Notice[];
   telemetry: GpuSample[];
-  selected?: string;
-  train?: TrainPoint[];
-  val?: ValPoint[];
-  notices?: Notice[];
-  feed?: { t: number | null; text: string }[];
-  about?: Record<string, unknown>;
-  data?: { rows: DataRow[]; decayStart: number; step: number };
 }

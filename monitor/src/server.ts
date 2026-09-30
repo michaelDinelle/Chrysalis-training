@@ -27,8 +27,7 @@ const server = Bun.serve({
   development: false,
   routes: {
     "/": index,
-    "/api/state": (req) => Response.json(board.state(new URL(req.url).searchParams.get("run")),
-      { headers: { "Cache-Control": "no-store" } }),
+    "/api/state": () => Response.json(board.state(), { headers: { "Cache-Control": "no-store" } }),
   },
   fetch: () => new Response("not found", { status: 404 }),
 });

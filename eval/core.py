@@ -3,13 +3,17 @@ compare directly (prompt templates, few-shot sampling seeds, answer spans, rando
 Runs on the GPU box.
 
   python eval/core.py runs/a-chrysalis [--ema] [--max-per-task 500]    # a run dir (its latest checkpoint) or a checkpoint dir
+  python eval/core.py runs/a-chrysalis --watch 1000 --max-per-task 500  # next to train.py: every 1000 steps as it trains
 
+Scores of checkpoints inside a run land in RUN/evals.jsonl, which the dashboard (monitor/) charts over training.
 Many examples are packed into one forward pass as separate documents; tests/test_model.py proves packed
 documents can't see each other, so this matches one-example-at-a-time scoring.
 """
 import argparse
 import csv
+import glob
 import json
+import math
 import os
 import random
 import sys
@@ -86,28 +90,36 @@ def build(item, kind, delim, shots, tok, max_len):
 
 
 @torch.no_grad()
-def forward_packed(model, seqs):
-    """Per-token loss and argmax for each sequence, all sequences in one packed forward pass."""
+def forward_packed(model, seqs, chunk=1024):
+    """Per-token loss and argmax for each sequence, all sequences in one packed forward pass. Our model's LM head runs
+    over `chunk` tokens at a time, so the [tokens, vocab] logits never exist at once and the evaluation fits on the
+    GPU next to a training run."""
     lens = [len(s) for s in seqs]
     cu = torch.tensor([0] + lens, device="cuda").cumsum(0)
     idx = torch.tensor([t for s in seqs for t in s], device="cuda")
     pos = torch.cat([torch.arange(n, device="cuda") for n in lens])
     seq = Seq(cu.int(), cu, pos, max(lens))
+    head = getattr(model, "logits", None)  # None for the HF wrapper, which returns logits directly
     with torch.autocast("cuda", dtype=torch.bfloat16):
-        logits = model(idx, seq)
-    losses = F.cross_entropy(logits[:-1], idx[1:], reduction="none")  # entry i predicts token i + 1
-    preds = logits.argmax(-1)
-    return losses, preds, idx, cu.tolist()
+        h = model.trunk(idx, seq) if head else model(idx, seq)
+    losses, preds = [], []
+    for a in range(0, len(idx), chunk):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            logits = head(h[a:a + chunk]) if head else h[a:a + chunk]
+        t = idx[a + 1:a + chunk + 1]  # entry i predicts token i + 1
+        losses.append(F.cross_entropy(logits[:len(t)], t, reduction="none"))
+        preds.append(logits.argmax(-1))
+    return torch.cat(losses), torch.cat(preds), idx, cu.tolist()
 
 
 def evaluate_task(model, tok, data, kind, shots_n, delim, budget, max_len):
     """(accuracy, answer loss): answer loss is the mean per-token loss on the correct continuation. Accuracy sits at
     chance for small models; answer loss moves smoothly from the start and predicts accuracy at scale (OLMo's
     model ladders), so it gives a benchmark signal at speed-run scale."""
-    correct, answer_loss, pending = 0, 0.0, []  # pending: (gold, kind, seq offsets, spans)
+    correct, answer_loss, scored, pending = 0, 0.0, 0, []  # pending: (gold, kind, seq offsets, spans)
 
     def flush():
-        nonlocal correct, answer_loss, pending
+        nonlocal correct, answer_loss, scored, pending
         seqs = [s for p in pending for s in p[2]]
         losses, preds, idx, cu = forward_packed(model, seqs)
         k = 0
@@ -118,15 +130,16 @@ def evaluate_task(model, tok, data, kind, shots_n, delim, budget, max_len):
                 loss = losses[base + s - 1: base + e - 1].mean().item()
                 if kind == "language_modeling":
                     scores.append(torch.equal(preds[base + s - 1: base + e - 1], idx[base + s: base + e]))
-                    answer_loss += loss
+                    answer_loss, scored = answer_loss + loss, scored + 1
                 else:
                     scores.append(loss)
                 k += 1
             if kind == "language_modeling":
                 correct += int(scores[0])
-            else:
+            else:  # a choice that is a token prefix of another has no answer tokens and scores NaN, as in nanochat
                 correct += int(scores.index(min(scores)) == gold)
-                answer_loss += scores[gold]
+                if math.isfinite(scores[gold]):  # (3 of PIQA's 1,838 examples); answer loss leaves those out
+                    answer_loss, scored = answer_loss + scores[gold], scored + 1
         pending = []
 
     total = 0
@@ -143,7 +156,7 @@ def evaluate_task(model, tok, data, kind, shots_n, delim, budget, max_len):
             total = 0
     if pending:
         flush()
-    return correct / len(data), answer_loss / len(data)
+    return correct / len(data), answer_loss / max(scored, 1)
 
 
 class HF(torch.nn.Module):
@@ -172,12 +185,96 @@ class HF(torch.nn.Module):
         return torch.cat(out)
 
 
+def core(model, tok, max_len, bundle, max_per_task, budget):
+    """CORE over the bundle's 22 tasks: one printed line per task, then the scores."""
+    tasks = yaml.safe_load(open(f"{bundle}/core.yaml"))["icl_tasks"]
+    baselines = {r["Eval Task"]: float(r["Random baseline"]) for r in csv.DictReader(open(f"{bundle}/eval_meta_data.csv"))}
+    results, centered, answer = {}, {}, {}
+    for t in tasks:
+        t0 = time.time()
+        data = [json.loads(line) for line in open(f"{bundle}/eval_data/{t['dataset_uri']}")]
+        random.Random(1337).shuffle(data)
+        if max_per_task > 0:
+            data = data[:max_per_task]
+        acc, answer[t["label"]] = evaluate_task(model, tok, data, t["icl_task_type"], t["num_fewshot"][0],
+                                                t.get("continuation_delimiter", " "), budget, max_len)
+        rb = baselines[t["label"]] / 100
+        results[t["label"]], centered[t["label"]] = acc, (acc - rb) / (1 - rb)
+        print(f"{t['label']:<35} acc {acc:.4f}  centered {centered[t['label']]:+.4f}  answer loss {answer[t['label']]:.4f}"
+              f"  ({time.time() - t0:.0f}s)", flush=True)
+    scores = dict(core=sum(centered.values()) / len(centered), answer_loss=sum(answer.values()) / len(answer),
+                  results=results, centered=centered, answer=answer)
+    print(f"CORE {scores['core']:.4f}")
+    print(f"ANSWER_LOSS {scores['answer_loss']:.4f}", flush=True)
+    return scores
+
+
+def load(model, path, ema=False):
+    """A checkpoint's weights, in `model` (built from the checkpoint's config when None). Returns (model, meta)."""
+    from safetensors.torch import load_file
+
+    meta = json.load(open(os.path.join(path, "meta.json")))
+    if model is None:
+        cfg = {k: tuple(v) if isinstance(v, list) else v for k, v in meta["config"].items()}
+        model = Model(Config(**cfg)).cuda().eval()
+    # staged on the CPU: loading straight to the GPU would briefly hold a second copy of the weights there
+    model.load_state_dict(load_file(os.path.join(path, "ema.safetensors" if ema else "model.safetensors")))
+    return model, meta
+
+
+def record(run, meta, scores, per_task, started):
+    """Appends one evaluation to RUN/evals.jsonl, which the dashboard (monitor/) charts over training. `started` and
+    `time` bracket the evaluation, so the dashboard can tell its GPU sharing apart from a real throughput problem."""
+    rec = dict(step=meta["step"], tokens=meta["tokens_seen"], started=round(started, 2), time=round(time.time(), 2),
+               examples_per_task=per_task,
+               bench={"CORE": scores["core"], "CORE answer loss": scores["answer_loss"]}, tasks=scores["centered"])
+    with open(os.path.join(run, "evals.jsonl"), "a") as f:
+        f.write(json.dumps(rec) + "\n")
+
+
+def watch(run, every, tok, bundle, args):
+    """Scores each checkpoint whose step is a multiple of `every` as the trainer saves it, until the run finishes.
+    Shares the GPU with the trainer, so it caps its own memory: measured at 5.3 GiB for the whole process on the
+    635M-parameter model's largest packs, leaving the trainer's 22.6 GiB plus 3.6 GiB free on a 32 GB card."""
+    torch.cuda.set_per_process_memory_fraction(0.17)
+    log, evals = os.path.join(run, "log.jsonl"), os.path.join(run, "evals.jsonl")
+    seen = {r["step"] for r in map(json.loads, open(evals)) if r["examples_per_task"] == args.max_per_task} \
+        if os.path.exists(evals) else set()
+    model = None
+    while True:
+        done = any('"event": "done"' in line for line in open(log))
+        for path in sorted(glob.glob(os.path.join(run, "ckpt", "step_*"))):
+            step = int(path.rsplit("_", 1)[1])
+            if step % every or step in seen:
+                continue
+            seen.add(step)
+            started = time.time()
+            marker = os.path.join(run, "evaluating.json")  # tells the dashboard why training just slowed down
+            with open(marker, "w") as f:
+                json.dump(dict(step=step, started=round(started, 2)), f)
+            try:
+                try:
+                    model, meta = load(model, path, args.ema)
+                except Exception as e:  # rotated away (the trainer keeps only the last few) before we read it
+                    print(f"step {step}: checkpoint gone before it was read ({e})", flush=True)
+                    continue
+                print(f"== step {step}", flush=True)
+                record(run, meta, core(model, tok, MAX_LEN, bundle, args.max_per_task, args.budget), args.max_per_task, started)
+            finally:
+                os.remove(marker)
+        if done:  # the final checkpoint is scored by whatever launched the run (eval/core.py RUN)
+            return
+        time.sleep(60)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", help="run dir, checkpoint dir, or hf:NAME (e.g. hf:openai-community/gpt2) to validate the harness")
     ap.add_argument("--ema", action="store_true", help="score the decay-phase EMA weights")
     ap.add_argument("--max-per-task", type=int, default=-1, help="fast proxy: first N examples per task")
     ap.add_argument("--budget", type=int, default=16384, help="tokens per packed forward pass")
+    ap.add_argument("--watch", type=int, default=0, metavar="STEPS",
+                    help="with a run dir: score every checkpoint at a multiple of STEPS while the run trains")
     ap.add_argument("--data", default=os.environ.get("CHRYSALIS_DATA", "/root/data"))
     args = ap.parse_args()
 
@@ -187,6 +284,10 @@ def main():
         urllib.request.urlretrieve(BUNDLE_URL, zpath)
         with zipfile.ZipFile(zpath) as z:
             z.extractall(args.data)
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if args.watch:
+        return watch(args.ckpt, args.watch, Tokenizer.from_file(f"{repo}/tokenizer/tokenizer.json"), bundle, args)
+    run = None
     if args.ckpt.startswith("hf:"):
         from tokenizers.processors import TemplateProcessing
 
@@ -196,41 +297,21 @@ def main():
         out_dir = f"runs/hf-{name.split('/')[-1]}"
         os.makedirs(out_dir, exist_ok=True)
     else:  # a run directory (uses ckpt/LATEST) or one checkpoint directory
-        from safetensors.torch import load_file
-
         path = args.ckpt
         if os.path.exists(os.path.join(path, "ckpt", "LATEST")):
             path = os.path.join(path, "ckpt", open(os.path.join(path, "ckpt", "LATEST")).read().strip())
-        meta = json.load(open(os.path.join(path, "meta.json")))
-        cfg = {k: tuple(v) if isinstance(v, list) else v for k, v in meta["config"].items()}
-        model = Model(Config(**cfg)).cuda().eval()
-        model.load_state_dict(load_file(os.path.join(path, "ema.safetensors" if args.ema else "model.safetensors"), device="cuda"))
-        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        model, meta = load(None, path, args.ema)
         tok, max_len, out_dir = Tokenizer.from_file(f"{repo}/tokenizer/tokenizer.json"), MAX_LEN, path
+        parent = os.path.dirname(os.path.abspath(path))
+        run = os.path.dirname(parent) if os.path.basename(parent) == "ckpt" else None
 
-    tasks = yaml.safe_load(open(f"{bundle}/core.yaml"))["icl_tasks"]
-    baselines = {r["Eval Task"]: float(r["Random baseline"]) for r in csv.DictReader(open(f"{bundle}/eval_meta_data.csv"))}
-    results, centered, answer = {}, {}, {}
-    for t in tasks:
-        t0 = time.time()
-        data = [json.loads(line) for line in open(f"{bundle}/eval_data/{t['dataset_uri']}")]
-        random.Random(1337).shuffle(data)
-        if args.max_per_task > 0:
-            data = data[: args.max_per_task]
-        acc, answer[t["label"]] = evaluate_task(model, tok, data, t["icl_task_type"], t["num_fewshot"][0],
-                            t.get("continuation_delimiter", " "), args.budget, max_len)
-        rb = baselines[t["label"]] / 100
-        results[t["label"]], centered[t["label"]] = acc, (acc - rb) / (1 - rb)
-        print(f"{t['label']:<35} acc {acc:.4f}  centered {centered[t['label']]:+.4f}  answer loss {answer[t['label']]:.4f}"
-              f"  ({time.time() - t0:.0f}s)", flush=True)
-    core = sum(centered.values()) / len(centered)
-    answer_mean = sum(answer.values()) / len(answer)
-    print(f"CORE {core:.4f}")
-    print(f"ANSWER_LOSS {answer_mean:.4f}")
+    started = time.time()
+    scores = core(model, tok, max_len, bundle, args.max_per_task, args.budget)
     out = os.path.join(out_dir, f"core{'_ema' if args.ema else ''}"
                        f"{'' if args.max_per_task < 0 else f'_{args.max_per_task}'}.json")
-    json.dump(dict(core=core, answer_loss=answer_mean, results=results, centered=centered, answer=answer),
-              open(out, "w"), indent=1)
+    json.dump(scores, open(out, "w"), indent=1)
+    if run and not args.ema:
+        record(run, meta, scores, args.max_per_task, started)
 
 
 if __name__ == "__main__":

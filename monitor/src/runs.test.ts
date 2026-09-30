@@ -2,20 +2,22 @@ import { expect, test } from "bun:test";
 import { appendFileSync, mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Run, parseLine } from "./runs.ts";
+import { Board, Run, parseLine } from "./runs.ts";
+import type { Telemetry } from "./telemetry.ts";
 
 const BATCH = 262144;
-const start = { event: "start", step: 0, arch: "chrysalis", steps: 100, tokens: 100 * BATCH, params: 1, active_non_embed: 1,
-  config: { d: 512, layers: 8 },
-  args: { batch_tokens: BATCH, seq_len: 4096, decay_frac: 0.25, mix: "a=0.75,b=0.25", decay_mix: "a=0.5,b=0.5", data: "" } };
-const window = (step: number, loss: number, tokS = 100_000) =>
-  ({ step, loss, lr: 0.005, gnorm: 0.3, tok_s: tokS, mfu: 0.4, mem_gb: 20, moe_max_load: 1.2, tokens_seen: (step + 1) * BATCH, skipped: 0 });
+const start = { event: "start", step: 0, arch: "chrysalis", steps: 100, tokens: 100 * BATCH, params: 634_765_566,
+  active_non_embed: 94_870_782, config: { d: 768, layers: 12, moe_experts: 32 },
+  args: { batch_tokens: BATCH, seq_len: 4096, decay_frac: 0.25, mix: "ew_hq=0.75,dclm=0.25", decay_mix: "ew_hq=0.5,dclm=0.5", data: "" } };
+const window = (step: number, loss: number, tokS = 100_000, time?: number) =>
+  ({ step, loss, lr: 0.005, gnorm: 0.3, tok_s: tokS, mfu: 0.4, mem_gb: 20, moe_max_load: 1.2, tokens_seen: (step + 1) * BATCH,
+    skipped: 0, ...(time == null ? {} : { time }) });
 
-function runDir(records: object[], mtime?: number) {
+function runDir(records: object[], mtime?: number, name = "r") {
   const root = mkdtempSync(join(tmpdir(), "monitor-"));
-  mkdirSync(join(root, "r"));
-  writeFileSync(join(root, "r", "log.jsonl"), records.map((r) => JSON.stringify(r)).join("\n") + "\n");
-  if (mtime) utimesSync(join(root, "r", "log.jsonl"), mtime, mtime);
+  mkdirSync(join(root, name), { recursive: true });
+  writeFileSync(join(root, name, "log.jsonl"), records.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  if (mtime) utimesSync(join(root, name, "log.jsonl"), mtime, mtime);
   return root;
 }
 
@@ -23,9 +25,22 @@ test("Python's NaN and Infinity parse as null", () => {
   expect(parseLine('{"step": 3, "loss": NaN, "gnorm": Infinity, "x": -Infinity}')).toEqual({ step: 3, loss: null, gnorm: null, x: null });
 });
 
+test("a run is named by its architecture and size, never its directory", () => {
+  const run = new Run(runDir([start]), "r");
+  run.refresh();
+  expect(run.title()).toBe("Chrysalis 635M (95M active)");
+});
+
+test("only top-level runs are main runs; grouped experiments stay off the page", () => {
+  const root = runDir([start]);
+  mkdirSync(join(root, "speedrun", "a"), { recursive: true });
+  writeFileSync(join(root, "speedrun", "a", "log.jsonl"), JSON.stringify(start) + "\n");
+  const board = new Board(root, 1, { samples: [], gpu: "test" } as unknown as Telemetry);
+  expect(board.state().runs.map((r) => r.name)).toEqual(["r"]);
+});
+
 test("records without timestamps are reconstructed backwards from the file time and tokens / tok_s", () => {
-  const recs = [start, window(0, 11), window(10, 8), window(20, 6)];
-  const run = new Run(runDir(recs, 1_000_000), "r");
+  const run = new Run(runDir([start, window(0, 11), window(10, 8), window(20, 6)], 1_000_000), "r");
   run.refresh();
   const window_s = (10 * BATCH) / 100_000; // 10 steps of 262k tokens at 100k tok/s
   expect(run.t(3)).toBeCloseTo(1_000_000, 0);
@@ -43,44 +58,88 @@ test("lines that arrive while watching are stamped on arrival; logged times are 
   expect(run.t(3)).toBe(5);
 });
 
-test("alerts: a loss spike, a non-finite loss, and throughput only when two windows in a row are slow", () => {
+test("alerts: a loss spike, a non-finite loss, and one slowdown notice per stretch of two or more slow windows", () => {
   const recs: object[] = [start];
   for (let s = 0; s < 30; s++) recs.push(window(s * 10, 3 + 0.01 * Math.sin(s)));
   recs.push(window(300, 3.6)); // spike
   recs.push(window(310, 3.0, 60_000)); // one slow window: no alert
   recs.push(window(320, 3.0));
-  recs.push(window(330, 3.0, 60_000), window(340, 3.0, 60_000)); // two in a row: alert
-  recs.push({ ...window(350, 0), loss: "NaN" }, { event: "skip", step: 351, reason: "non-finite gradient norm" });
-  const run = new Run(runDir(recs.map((r: any) => (r.loss === "NaN" ? { ...r, loss: null } : r)), 1_000_000), "r");
+  recs.push(window(330, 3.0, 60_000), window(340, 3.0, 60_000)); // two in a row: one alert for the stretch
+  recs.push({ ...window(350, 0), loss: null }, { event: "skip", step: 351, reason: "non-finite gradient norm" });
+  const run = new Run(runDir(recs, 1_000_000), "r");
   run.refresh();
   const texts = run.notices().map((n) => n.text);
   expect(texts.some((t) => t.startsWith("step 300: loss spike"))).toBe(true);
-  expect(texts.some((t) => t.startsWith("step 310: throughput"))).toBe(false);
-  expect(texts.some((t) => t.startsWith("step 340: throughput"))).toBe(true);
+  expect(texts.filter((t) => t.startsWith("steps ")).length).toBe(1);
+  expect(texts).toContain("steps 330–340: 60k tok/s, 60% of the rate before");
   expect(texts.some((t) => t.startsWith("step 350: non-finite loss"))).toBe(true);
   expect(texts.some((t) => t.startsWith("step 351: update skipped"))).toBe(true);
+});
+
+test("benchmarks: one score per step, and a slowdown while CORE shares the GPU is reported with the score", () => {
+  const recs: object[] = [{ ...start, time: 1000 }];
+  for (let s = 0; s <= 400; s += 10) recs.push(window(s, 3, s >= 200 && s <= 260 ? 50_000 : 100_000, 1000 + s));
+  const root = runDir(recs);
+  const ev = (core: number) => ({ step: 200, tokens: 200 * BATCH, started: 1195, time: 1265, examples_per_task: 500,
+    bench: { CORE: core, "CORE answer loss": 4.2 }, tasks: {} });
+  writeFileSync(join(root, "r", "evals.jsonl"), [ev(0.01), ev(0.05)].map((r) => JSON.stringify(r)).join("\n") + "\n");
+  const run = new Run(root, "r");
+  run.refresh();
+  expect(run.evals()).toEqual([{ step: 200, tokens: 200 * BATCH, t: 1190, examples: 500, bench: { CORE: 0.05, "CORE answer loss": 4.2 } }]);
+  const texts = run.notices().map((n) => n.text);
+  expect(texts).toContain("step 200 benchmarks: CORE 0.0500, answer loss 4.200 · scored in 1 min on the shared GPU, training at 50% speed meanwhile");
+  expect(texts.some((t) => t.startsWith("steps "))).toBe(false);
+});
+
+test("ETA: the usual rate, not the slowed one while a benchmark shares the GPU, plus the benchmarks still to come", () => {
+  const now = 1600;
+  const recs: object[] = [{ ...start, steps: 1000, tokens: 1000 * BATCH, time: 1000 }];
+  for (let s = 0; s <= 590; s += 10) recs.push(window(s, 3, s >= 400 && s <= 440 ? 50_000 : 100_000, 1000 + s));
+  const root = runDir(recs);
+  const ev = (step: number, started: number, time: number) =>
+    JSON.stringify({ step, tokens: step * BATCH, started, time, examples_per_task: 500, bench: { CORE: 0.1 } });
+  writeFileSync(join(root, "r", "evals.jsonl"), ev(200, 1195, 1195) + "\n" + ev(400, 1395, 1445) + "\n"); // every 200 steps
+  const run = new Run(root, "r");
+  run.refresh();
+  const d = run.data(new Set(["r"]), 1, now);
+  // 409 steps of 262k tokens left at 100k tok/s, plus the benchmarks at steps 600 and 800, each costing 50 s at half speed
+  expect(d.eta).toBeCloseTo((1000 * BATCH - 591 * BATCH) / 100_000 + 2 * 25, 0);
+});
+
+test("a benchmark still being scored (its marker file) also explains a slowdown", () => {
+  const recs: object[] = [{ ...start, time: 1000 }];
+  for (let s = 0; s <= 300; s += 10) recs.push(window(s, 3, s >= 200 ? 50_000 : 100_000, 1000 + s));
+  const root = runDir(recs);
+  const run = new Run(root, "r");
+  run.refresh();
+  expect(run.notices(undefined, 1300).some((n) => n.text.startsWith("steps 200–300"))).toBe(true);
+  writeFileSync(join(root, "r", "evaluating.json"), JSON.stringify({ step: 200, started: 1195 }));
+  expect(run.notices(undefined, 1300).some((n) => n.text.startsWith("steps "))).toBe(false);
+  expect(run.evaluating(1300)).toEqual({ step: 200, started: 1195 });
+  expect(run.evaluating(1195 + 3600)).toBeNull(); // a marker left behind by an evaluator that died
 });
 
 test("status follows the trainer process and the done event", () => {
   const now = 1_000_000;
   const run = new Run(runDir([{ ...start, time: now - 100 }, { ...window(0, 11), time: now - 10 }]), "r");
   run.refresh();
-  expect(run.summary(new Set(["r"]), 1, now).status).toBe("running");
-  expect(run.summary(new Set(["r"]), 1, now + 3600).status).toBe("stalled");
-  expect(run.summary(new Set(), 1, now).status).toBe("stopped");
+  expect(run.data(new Set(["r"]), 1, now).status).toBe("running");
+  expect(run.data(new Set(["r"]), 1, now + 3600).status).toBe("stalled");
+  expect(run.data(new Set(), 1, now).status).toBe("stopped");
 });
 
-test("data mix: tokens drawn per source across the stable and decay phases, and epochs of each pool", () => {
+test("data mix: tokens drawn per source across the stable and decay phases, epochs of each pool, plain names", () => {
   const root = runDir([start, window(89, 3)]);
-  for (const [src, pool] of [["a", 100 * BATCH], ["b", 10 * BATCH]] as const) {
+  for (const [src, pool] of [["ew_hq", 100 * BATCH], ["dclm", 10 * BATCH]] as const) {
     mkdirSync(join(root, "data", "tokens", src), { recursive: true });
     writeFileSync(join(root, "data", "tokens", src, "meta.json"), JSON.stringify({ train: pool }));
   }
   const run = new Run(root, "r");
   run.refresh();
   run.records[0].args.data = join(root, "data");
-  const rows = Object.fromEntries(run.data()!.rows.map((r) => [r.source, r]));
-  // 90 steps: 75 in the stable phase (a 75%, b 25%), 15 in the decay phase (50/50)
-  expect(rows.a!.drawn).toBeCloseTo((75 * 0.75 + 15 * 0.5) * BATCH, 0);
-  expect(rows.b!.epochs).toBeCloseTo((75 * 0.25 + 15 * 0.5) / 10, 6);
+  const rows = Object.fromEntries(run.mix()!.sources.map((r) => [r.key, r]));
+  // 90 steps: 75 in the stable phase (75% / 25%), 15 in the decay phase (50/50)
+  expect(rows.ew_hq!.drawn).toBeCloseTo((75 * 0.75 + 15 * 0.5) * BATCH, 0);
+  expect(rows.dclm!.epochs).toBeCloseTo((75 * 0.25 + 15 * 0.5) / 10, 6);
+  expect([rows.ew_hq!.name, rows.ew_hq!.category]).toEqual(["Essential-Web HQ", "web"]);
 });

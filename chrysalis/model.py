@@ -491,6 +491,18 @@ class Model(nn.Module):
         self.moes = [b.mlp for b in self.blocks if isinstance(b.mlp, MoE)]
 
     def forward(self, idx, seq, targets=None):
+        h = self.trunk(idx, seq)
+        if targets is not None:  # fused LM head + loss: never materializes the [N, vocab] logits
+            return linear_softcap_ce(h.to(torch.bfloat16), self.head.weight, targets, self.c.softcap)
+        return self.logits(h)
+
+    def logits(self, h):
+        """Softcapped logits for final hidden states (any subset of rows, so evaluation can go in chunks)."""
+        logits = self.head(h).float()
+        return self.c.softcap * torch.tanh(logits / self.c.softcap)
+
+    def trunk(self, idx, seq):
+        """Final hidden states, after the last norm and before the LM head."""
         for m in self.moes:  # eager, before the compiled blocks: refresh bf16 expert weights after an optimizer step
             m.sync()
         x = self.embed(idx)
@@ -509,11 +521,7 @@ class Model(nn.Module):
             q = self.final_res.q()
             o, lse = depth_attn(sources, q[None])
             x = merge(o[0], lse[0], x, q)
-        h = self.norm(x)
-        if targets is not None:  # K1: never materializes the [N, vocab] logits
-            return linear_softcap_ce(h.to(torch.bfloat16), self.head.weight, targets, self.c.softcap)
-        logits = self.head(h).float()
-        return self.c.softcap * torch.tanh(logits / self.c.softcap)
+        return self.norm(x)
 
 
 def matmul_params(model, blocks_only=False):

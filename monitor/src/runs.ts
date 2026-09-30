@@ -1,7 +1,8 @@
-// Run logs -> dashboard state. Read-only: tails runs/<run>/log.jsonl written by train.py, never touches training.
+// Run logs -> dashboard state. Read-only: tails runs/<run>/log.jsonl written by train.py and runs/<run>/evals.jsonl
+// written by eval/core.py, never touches training.
 import { closeSync, existsSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
-import type { DataRow, Level, Notice, RunSummary, State, Status, TrainPoint, ValPoint } from "./types.ts";
+import type { EvalPoint, Level, Mix, Notice, Run as RunData, State, Status, TrainPoint, ValPoint } from "./types.ts";
 import type { Telemetry } from "./telemetry.ts";
 
 type Rec = Record<string, any>;
@@ -10,6 +11,33 @@ const median = (xs: number[]) => {
   const s = [...xs].sort((a, b) => a - b);
   return s.length ? (s.length % 2 ? s[(s.length - 1) / 2]! : (s[s.length / 2 - 1]! + s[s.length / 2]!) / 2) : 0;
 };
+
+/** Plain names and categories of the data sources (their keys and origins are in prep/data.py). */
+export const SOURCES: Record<string, [name: string, category: string]> = {
+  ew_hq: ["Essential-Web HQ", "web"], // our high-quality subset of Essential-Web v1.0
+  dclm: ["DCLM", "web"],
+  finephrase: ["FinePhrase", "rephrased web"],
+  ufw_style: ["Ultra-FineWeb styles", "rephrased web"], // web pages rewritten in several styles
+  ufw_qa: ["Ultra-FineWeb Q&A", "rephrased web"], // web pages rewritten as questions and answers
+  finepdfs: ["FinePDFs-Edu", "PDFs"],
+  math: ["UltraData-Math", "math"],
+  code: ["UltraData-Code", "code"],
+  nemo_spec: ["Nemotron specialized", "specialized"], // NVIDIA's synthetic STEM and knowledge data
+  nemo_hq: ["Nemotron-CC HQ", "web"],
+  nemo_syn: ["Nemotron-CC synthetic", "rephrased web"],
+  nemo_dqa: ["Nemotron-CC Q&A", "rephrased web"],
+};
+
+const ARCH: Record<string, string> = { chrysalis: "Chrysalis", plain: "Standard transformer", custom: "Custom model" };
+
+const params = (n: number) => (n >= 1e9 ? `${(n / 1e9).toFixed(1)}B` : `${Math.round(n / 1e6)}M`);
+
+/** How long a benchmark took on the shared GPU, and training's speed meanwhile relative to just before. */
+function sharedCost(e: Rec, tr: TrainPoint[]): { seconds: number; speed: number | null } {
+  const during = tr.filter((p) => p.t != null && p.t > e.started && p.t <= e.time && p.tokS);
+  const before = median(tr.filter((p) => p.t != null && p.t <= e.started && p.tokS).slice(-12).map((p) => p.tokS!));
+  return { seconds: e.time - e.started, speed: during.length && before ? during.reduce((x, p) => x + p.tokS!, 0) / during.length / before : null };
+}
 
 /** One JSON record per line; Python writes NaN / Infinity for non-finite floats, which JSON.parse rejects. */
 export function parseLine(line: string): Rec | null {
@@ -83,97 +111,106 @@ export class Run {
     return this.records.find((r) => r.event === "start" || r.event === "resume") ?? {};
   }
 
+  /** "Chrysalis 635M (95M active)": architecture and size, never the directory name. */
+  title(): string {
+    const h = this.head(), name = ARCH[h.arch] ?? "Model";
+    if (!h.params) return name;
+    return (h.config?.moe_experts ?? 0) > 0 && h.active_non_embed
+      ? `${name} ${params(h.params)} (${params(h.active_non_embed)} active)` : `${name} ${params(h.params)}`;
+  }
+
   train(): TrainPoint[] {
     const out: TrainPoint[] = [];
     this.records.forEach((r, i) => {
       if ("loss" in r && "tok_s" in r)
-        out.push({ step: r.step, t: this.t(i), loss: r.loss, lr: r.lr ?? null, gnorm: r.gnorm ?? null, tokS: r.tok_s ?? null,
-          mfu: r.mfu ?? null, mem: r.mem_gb ?? null, moe: r.moe_max_load ?? null, tokens: r.tokens_seen ?? null });
+        out.push({ step: r.step, t: this.t(i), tokens: r.tokens_seen ?? null, loss: r.loss, lr: r.lr ?? null,
+          gnorm: r.gnorm ?? null, tokS: r.tok_s ?? null, mfu: r.mfu ?? null, mem: r.mem_gb ?? null, moe: r.moe_max_load ?? null });
     });
     return out;
   }
 
   val(): ValPoint[] {
-    const out: ValPoint[] = [];
-    this.records.forEach((r, i) => { if (r.val) out.push({ step: r.step, t: this.t(i), ...r.val }); });
+    const batch = this.head().args?.batch_tokens ?? 0, out: ValPoint[] = [];
+    this.records.forEach((r, i) => { if (r.val) out.push({ step: r.step, t: this.t(i), tokens: (r.step + 1) * batch, ...r.val }); });
     return out;
   }
 
-  summary(alive: Set<string>, price: number, now = Date.now() / 1000): RunSummary {
-    const head = this.head(), args = head.args ?? {}, tr = this.train(), va = this.val();
-    const done = this.records.some((r) => r.event === "done");
-    const times = this.records.map((_, i) => this.t(i) ?? 0);
-    const last = Math.max(0, ...times);
-    const running = alive.has(this.name) && !done;
-    const status: Status = done ? "done" : running ? (now - last < 600 ? "running" : "stalled") : "stopped";
-    const tps = tr.slice(-12).filter((p) => p.step > 0 && p.tokS).map((p) => p.tokS!);
-    const tokS = median(tps);
-    const lastTrain = tr.at(-1);
-    const tokens = lastTrain?.tokens ?? 0, target = head.tokens ?? 0;
-    let busy = 0; // GPU time: gaps between logged windows, minus pauses longer than an hour (a stopped run)
-    for (let k = 1; k < tr.length; k++) {
-      const a = tr[k - 1]!.t, b = tr[k]!.t;
-      if (a != null && b != null && b - a < 3600) busy += Math.max(0, b - a);
+  /** Benchmark evaluations of this run's checkpoints, one per step (a re-run replaces the earlier score). */
+  private evalRecords(): Rec[] {
+    const path = join(this.dir, "evals.jsonl");
+    if (!existsSync(path)) return [];
+    const byStep = new Map<number, Rec>();
+    for (const line of readFileSync(path, "utf8").split("\n")) {
+      const r = line ? parseLine(line) : null;
+      if (r?.bench) byStep.set(r.step, r);
     }
-    const started = this.t(0);
-    return {
-      name: this.name, status, arch: head.arch, step: lastTrain ? lastTrain.step + 1 : 0, steps: head.steps ?? 0,
-      tokens, target, tokS, eta: running && tokS && target > tokens ? (target - tokens) / tokS : null,
-      started, last, elapsed: started ? last - started : 0, gpuHours: busy / 3600, cost: (busy / 3600) * price,
-      loss: lastTrain?.loss ?? null, loss0: tr[0]?.loss ?? null, val: va.at(-1)?.mean ?? null, val0: va[0]?.mean ?? null,
-      mfu: lastTrain?.mfu ?? null, mem: lastTrain?.mem ?? null, moe: lastTrain?.moe ?? null,
-      skipped: this.records.findLast((r) => "skipped" in r)?.skipped ?? 0,
-      batch: args.batch_tokens ?? null, seq: args.seq_len ?? null, params: head.params ?? null,
-      active: head.active_non_embed ?? null, benchmarks: this.benchmarks(),
-    };
+    return [...byStep.values()].sort((a, b) => a.step - b.step);
   }
 
-  benchmarks(): Record<string, number> {
-    const out: Record<string, number> = {};
-    for (const p of [join(this.root, `${this.name}-core.log`), join(this.dir, "core.log")]) {
-      if (!existsSync(p)) continue;
-      const text = readFileSync(p, "utf8");
-      for (const [key, label] of [["CORE", "CORE"], ["ANSWER_LOSS", "answer loss"]] as const) {
-        const m = text.match(new RegExp(`^${key} ([-0-9.]+)`, "m"));
-        if (m) out[label] = Number(m[1]);
-      }
+  /** The checkpoint being scored right now: eval/core.py --watch keeps a marker file while it works. */
+  evaluating(now = Date.now() / 1000): { step: number; started: number } | null {
+    try {
+      const e = JSON.parse(readFileSync(join(this.dir, "evaluating.json"), "utf8"));
+      return now - e.started < 1800 ? e : null; // older: left behind by an evaluator that died
+    } catch {
+      return null;
     }
-    return out;
   }
 
-  /** Trainer events, automatic alerts and hand-written notices (runs/<run>/notices.jsonl), newest first. */
-  notices(): Notice[] {
+  evals(tr = this.train()): EvalPoint[] {
+    const when = (step: number) => tr.findLast((p) => p.step < step)?.t ?? null; // the checkpoint is saved after step - 1
+    return this.evalRecords().map((r) => ({ step: r.step, tokens: r.tokens, t: when(r.step), examples: r.examples_per_task,
+      bench: r.bench }));
+  }
+
+  /** Trainer events, automatic alerts, benchmark results and hand-written notes (runs/<run>/notices.jsonl). */
+  notices(title = this.title(), now = Date.now() / 1000): Notice[] {
     const out: Notice[] = [];
-    const add = (time: number | null, level: Level, text: string) => out.push({ time: time ?? 0, level, text });
+    const add = (time: number | null, level: Level, text: string) => out.push({ time: time ?? 0, level, text, run: title });
     this.records.forEach((r, i) => {
       const t = this.t(i);
       switch (r.event) {
         case "start":
-          add(t, "info", `run started: ${r.arch} ${r.config?.d}x${r.config?.layers}, ${r.steps} steps, ` +
-            `${((r.tokens ?? 0) / 1e9).toFixed(2)}B tokens`);
+          add(t, "info", `run started: ${(r.steps ?? 0).toLocaleString()} steps, ${((r.tokens ?? 0) / 1e9).toFixed(2)}B tokens`);
           break;
-        case "resume": add(t, "warn", `run resumed from the checkpoint at step ${r.step}`); break;
-        case "decay_mix": add(t, "info", `step ${r.step}: learning-rate decay began; data switched to the decay mix`); break;
-        case "skip": add(t, "alert", `step ${r.step}: update skipped (${r.reason})`); break;
-        case "preempted": add(t, "warn", `step ${r.step}: stopped by signal ${r.signal}, checkpoint saved`); break;
-        case "done": add(t, "info", `run finished at step ${r.step}, ${((r.tokens_seen ?? 0) / 1e9).toFixed(2)}B tokens`); break;
+        case "resume": add(t, "warn", `run resumed from the checkpoint at step ${r.step.toLocaleString()}`); break;
+        case "decay_mix": add(t, "info", `step ${r.step.toLocaleString()}: learning-rate decay began and the data mix switched to the decay phase`); break;
+        case "skip": add(t, "alert", `step ${r.step.toLocaleString()}: update skipped (${r.reason})`); break;
+        case "preempted": add(t, "warn", `step ${r.step.toLocaleString()}: stopped by signal ${r.signal}, checkpoint saved`); break;
+        case "done": add(t, "info", `training finished at step ${r.step.toLocaleString()}, ${((r.tokens_seen ?? 0) / 1e9).toFixed(2)}B tokens`); break;
       }
     });
-    const tr = this.train();
+    const tr = this.train(), evals = this.evalRecords(), live = this.evaluating(now);
     for (let k = 20; k < tr.length; k++) { // loss spike: above median + 6 MAD of the previous 20 windows, and +5%
       const w = tr.slice(k - 20, k).map((p) => p.loss!).filter((x) => x != null);
       const med = median(w), mad = median(w.map((x) => Math.abs(x - med))) || 1e-3, x = tr[k]!.loss;
-      if (x == null || !Number.isFinite(x)) add(tr[k]!.t, "alert", `step ${tr[k]!.step}: non-finite loss`);
+      if (x == null || !Number.isFinite(x)) add(tr[k]!.t, "alert", `step ${tr[k]!.step.toLocaleString()}: non-finite loss`);
       else if (x > med + 6 * mad && x > med * 1.05)
-        add(tr[k]!.t, "alert", `step ${tr[k]!.step}: loss spike ${x.toFixed(3)} (recent median ${med.toFixed(3)})`);
+        add(tr[k]!.t, "alert", `step ${tr[k]!.step.toLocaleString()}: loss spike ${x.toFixed(3)} (recent median ${med.toFixed(3)})`);
     }
-    for (let k = 13; k < tr.length; k++) { // throughput: two windows in a row under 80% of the median before them
-      // (one slow window follows every evaluation and checkpoint, whose time the trainer's timing includes)
-      const med = median(tr.slice(k - 13, k - 1).map((p) => p.tokS ?? 0).filter(Boolean));
-      const slow = (p: TrainPoint) => p.tokS != null && p.tokS < 0.8 * med;
-      if (tr[k]!.step > 20 && slow(tr[k - 1]!) && slow(tr[k]!))
-        add(tr[k]!.t, "warn", `step ${tr[k]!.step}: throughput ${(tr[k]!.tokS! / 1e3).toFixed(0)}k tok/s, ` +
-          `${((100 * tr[k]!.tokS!) / med).toFixed(0)}% of the recent median`);
+    // throughput: one notice per stretch of windows under 80% of the median before it. A single slow window follows
+    // every validation and checkpoint, so it takes two in a row; stretches while a benchmark shared the GPU are
+    // expected and reported with that benchmark instead.
+    const sharing = (a: number | null, b: number | null) => a != null && b != null &&
+      (evals.some((e) => e.started != null && e.started < b + 30 && e.time > a - 30) || (live != null && live.started < b + 30));
+    for (let k = 13; k < tr.length;) {
+      const base = median(tr.slice(k - 13, k - 1).map((p) => p.tokS ?? 0).filter(Boolean));
+      const slow = (p: TrainPoint) => p.tokS != null && p.tokS < 0.8 * base;
+      if (tr[k]!.step <= 20 || !slow(tr[k - 1]!) || !slow(tr[k]!)) { k++; continue; }
+      let j = k;
+      while (j + 1 < tr.length && slow(tr[j + 1]!)) j++;
+      const s = tr.slice(k - 1, j + 1), mean = s.reduce((x, p) => x + p.tokS!, 0) / s.length;
+      if (!sharing(tr[k - 2]?.t ?? s[0]!.t, s.at(-1)!.t))
+        add(s[0]!.t, "warn", `steps ${s[0]!.step.toLocaleString()}–${s.at(-1)!.step.toLocaleString()}: ` +
+          `${(mean / 1e3).toFixed(0)}k tok/s, ${((100 * mean) / base).toFixed(0)}% of the rate before`);
+      k = j + 13; // the next baseline starts after this stretch
+    }
+    for (const e of evals) {
+      const speed = e.started != null ? sharedCost(e, tr).speed : null, b = e.bench;
+      add(e.time, "note", `step ${e.step.toLocaleString()} benchmarks: CORE ${b.CORE?.toFixed(4)}` +
+        (b["CORE answer loss"] != null ? `, answer loss ${b["CORE answer loss"].toFixed(3)}` : "") +
+        (e.started ? ` · scored in ${Math.round((e.time - e.started) / 60)} min on the shared GPU` : "") +
+        (speed ? `, training at ${Math.round(100 * speed)}% speed meanwhile` : ""));
     }
     const manual = join(this.dir, "notices.jsonl");
     if (existsSync(manual))
@@ -184,33 +221,11 @@ export class Run {
     return out.sort((a, b) => b.time - a.time);
   }
 
-  feed(n = 60) {
-    const out: { t: number | null; text: string }[] = [];
-    for (let i = Math.max(0, this.records.length - n); i < this.records.length; i++) {
-      const r = this.records[i]!;
-      let text: string;
-      if (r.val) {
-        text = `step ${r.step} · validation ${r.val.mean?.toFixed(4)} · ` +
-          Object.entries(r.val).filter(([k]) => k !== "mean").map(([k, v]) => `${k} ${(v as number)?.toFixed(3)}`).join(" ");
-      } else if ("loss" in r) {
-        text = `step ${r.step} · loss ${r.loss?.toFixed(4)} · lr ${r.lr?.toExponential(2)} · grad norm ${r.gnorm?.toFixed(3)} · ` +
-          `${((r.tok_s ?? 0) / 1e3).toFixed(1)}k tok/s · MFU ${r.mfu?.toFixed(3)} · MoE max load ${r.moe_max_load?.toFixed(2)}`;
-      } else {
-        text = Object.entries(r).filter(([k]) => !["config", "args", "time"].includes(k)).map(([k, v]) => `${k} ${v}`).join(" · ");
-      }
-      out.push({ t: this.t(i), text });
-    }
-    return out.reverse();
-  }
-
-  about() {
-    const h = this.head();
-    return { config: h.config, args: h.args, flops_per_token: h.flops_per_token, accum: h.accum };
-  }
-
-  /** Per-source mix (stable and decay phases), pool size, tokens drawn so far, epochs and latest validation loss. */
-  data(): State["data"] {
+  /** Per-source share of each batch in the stable and decay phases, tokens drawn so far, epochs of each pool and the
+   * latest validation loss. The loader draws each sequence's source at these odds (chrysalis/data.py). */
+  mix(tr = this.train(), va = this.val()): Mix | null {
     const h = this.head(), a = h.args ?? {};
+    if (!a.mix) return null;
     const parse = (m?: string) => Object.fromEntries((m ?? "").split(",").filter(Boolean).map((kv) => {
       const [k, v] = kv.split("=");
       return [k!, Number(v)];
@@ -219,20 +234,54 @@ export class Run {
       const s = Object.values(m).reduce((x, y) => x + y, 0);
       return Object.fromEntries(Object.entries(m).map(([k, v]) => [k, s ? v / s : 0]));
     };
-    const mix = norm(parse(a.mix)), decayRaw = parse(a.decay_mix), decay = norm(Object.keys(decayRaw).length ? decayRaw : parse(a.mix));
+    const stable = norm(parse(a.mix)), decayRaw = parse(a.decay_mix), decay = norm(Object.keys(decayRaw).length ? decayRaw : parse(a.mix));
     const steps = h.steps ?? 0, batch = a.batch_tokens ?? 0, decayStart = Math.floor(steps * (1 - (a.decay_frac ?? 0.25)));
-    const tr = this.train(), va = this.val(), step = tr.length ? tr.at(-1)!.step + 1 : 0;
+    const step = tr.length ? tr.at(-1)!.step + 1 : 0;
     const stableTok = Math.min(step, decayStart) * batch, decayTok = Math.max(0, step - decayStart) * batch;
-    const rows: DataRow[] = [...new Set([...Object.keys(mix), ...Object.keys(decay)])].map((source) => {
+    const sources = [...new Set([...Object.keys(stable), ...Object.keys(decay)])].map((key) => {
       let pool: number | null = null;
       try {
-        pool = JSON.parse(readFileSync(join(a.data ?? "/root/data", "tokens", source, "meta.json"), "utf8")).train ?? null;
+        pool = JSON.parse(readFileSync(join(a.data ?? "/root/data", "tokens", key, "meta.json"), "utf8")).train ?? null;
       } catch { /* source not prepared on this box */ }
-      const drawn = (mix[source] ?? 0) * stableTok + (decay[source] ?? 0) * decayTok;
-      return { source, stable: mix[source] ?? 0, decay: decay[source] ?? 0, pool, drawn, epochs: pool ? drawn / pool : null,
-        val: (va.at(-1)?.[source] as number | undefined) ?? null };
+      const drawn = (stable[key] ?? 0) * stableTok + (decay[key] ?? 0) * decayTok;
+      const [name, category] = SOURCES[key] ?? [key, "other"];
+      return { key, name, category, stable: stable[key] ?? 0, decay: decay[key] ?? 0, pool, drawn,
+        epochs: pool ? drawn / pool : null, val: (va.at(-1)?.[key] as number | undefined) ?? null };
     });
-    return { rows, decayStart, step };
+    return { sources, step, steps, decayStart, batch };
+  }
+
+  data(alive: Set<string>, price: number, now = Date.now() / 1000): RunData {
+    const h = this.head(), tr = this.train(), va = this.val();
+    const done = this.records.some((r) => r.event === "done");
+    const last = Math.max(0, ...this.records.map((_, i) => this.t(i) ?? 0));
+    const running = alive.has(this.name) && !done;
+    const status: Status = done ? "done" : running ? (now - last < 600 ? "running" : "stalled") : "stopped";
+    const tokS = median(tr.slice(-12).filter((p) => p.step > 0 && p.tokS).map((p) => p.tokS!));
+    const tokens = tr.at(-1)?.tokens ?? 0, target = h.tokens ?? 0, steps = h.steps ?? 0;
+    // ETA: the usual rate (windows with no benchmark on the GPU), plus what the benchmarks still to come will cost at
+    // the rate the past ones did. Scoring the final checkpoint happens after training and isn't included.
+    const evals = this.evalRecords().filter((e) => e.started != null), live = this.evaluating(now);
+    const shared = (p: TrainPoint) => p.t != null &&
+      (evals.some((e) => p.t! > e.started && p.t! <= e.time + 30) || (live != null && p.t > live.started));
+    const rate = median(tr.slice(-60).filter((p) => p.step > 0 && p.tokS && !shared(p)).map((p) => p.tokS!)) || tokS;
+    const step = tr.length ? tr.at(-1)!.step + 1 : 0, every = evals.length > 1 ? evals[1]!.step - evals[0]!.step : 0;
+    const lost = evals.map((e) => sharedCost(e, tr)).filter((c) => c.speed != null).map((c) => c.seconds * (1 - c.speed!));
+    const ahead = every > 0 && lost.length ? Math.floor((steps - 1) / every) - Math.floor(step / every) : 0;
+    const overhead = ahead > 0 ? (ahead * lost.reduce((x, y) => x + y, 0)) / lost.length : 0;
+    let busy = 0; // GPU time: gaps between logged windows, minus pauses longer than an hour (a stopped run)
+    for (let k = 1; k < tr.length; k++) {
+      const a = tr[k - 1]!.t, b = tr[k]!.t;
+      if (a != null && b != null && b - a < 3600) busy += Math.max(0, b - a);
+    }
+    return {
+      name: this.name, title: this.title(), status, step, steps,
+      tokens, target, tokS, eta: running && rate && target > tokens ? (target - tokens) / rate + overhead : null,
+      started: this.t(0), last, gpuHours: busy / 3600, cost: (busy / 3600) * price,
+      params: h.params ?? null, active: h.active_non_embed ?? null, flopsPerToken: h.flops_per_token ?? null,
+      train: tr, val: va, evals: this.evals(tr), evaluating: this.evaluating(now), mix: this.mix(tr, va), config: h.config ?? {},
+      args: h.args ?? {},
+    };
   }
 }
 
@@ -259,38 +308,34 @@ export class Board {
 
   constructor(readonly root: string, readonly price: number, readonly telemetry: Telemetry) {}
 
-  /** runs/<name>/log.jsonl, plus one level of grouping: runs/<group>/<name>/log.jsonl. */
+  /** Main runs only: runs/<name>/log.jsonl. Experiments grouped as runs/<group>/<name> stay off the dashboard, and
+   * moving a finished run into a group (e.g. runs/archive/) retires it. */
   scan() {
-    const has = (...p: string[]) => existsSync(join(this.root, ...p, "log.jsonl"));
-    const names: string[] = [];
     for (const name of readdirSync(this.root).sort()) {
-      if (has(name)) names.push(name);
-      else if (statSync(join(this.root, name)).isDirectory())
-        for (const sub of readdirSync(join(this.root, name)).sort()) if (has(name, sub)) names.push(`${name}/${sub}`);
-    }
-    for (const name of names) {
+      if (!existsSync(join(this.root, name, "log.jsonl"))) continue;
       if (!this.runs.has(name)) this.runs.set(name, new Run(this.root, name));
       try { this.runs.get(name)!.refresh(); } catch { /* being rewritten; next poll */ }
     }
+    for (const name of this.runs.keys()) if (!existsSync(join(this.root, name, "log.jsonl"))) this.runs.delete(name);
   }
 
-  state(selected: string | null): State {
+  state(): State {
     this.scan();
-    const alive = aliveRuns(this.root);
-    const order = (s: RunSummary) => (s.status === "running" || s.status === "stalled" ? 0 : 1);
-    const runs = [...this.runs.values()].filter((r) => r.records.length);
-    const summaries = runs.map((r) => r.summary(alive, this.price)).sort((a, b) => order(a) - order(b) || b.last - a.last);
-    const sel = (selected && this.runs.get(selected)) || (summaries[0] && this.runs.get(summaries[0].name));
-    const t0 = (sel && sel.t(0)) ?? Date.now() / 1000 - 3600;
+    const alive = aliveRuns(this.root), now = Date.now() / 1000;
+    const active = (r: RunData) => (r.status === "running" || r.status === "stalled" ? 0 : 1);
+    const runs = [...this.runs.values()].filter((r) => r.records.length).map((r) => r.data(alive, this.price, now))
+      .sort((a, b) => active(a) - active(b) || (b.started ?? 0) - (a.started ?? 0));
+    const seen = new Map<string, number>(); // two runs of the same model: tell them apart by start date
+    for (const r of runs) seen.set(r.title, (seen.get(r.title) ?? 0) + 1);
+    for (const r of runs)
+      if (seen.get(r.title)! > 1 && r.started) r.title += ` · ${new Date(r.started * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+    const t0 = Math.min(now - 3600, ...runs.map((r) => r.started ?? now));
     const tel = this.telemetry.samples.filter((s) => s.time >= t0 - 60);
     const stride = Math.max(1, Math.floor(tel.length / 1500));
-    const state: State = {
-      now: Date.now() / 1000, gpu: this.telemetry.gpu, price: this.price, runs: summaries,
-      totalCost: summaries.reduce((x, s) => x + s.cost, 0), telemetry: tel.filter((_, i) => i % stride === 0).slice(-1500),
+    return {
+      now, gpu: this.telemetry.gpu, price: this.price, runs,
+      notices: runs.flatMap((r) => this.runs.get(r.name)!.notices(r.title, now)).sort((a, b) => b.time - a.time).slice(0, 100),
+      telemetry: tel.filter((_, i) => i % stride === 0).slice(-1500),
     };
-    if (sel)
-      Object.assign(state, { selected: sel.name, train: sel.train(), val: sel.val(), notices: sel.notices().slice(0, 80),
-        feed: sel.feed(), about: sel.about(), data: sel.data() });
-    return state;
   }
 }
