@@ -61,8 +61,9 @@ class LinearSoftcapCE(torch.autograd.Function):
             _softcap_ce_kernel[(hc.shape[0],)](logits, logits.stride(0), targets[s: s + chunk], losses[s: s + chunk],
                                                V, cap, 1.0 / n, WRITE_GRAD=need_grad, BLOCK=4096, num_warps=8)
             if need_grad:
-                grad_h[s: s + chunk] = logits @ w
-                grad_w.add_((logits.T @ hc).float())  # fp32 accumulation across chunks
+                torch.mm(logits, w, out=grad_h[s: s + chunk])
+                # fp32 accumulation inside the GEMM (beta=1): no bf16 rounding per chunk, no separate cast and add
+                torch.addmm(grad_w, logits.T, hc, out_dtype=torch.float32, out=grad_w)
         ctx.save_for_backward(grad_h, grad_w)
         return losses.mean()
 

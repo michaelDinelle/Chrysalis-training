@@ -12,6 +12,7 @@ import torch.nn.functional as F
 import torch.utils.checkpoint
 from torch.nn.attention.varlen import AuxRequest, varlen_attn
 
+from kernels.depth_attn import depth_attn, merge
 from kernels.grouped_gemm import grouped_linear, tile_map
 from kernels.linear_ce import linear_softcap_ce
 
@@ -238,11 +239,11 @@ class DepthAttn(nn.Module):
         self.query = nn.Parameter(torch.zeros(d))
         self.w = nn.Parameter(torch.zeros(d))  # zero-centred RMSNorm gain, as elsewhere
 
+    def q(self):
+        return (self.query * (1 + self.w)).float()
+
     def forward(self, sources):
-        q = (self.query * (1 + self.w)).float()
-        scores = torch.stack([(src.float() @ q) * torch.rsqrt(src.float().pow(2).mean(-1) + 1e-6) for src in sources])
-        a = scores.softmax(0)
-        return sum(a[i, :, None].to(src.dtype) * src for i, src in enumerate(sources))
+        return depth_attn(sources, self.q()[None])[0][0]  # K7 (kernels/depth_attn.py)
 
 
 def canonical_ids(path, vocab):
@@ -438,13 +439,17 @@ class Block(nn.Module):
                 x = x + self.engram(x, idx, seq)
             x = x + self.mix(self.n1(x), seq)
             return x + self.mlp(self.n2(x))
-        h = self.res1(sources if x is None else sources + [x])
+        # Both AttnRes calls attend over the completed sources: one K7 pass for the two queries, then each folds in
+        # its own partial sum (the block's running sum before the mixer, and after it).
+        qs = torch.stack([self.res1.q(), self.res2.q()])
+        o, lse = depth_attn(sources, qs)
+        h = o[0] if x is None else merge(o[0], lse[0], x, qs[0])
         if self.engram is not None:
             y = self.engram(h, idx, seq)
             h, x = h + y, y if x is None else x + y
         a = self.mix(self.n1(h), seq)
         x = a if x is None else x + a
-        return x + self.mlp(self.n2(self.res2(sources + [x])))
+        return x + self.mlp(self.n2(merge(o[1], lse[1], x, qs[1])))
 
 
 class Model(nn.Module):
@@ -475,7 +480,7 @@ class Model(nn.Module):
             sources, x = [x], None
             for i, b in enumerate(self.blocks):
                 if i > 0 and i % self.per_block == 0:
-                    sources, x = sources + [x], None
+                    sources, x = sources + [x.float()], None  # fp32 once, not per DepthAttn call
                 x = run(b, x, seq, idx, sources)
             x = self.final_res(sources + [x])
         h = self.norm(x)

@@ -36,10 +36,13 @@ if args.compile:
     compile_blocks(model)
 mix = {k: float(v) for k, v in (kv.split("=") for kv in args.mix.split(","))}
 loader = Loader(args.data, mix, 4096, args.micro_tokens // 4096)
+batches = [loader.batch() for _ in range(4)]  # built up front: training prefetches on a thread, so time the model only
+turn = [0]
 
 
 def micro():
-    x, y, seq = loader.batch()
+    x, y, seq = batches[turn[0] % len(batches)]
+    turn[0] += 1
     with torch.autocast("cuda", dtype=torch.bfloat16):
         model(x, seq, y).backward()
         for m in model.modules():
@@ -67,6 +70,14 @@ for name, fn, reps in (("fwd+bwd (one micro-batch)", micro, 10), ("optimizer ste
     e.record()
     torch.cuda.synchronize()
     timing[name] = s.elapsed_time(e) / reps
+host = []  # CPU time to enqueue one micro-batch from an idle GPU: close to the GPU time means launch-bound
+for _ in range(3):
+    torch.cuda.synchronize()
+    t = time.perf_counter()
+    micro()
+    host.append((time.perf_counter() - t) * 1e3)
+    torch.cuda.synchronize()
+timing["host enqueue"] = min(host)
 print(f"rung {args.rung} {args.arch} {args.set} fp8={args.fp8} compile={args.compile}: " + ", ".join(f"{k} {v:.1f} ms" for k, v in timing.items())
       + f", peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB, "
       + f"{args.micro_tokens / timing['fwd+bwd (one micro-batch)'] * 1e3:,.0f} tok/s before optimizer")

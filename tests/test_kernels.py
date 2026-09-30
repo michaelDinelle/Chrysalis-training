@@ -8,6 +8,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bench"))
+from kernels.depth_attn import depth_attn, merge as depth_merge, reference as depth_reference  # noqa: E402
 from kernels.grouped_gemm import grouped_linear, reference as gmm_reference, tile_map  # noqa: E402
 from kernels.linear_ce import linear_softcap_ce, reference  # noqa: E402
 from timing import timed  # noqa: E402
@@ -86,6 +87,40 @@ def test_grouped_gemm():
           + ", ".join(f"{k} {v:.1e}" for k, v in errs.items()))
 
 
+def test_depth_attn():
+    """K7 fused AttnRes depth attention, one and two queries: outputs, log-sum-exp and every gradient (including
+    through the log-sum-exp) against the fp32 PyTorch math; merge() must equal attending over one more source."""
+    torch.manual_seed(0)
+    for S, D, NQ in ((1, 512, 1), (4, 384, 2), (11, 640, 2), (3, 512, 1)):
+        srcs = [(torch.randn(1000, D, device="cuda") * (1 + j)).requires_grad_() for j in range(S)]
+        qs = (torch.randn(NQ, D, device="cuda") * 0.3).requires_grad_()
+        dout, dlse = torch.randn(NQ, 1000, D, device="cuda"), torch.randn(NQ, 1000, device="cuda")
+        loss = lambda o, l: (o * dout).sum() + (l * dlse).sum()
+        out, lse = depth_attn(srcs, qs)
+        got = torch.autograd.grad(loss(out, lse), [*srcs, qs])
+        rout, rlse = depth_reference(srcs, qs)
+        want = torch.autograd.grad(loss(rout, rlse), [*srcs, qs])
+        errs = dict(out=rel(out, rout), lse=rel(lse, rlse), dsrc=max(rel(a, b) for a, b in zip(got[:-1], want[:-1])),
+                    dq=rel(got[-1], want[-1]))
+        assert all(e < 1e-4 for e in errs.values()), (S, D, NQ, errs)
+    partial = torch.randn(1000, D, device="cuda")
+    merged = depth_merge(out[-1], lse[-1], partial, qs[-1])
+    direct = depth_reference([*srcs, partial], qs[-1:])[0][0]
+    errs["merge"] = rel(merged, direct)
+    assert errs["merge"] < 1e-5, errs
+    print("ok  K7 depth attention vs fp32 reference (1-11 sources, 1-2 queries, D up to 640; merge exact): "
+          + ", ".join(f"{k} {v:.1e}" for k, v in errs.items()))
+
+
+def bench_depth_attn(n=16384, d=512, S=9):
+    srcs = [torch.randn(n, d, device="cuda", requires_grad=True) for _ in range(S)]
+    qs = torch.randn(2, d, device="cuda", requires_grad=True)
+    ref = torch.compile(depth_reference)
+    for name, fn in (("torch.compile reference", ref), ("K7 fused", depth_attn)):
+        ms = 1e3 * timed(lambda: sum(t.sum() for t in fn(srcs, qs)).backward(), iters=20, warmup=3)
+        print(f"    {name:<24} {ms:6.2f} ms fwd+bwd, 2 queries over {S} sources of [{n}, {d}]")
+
+
 def bench_grouped_gemm(E=32, n=16384, k=3, d=512, f=352):
     """MoE expert matmuls (gate+up, down; fwd+bwd): K6 vs padded cuBLAS batched GEMM."""
     M = n * k
@@ -116,6 +151,8 @@ def bench_grouped_gemm(E=32, n=16384, k=3, d=512, f=352):
 
 
 if __name__ == "__main__":
+    test_depth_attn()
+    bench_depth_attn()
     test_grouped_gemm()
     bench_grouped_gemm()
     test_linear_ce_numerics()
