@@ -54,15 +54,20 @@ def build(model, lr, weight_decay=0.1, betas=(0.9, 0.95)):
     """(Muon over every Proj, AdamW over the rest). Scalars like A_log, dt_bias and sinks get no weight decay."""
     projs = [m for m in model.modules() if isinstance(m, Proj)]
     muon_ids = {id(p.weight) for p in projs}
-    decay, no_decay = [], []
+    decay, no_decay, tables = [], [], []
     for name, p in model.named_parameters():
         if id(p) in muon_ids:
             continue
-        (no_decay if p.ndim < 2 and not name.endswith(".w") else decay).append(p)
-    adamw = torch.optim.AdamW([dict(params=decay, weight_decay=weight_decay), dict(params=no_decay, weight_decay=0.0)],
-                              lr=lr, betas=betas, eps=1e-10, fused=True)
+        if name.endswith("engram.table"):
+            tables.append(p)
+        else:
+            (no_decay if p.ndim < 2 and not name.endswith(".w") else decay).append(p)
+    groups = [dict(params=decay, weight_decay=weight_decay, lr_max=lr), dict(params=no_decay, weight_decay=0.0, lr_max=lr)]
+    if tables:  # Engram memory: Adam at 5x LR, no weight decay (DeepSeek V4.1; research/02)
+        groups.append(dict(params=tables, weight_decay=0.0, lr_max=5 * lr))
+    adamw = torch.optim.AdamW(groups, lr=lr, betas=betas, eps=1e-10, fused=True)
     for g in adamw.param_groups:
-        g["lr_max"] = lr
+        g["lr"] = g["lr_max"]
     return Muon(projs, lr, weight_decay=weight_decay), adamw
 
 

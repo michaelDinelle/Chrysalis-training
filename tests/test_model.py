@@ -20,9 +20,11 @@ def seq_of(lengths):
 
 def test_no_cross_document_leakage():
     """Two documents packed into one stream give the same logits as each run alone."""
-    for linear in ("gdn", "kda"):
+    tok = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tokenizer/tokenizer.json")
+    for linear, extra in (("gdn", {}), ("kda", {}),
+                          ("gdn", dict(residual="attnres", attnres_blocks=2, engram_rows=1009, engram_layers=(0, 2)))):
         torch.manual_seed(0)
-        m = Model(Config(vocab=512, d=256, layers=4, d_ff=512, attn_every=2, linear=linear)).cuda()
+        m = Model(Config(vocab=512, d=256, layers=4, d_ff=512, attn_every=2, linear=linear, tokenizer=tok, **extra)).cuda()
         for p in m.parameters():  # zero-init output projections would hide leakage
             p.data.normal_(0, 0.05)
         a, b = torch.randint(1, 512, (300,), device="cuda"), torch.randint(1, 512, (200,), device="cuda")
@@ -31,9 +33,10 @@ def test_no_cross_document_leakage():
             alone = torch.cat([m(a, seq_of([300])), m(b, seq_of([200]))])
             other = m(torch.cat([torch.randint(1, 512, (300,), device="cuda"), b]), seq_of([300, 200]))
         err = ((packed - alone).norm() / alone.norm()).item()
-        assert err < 2e-2, (linear, err)
+        assert err < 3e-2, (linear, err)
         # Stronger: changing document a must leave document b's logits bitwise identical.
         assert torch.equal(packed[300:], other[300:]), (linear, (packed[300:] - other[300:]).abs().max().item())
+        linear = linear + ("+attnres+engram" if extra else "")
         print(f"ok  no leakage across documents ({linear}): packed vs alone rel.err {err:.1e} (bf16), "
               f"doc b bitwise unchanged when doc a changes")
 

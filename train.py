@@ -34,12 +34,14 @@ ap.add_argument("--wd", type=float, default=0.1)
 ap.add_argument("--warmup", type=int, default=100)
 ap.add_argument("--decay-frac", type=float, default=0.25)
 ap.add_argument("--clip", type=float, default=0.5)
-ap.add_argument("--ema", type=float, default=0.998, help="weight EMA during the decay phase; 0 = off")
+ap.add_argument("--ema", type=float, default=0.0, help="weight EMA over the decay phase (ablation; at rung A it scored worse than raw)")
 ap.add_argument("--linear", default="gdn", choices=["gdn", "kda"])
 ap.add_argument("--attn-every", type=int, default=4)
 ap.add_argument("--no-attn-gate", action="store_true")
 ap.add_argument("--no-sink", action="store_true")
 ap.add_argument("--no-gated-norm", action="store_true")
+ap.add_argument("--residual", default="prenorm", choices=["prenorm", "attnres"])
+ap.add_argument("--engram-rows", type=int, default=0, help="rows per Engram hash table (a prime, e.g. 262139); 0 = off")
 ap.add_argument("--compile", action="store_true", help="torch.compile each block (1.26x at rung C)")
 ap.add_argument("--fp8", action="store_true", help="FP8 hidden GEMMs via torchao (with --compile: 1.41x at rung C)")
 ap.add_argument("--eval-every", type=int, default=250)
@@ -54,9 +56,10 @@ torch.backends.cuda.matmul.allow_tf32 = True
 os.makedirs(args.out, exist_ok=True)
 d, layers, d_ff = RUNGS[args.rung]
 cfg = Config(d=d, layers=layers, d_ff=d_ff, linear=args.linear, attn_every=args.attn_every,
-             attn_gate=not args.no_attn_gate, sink=not args.no_sink, gated_norm=not args.no_gated_norm)
+             attn_gate=not args.no_attn_gate, sink=not args.no_sink, gated_norm=not args.no_gated_norm,
+             residual=args.residual, engram_rows=args.engram_rows)
 model = Model(cfg).cuda()
-non_embed = sum(p.numel() for n, p in model.named_parameters() if n.startswith("blocks"))
+non_embed = sum(p.numel() for n, p in model.named_parameters() if n.startswith("blocks") and "engram.table" not in n)
 tokens = int(args.tokens or 20 * non_embed)
 rows = args.micro_tokens // args.seq_len
 accum = args.batch_tokens // args.micro_tokens

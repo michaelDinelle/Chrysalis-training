@@ -10,9 +10,11 @@ for run in sys.argv[1:]:
     if not vals:
         continue
     v = vals[-1]
-    best = v.get("val_ema", v["val"])
-    rows.append((best["mean"], run, v["step"], v["val"]["mean"], best, steps[-1]["tok_s"] if steps else 0))
-names = [k for k in rows[0][4] if k != "mean"] if rows else []
+    ema = v.get("val_ema")
+    best = ema if ema and ema["mean"] < v["val"]["mean"] else v["val"]
+    rows.append((best["mean"], run, v["step"], v["val"]["mean"], ema["mean"] if ema else float("nan"), best,
+                 steps[-1]["tok_s"] if steps else 0))
+names = [k for k in rows[0][5] if k != "mean"] if rows else []
 print(f"{'run':<22}{'step':>6}{'val':>8}{'ema':>8}  " + "".join(f"{n:>11}" for n in names) + f"{'tok/s':>9}")
-for mean, run, step, raw, best, tps in sorted(rows):
-    print(f"{run.split('/')[-1]:<22}{step:>6}{raw:8.3f}{mean:8.3f}  " + "".join(f"{best[n]:11.3f}" for n in names) + f"{tps:9d}")
+for _, run, step, raw, ema, best, tps in sorted(rows):  # per-source columns: whichever of raw / EMA is better
+    print(f"{run.split('/')[-1]:<22}{step:>6}{raw:8.3f}{ema:8.3f}  " + "".join(f"{best[n]:11.3f}" for n in names) + f"{tps:9d}")

@@ -31,6 +31,13 @@ class Config:
     gated_norm: bool = True      # GatedNorm (Qwen3.8-Next) instead of RMSNorm before each sublayer
     softcap: float = 15.0        # logits = c * tanh(logits / c)
     clamp: float = 10.0          # SwiGLU pre-activation clamp (DeepSeek V4, GLM-5)
+    residual: str = "prenorm"    # prenorm | attnres (Block Attention Residuals, Kimi; arXiv 2603.15031)
+    attnres_blocks: int = 8      # target number of AttnRes blocks (the paper: ~8 recovers most of the gain)
+    engram_rows: int = 0         # rows per Engram hash table; 0 = off (DeepSeek Engram; arXiv 2601.07372)
+    engram_orders: tuple = (2, 3)
+    engram_heads: int = 8        # hash heads per n-gram order
+    engram_layers: tuple = (1,)  # blocks that get an Engram sublayer (early placement wins in the paper)
+    tokenizer: str = "tokenizer/tokenizer.json"  # for Engram's canonical token ids
 
 
 RUNGS = {  # RECIPE.md size ladder: (d, layers, d_ff)
@@ -186,17 +193,117 @@ class MLP(nn.Module):
         return self.down(F.silu(self.gate(x).clamp(max=self.clamp)) * self.up(x).clamp(-self.clamp, self.clamp))
 
 
+class DepthAttn(nn.Module):
+    """AttnRes: a sublayer's input is softmax attention over depth sources, scored by a learned pseudo-query against
+    RMSNorm(source) (Eqs. 2-4). The query starts at zero, so the mix starts uniform. Written without stacking the
+    sources, so backward keeps only references to them plus one score per source per token."""
+
+    def __init__(self, d):
+        super().__init__()
+        self.query = nn.Parameter(torch.zeros(d))
+        self.w = nn.Parameter(torch.zeros(d))  # zero-centred RMSNorm gain, as elsewhere
+
+    def forward(self, sources):
+        q = (self.query * (1 + self.w)).float()
+        scores = torch.stack([(src.float() @ q) * torch.rsqrt(src.float().pow(2).mean(-1) + 1e-6) for src in sources])
+        a = scores.softmax(0)
+        return sum(a[i, :, None].to(src.dtype) * src for i, src in enumerate(sources))
+
+
+def canonical_ids(path, vocab):
+    """Engram's tokenizer compression: token -> smallest id with the same NFKC-lowercased, stripped text."""
+    import unicodedata
+
+    from tokenizers import Tokenizer
+
+    tok = Tokenizer.from_file(path)
+    first, out = {}, torch.arange(vocab)
+    for i in range(vocab):
+        key = unicodedata.normalize("NFKC", tok.decode([i], skip_special_tokens=False)).lower().strip()
+        out[i] = first.setdefault(key, i)
+    return out
+
+
+def shift(x, j, pos, fill=0):
+    """x[t - j] within the same document (pos = position in document), else `fill`."""
+    if j == 0:
+        return x
+    rolled = torch.roll(x, j, 0)
+    mask = (pos >= j).view(-1, *([1] * (x.dim() - 1)))
+    return torch.where(mask, rolled, torch.as_tensor(fill, dtype=x.dtype, device=x.device))
+
+
+class Engram(nn.Module):
+    """DeepSeek Engram (arXiv 2601.07372, Eqs. 1-5): hashed suffix n-gram memory gated by the hidden state.
+
+    e_t = concat over orders n and heads k of E_nk[hash_nk(canonical suffix n-gram)];
+    alpha = sigmoid(RMSNorm(h) . RMSNorm(W_K e) / sqrt(d)); V~ = alpha * W_V e;
+    Y = SiLU(causal depthwise Conv1D(RMSNorm(V~), kernel 4, dilation max order)) + V~.
+    n-grams and the convolution never reach across a document boundary.
+    """
+
+    def __init__(self, c):
+        super().__init__()
+        self.orders, self.heads, self.rows = c.engram_orders, c.engram_heads, c.engram_rows
+        n_tab = len(self.orders) * self.heads
+        assert c.d % n_tab == 0, "d must split evenly across the hash tables"
+        self.table = nn.Parameter(torch.randn(n_tab * self.rows, c.d // n_tab) * 0.02)
+        g = torch.Generator().manual_seed(0)
+        mult = torch.randint(1, 2**31 - 1, (n_tab, max(self.orders)), generator=g) * 2 + 1  # odd multipliers
+        self.register_buffer("mult", mult, persistent=False)
+        self.register_buffer("offset", torch.arange(n_tab) * self.rows, persistent=False)
+        self.register_buffer("canon", canonical_ids(c.tokenizer, c.vocab), persistent=False)
+        self.pad = c.vocab  # stands in for tokens before the document start
+        self.wk, self.wv = Proj(c.d, c.d), Proj(c.d, c.d, zero=True)
+        self.hn, self.kn, self.vn = RMSNorm(c.d), RMSNorm(c.d), RMSNorm(c.d)
+        self.conv = nn.Parameter(torch.zeros(4, c.d))  # starts at zero: Y = V~ at init
+        self.dilation = max(self.orders)
+        self.d = c.d
+
+    def forward(self, h, idx, seq):
+        tok = self.canon[idx]
+        z = []
+        for oi, n in enumerate(self.orders):
+            hk = torch.zeros(idx.shape[0], self.heads, dtype=torch.int64, device=idx.device)
+            for j in range(n):  # multiplicative-XOR hash over the suffix n-gram (int64 products wrap)
+                hk = hk ^ (shift(tok, j, seq.pos, self.pad)[:, None] * self.mult[oi * self.heads:(oi + 1) * self.heads, j])
+            z.append(torch.remainder(hk, self.rows))
+        e = F.embedding(torch.cat(z, 1) + self.offset, self.table).flatten(1)  # [N, d]
+        k, v = self.wk(e), self.wv(e)
+        alpha = torch.sigmoid((self.hn(h).float() * self.kn(k).float()).sum(-1, keepdim=True) / math.sqrt(self.d))
+        vt = alpha.to(v.dtype) * v
+        u = self.vn(vt)
+        conv = sum(self.conv[j].to(u.dtype) * shift(u, j * self.dilation, seq.pos) for j in range(4))
+        return F.silu(conv) + vt
+
+
 class Block(nn.Module):
-    def __init__(self, c, full):
+    def __init__(self, c, full, engram=False):
         super().__init__()
         norm = (lambda: GatedNorm(c.d, c.d // 8)) if c.gated_norm else (lambda: RMSNorm(c.d))
         self.n1, self.n2 = norm(), norm()
         self.mix = Attention(c) if full else LinearAttention(c)
         self.mlp = MLP(c)
+        self.engram = Engram(c) if engram else None
+        self.attnres = c.residual == "attnres"
+        if self.attnres:
+            self.res1, self.res2 = DepthAttn(c.d), DepthAttn(c.d)
 
-    def forward(self, x, seq):
-        x = x + self.mix(self.n1(x), seq)
-        return x + self.mlp(self.n2(x))
+    def forward(self, x, seq, idx, sources=None):
+        """prenorm: x is the residual stream. attnres: x is this AttnRes block's partial sum (None at a block start)
+        and `sources` are the completed block sums, embedding first; returns the updated partial sum."""
+        if not self.attnres:
+            if self.engram is not None:
+                x = x + self.engram(x, idx, seq)
+            x = x + self.mix(self.n1(x), seq)
+            return x + self.mlp(self.n2(x))
+        h = self.res1(sources if x is None else sources + [x])
+        if self.engram is not None:
+            y = self.engram(h, idx, seq)
+            h, x = h + y, y if x is None else x + y
+        a = self.mix(self.n1(h), seq)
+        x = a if x is None else x + a
+        return x + self.mlp(self.n2(self.res2(sources + [x])))
 
 
 class Model(nn.Module):
@@ -204,15 +311,26 @@ class Model(nn.Module):
         super().__init__()
         self.c = c
         self.embed = nn.Embedding(c.vocab, c.d)
-        self.blocks = nn.ModuleList(Block(c, full=i % c.attn_every == c.attn_every - 1) for i in range(c.layers))
+        self.blocks = nn.ModuleList(Block(c, full=i % c.attn_every == c.attn_every - 1,
+                                          engram=c.engram_rows > 0 and i in c.engram_layers) for i in range(c.layers))
+        self.per_block = max(1, c.layers // c.attnres_blocks)  # layers per AttnRes block
+        self.final_res = DepthAttn(c.d) if c.residual == "attnres" else None
         self.norm = RMSNorm(c.d)
         self.head = nn.Linear(c.d, c.vocab, bias=False)
         nn.init.zeros_(self.head.weight)
 
     def forward(self, idx, seq, targets=None):
         x = self.embed(idx)
-        for b in self.blocks:
-            x = b(x, seq)
+        if self.final_res is None:
+            for b in self.blocks:
+                x = b(x, seq, idx)
+        else:  # Block AttnRes: sources = [embedding, completed block sums...], x = the current block's partial sum
+            sources, x = [x], None
+            for i, b in enumerate(self.blocks):
+                if i > 0 and i % self.per_block == 0:
+                    sources, x = sources + [x], None
+                x = b(x, seq, idx, sources)
+            x = self.final_res(sources + [x])
         h = self.norm(x)
         if targets is not None:  # K1: never materializes the [N, vocab] logits
             return linear_softcap_ce(h.to(torch.bfloat16), self.head.weight, targets, self.c.softcap)
@@ -222,7 +340,7 @@ class Model(nn.Module):
 
 def matmul_params(model):
     """Parameters that cost FLOPs per token (everything but the embedding lookup)."""
-    return sum(p.numel() for n, p in model.named_parameters() if not n.startswith("embed"))
+    return sum(p.numel() for n, p in model.named_parameters() if not n.startswith("embed") and "engram.table" not in n)
 
 
 def flops_per_token(model, seq_len):
