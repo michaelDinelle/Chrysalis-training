@@ -1,4 +1,4 @@
-# frontier-pretrain
+# Project Chrysalis
 
 A state-of-the-art small-scale LLM pretraining recipe built from the open labs' September 2026 techniques. Development runs on a single rented RTX 5090. The recipe is designed to move unchanged to H100/B200 clusters once a result is worth scaling.
 
