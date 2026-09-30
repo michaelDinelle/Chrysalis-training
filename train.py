@@ -1,20 +1,24 @@
 """Train one Chrysalis model. Runs on the GPU box.
 
-  python train.py --rung A --out runs/a-base                    # 20 tokens/param, default mix
-  python train.py --rung C --lr 0.01 --linear kda --out runs/c-kda
+  python train.py --rung A --out runs/a-chrysalis                         # full stack, 20 tokens/param
+  python train.py --rung A --arch plain --out runs/a-plain                # a strong standard transformer
+  python train.py --rung C --set moe_experts=0,residual=prenorm --out runs/c-ablation
 
-Logs JSON lines to OUT/log.jsonl; saves OUT/ckpt.pt at the end (and every --save-every steps).
+Resumes automatically from OUT/ckpt/LATEST. Checkpoints (safetensors, async, atomic, last 3 kept) every
+--save-every steps, at the end, and on SIGTERM/SIGINT/SIGUSR1 (preemption). Logs JSON lines to OUT/log.jsonl.
 """
 import argparse
 import copy
 import json
 import math
 import os
+import signal
 import time
 
 import torch
 
-from chrysalis.data import Loader
+from chrysalis.ckpt import Checkpointer
+from chrysalis.data import Loader, Prefetcher
 from chrysalis.model import RUNGS, Model, MoE, compile_blocks, flops_per_token, make_config, matmul_params, to_fp8
 from chrysalis.optim import build, set_lr, wsd
 
@@ -25,11 +29,11 @@ ap.add_argument("--rung", default="A", choices=list(RUNGS))
 ap.add_argument("--out", required=True)
 ap.add_argument("--data", default=os.environ.get("CHRYSALIS_DATA", "/root/data"))
 ap.add_argument("--mix", default="dclm=0.4,finephrase=0.2,finepdfs=0.15,math=0.1,code=0.15")
-ap.add_argument("--tokens", type=float, default=0, help="training tokens; 0 = 20 x non-embedding params")
+ap.add_argument("--tokens", type=float, default=0, help="training tokens; 0 = 20 x active non-embedding params")
 ap.add_argument("--seq-len", type=int, default=4096)
 ap.add_argument("--batch-tokens", type=int, default=262144)
-ap.add_argument("--micro-tokens", type=int, default=16384, help="per micro-batch; C+ at 16k needs --fp8 --compile")
-ap.add_argument("--lr", type=float, default=0.01)
+ap.add_argument("--micro-tokens", type=int, default=16384)
+ap.add_argument("--lr", type=float, default=0.008, help="calibrated at rung A (experiments/a_lr_sweep.sh)")
 ap.add_argument("--wd", type=float, default=0.1)
 ap.add_argument("--warmup", type=int, default=100)
 ap.add_argument("--decay-frac", type=float, default=0.25)
@@ -38,13 +42,15 @@ ap.add_argument("--ema", type=float, default=0.0, help="weight EMA over the deca
 ap.add_argument("--arch", default="chrysalis", choices=["chrysalis", "plain", "custom"],
                 help="chrysalis: the full stack; plain: a strong standard transformer; custom: Config defaults")
 ap.add_argument("--set", default="", help="Config overrides, e.g. moe_experts=0,residual=prenorm,engram_layers=1/3")
-ap.add_argument("--compile", action="store_true", help="torch.compile each block (1.26x at rung C)")
-ap.add_argument("--fp8", action="store_true", help="FP8 hidden GEMMs via torchao (with --compile: 1.41x at rung C)")
+ap.add_argument("--no-compile", action="store_true")
+ap.add_argument("--no-fp8", action="store_true")
 ap.add_argument("--eval-every", type=int, default=250)
 ap.add_argument("--eval-batches", type=int, default=8)
-ap.add_argument("--save-every", type=int, default=0)
+ap.add_argument("--save-every", type=int, default=250)
+ap.add_argument("--keep", type=int, default=3, help="checkpoints kept")
+ap.add_argument("--log-every", type=int, default=10)
 ap.add_argument("--seed", type=int, default=0)
-ap.add_argument("--max-steps", type=int, default=0, help="stop early (smoke tests); schedule still spans --tokens")
+ap.add_argument("--max-steps", type=int, default=0, help="stop after this many steps this session (schedule still spans --tokens)")
 args = ap.parse_args()
 
 torch.manual_seed(args.seed)
@@ -60,31 +66,30 @@ steps = tokens // args.batch_tokens
 fpt = flops_per_token(model, args.seq_len)
 muon, adamw = build(model, args.lr, args.wd)  # before to_fp8, which keeps the same Parameters
 opts = (muon, adamw)
-if args.fp8:
+if not args.no_fp8:
     to_fp8(model)
 
 mix = {k: float(v) for k, v in (kv.split("=") for kv in args.mix.split(","))}
-train = Loader(args.data, mix, args.seq_len, rows, "train", args.seed)
+loader = Loader(args.data, mix, args.seq_len, rows, "train", args.seed)
 val = {n: Loader(args.data, {n: 1}, args.seq_len, rows, "val").fixed_batches(args.eval_batches) for n in mix}
-ema = None
-start_step = 0
-ckpt_path = f"{args.out}/ckpt.pt"
-if os.path.exists(ckpt_path):  # resume
-    ck = torch.load(ckpt_path, map_location="cuda", weights_only=False)
-    model.load_state_dict(ck["model"])
-    muon.load_state_dict(ck["muon"])
-    adamw.load_state_dict(ck["adamw"])
-    train.load_state(ck["loader"])
-    start_step = ck["step"]
-    if ck.get("ema"):
-        ema = copy.deepcopy(model)
-        ema.load_state_dict(ck["ema"])
-
-if args.compile:  # after loading state: compiled wrappers prefix state_dict keys
+ckpt = Checkpointer(args.out, keep=args.keep)
+ema = copy.deepcopy(model) if args.ema else None
+start_step, tokens_seen = 0, 0
+latest = ckpt.latest()
+if latest:  # resume: weights, optimizer moments, loader position, RNG states
+    meta = ckpt.load(latest, model, muon, adamw, ema)
+    loader.load_state(meta["loader"])
+    start_step, tokens_seen = meta["step"], meta["tokens_seen"]
+train = Prefetcher(loader)
+if not args.no_compile:  # after loading: compiled wrappers prefix parameter names
     compile_blocks(model)
     if ema is not None:
         compile_blocks(ema)
 log = open(f"{args.out}/log.jsonl", "a")
+
+stop = {"signal": None}
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGUSR1):
+    signal.signal(sig, lambda s, f: stop.update(signal=s))
 
 
 def emit(**rec):
@@ -101,34 +106,28 @@ def evaluate(m):
         losses = []
         for x, y, seq in batches:
             with torch.autocast("cuda", dtype=torch.bfloat16):
-                losses.append(m(x, seq, y).item())
-        out[name] = sum(losses) / len(losses)
+                losses.append(m(x, seq, y))
+        out[name] = torch.stack(losses).mean().item()
     m.train()
     out["mean"] = sum(out[n] for n in val) / len(val)
     return out
 
 
-def plain(sd):
-    """State dict without torch.compile's wrapper prefix, so it loads into an uncompiled model."""
-    return {k.replace("._orig_mod", ""): v for k, v in sd.items()}
+def save(step, blocking=False):
+    ckpt.save(step, model, muon, adamw, dict(tokens_seen=tokens_seen, loader=train.state(), config=vars(cfg), args=vars(args)),
+              ema=ema, blocking=blocking)
 
 
-def save(step):
-    torch.save(dict(model=plain(model.state_dict()), muon=muon.state_dict(), adamw=adamw.state_dict(), loader=train.state(),
-                    step=step, ema=plain(ema.state_dict()) if ema else None, config=vars(cfg), args=vars(args)),
-               ckpt_path + ".tmp")
-    os.replace(ckpt_path + ".tmp", ckpt_path)
-
-
-if start_step == 0:
-    emit(event="start", rung=args.rung, params=sum(p.numel() for p in model.parameters()), non_embed=non_embed,
-         tokens=tokens, steps=steps, accum=accum, flops_per_token=fpt, config=vars(cfg), args=vars(args))
+emit(event="resume" if start_step else "start", step=start_step, rung=args.rung, arch=args.arch,
+     params=sum(p.numel() for p in model.parameters()), active_non_embed=non_embed, tokens=tokens, steps=steps,
+     accum=accum, flops_per_token=fpt, config=vars(cfg), args=vars(args))
 decay_start = int(steps * (1 - args.decay_frac))
-t0, tok_done = time.time(), 0
+t0, tok_window, skipped = time.time(), 0, 0
+step = start_step
 for step in range(start_step, steps):
     frac = wsd(step, steps, args.warmup, args.decay_frac)
     set_lr(opts, frac)
-    total = 0.0
+    total = torch.zeros((), device="cuda")
     for _ in range(accum):
         x, y, seq = train.batch()
         with torch.autocast("cuda", dtype=torch.bfloat16):
@@ -136,32 +135,45 @@ for step in range(start_step, steps):
         loss.backward()
         total += loss.detach()
     gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
-    for o in opts:
-        o.step()
+    if torch.isfinite(gnorm):  # one host sync per optimizer step
+        for o in opts:
+            o.step()
+    else:  # a non-finite gradient skips the update instead of poisoning the weights
+        skipped += 1
+        emit(event="skip", step=step, reason="non-finite gradient norm")
     model.zero_grad(set_to_none=True)
-    moe_imbalance = torch.stack([m.balance() for m in model.modules() if isinstance(m, MoE)] or [torch.ones(())]).max()
-    if args.ema and step >= decay_start:
-        if ema is None:
-            ema = copy.deepcopy(model)
+    moe_imbalance = torch.stack([m.balance() for m in model.modules() if isinstance(m, MoE)] or [torch.ones((), device="cuda")]).max()
+    if ema is not None and step >= decay_start:  # the EMA starts from the weights at the start of the decay phase
         with torch.no_grad():
-            for pe, p in zip(ema.parameters(), model.parameters()):
-                pe.lerp_(p, 1 - args.ema)
-    tok_done += args.batch_tokens
-    last = step == steps - 1 or (args.max_steps and step + 1 - start_step >= args.max_steps)
-    if step % 10 == 0 or last:
+            if step == decay_start:
+                torch._foreach_copy_(list(ema.parameters()), list(model.parameters()))
+            else:
+                torch._foreach_lerp_(list(ema.parameters()), list(model.parameters()), 1 - args.ema)
+    tokens_seen += args.batch_tokens
+    tok_window += args.batch_tokens
+    last = step == steps - 1 or bool(args.max_steps and step + 1 - start_step >= args.max_steps)
+    if step % args.log_every == 0 or last:
         torch.cuda.synchronize()
         dt = time.time() - t0
-        tps = tok_done / dt
+        tps = tok_window / dt
         loss_v = total.item()
         emit(step=step, loss=loss_v, lr=frac * args.lr, gnorm=gnorm.item(), tok_s=round(tps), mfu=round(fpt * tps / PEAK_BF16, 3),
-             mem_gb=round(torch.cuda.max_memory_allocated() / 1e9, 1), moe_max_load=round(moe_imbalance.item(), 2))
+             mem_gb=round(torch.cuda.max_memory_allocated() / 1e9, 1), moe_max_load=round(moe_imbalance.item(), 2),
+             tokens_seen=tokens_seen, skipped=skipped)
         if not math.isfinite(loss_v):
+            save(step + 1, blocking=True)
             raise SystemExit("non-finite loss")
-        t0, tok_done = time.time(), 0
+        t0, tok_window = time.time(), 0
     if step % args.eval_every == 0 or last:
         emit(step=step, val=evaluate(model), **({"val_ema": evaluate(ema)} if ema is not None else {}))
-    if (args.save_every and step % args.save_every == 0 and step > start_step) or last:
-        save(step + 1)
+    if stop["signal"] is not None:  # preemption: save synchronously and exit cleanly
+        save(step + 1, blocking=True)
+        emit(event="preempted", step=step + 1, signal=int(stop["signal"]))
+        raise SystemExit(0)
+    if last or (step + 1) % args.save_every == 0:
+        save(step + 1, blocking=last)
     if last:
         break
-emit(event="done")
+ckpt.wait()
+train.close()
+emit(event="done", step=step + 1, tokens_seen=tokens_seen)

@@ -36,22 +36,29 @@ class Loader:
             out[r] = s[i: i + self.seq_len + 1]
         return out
 
-    def batch(self, rows=None):
-        """(inputs [N], targets [N], Seq) with N = rows * seq_len."""
+    def cpu_batch(self, rows=None):
+        """Everything a step needs, as pinned CPU tensors (safe to build on a background thread)."""
         rows = self.sample_rows() if rows is None else rows
         x, y = rows[:, :-1].reshape(-1), rows[:, 1:].reshape(-1)
         n = x.size
         starts = np.union1d(np.arange(0, n, self.seq_len), np.flatnonzero(x == BOS))
         cu = np.append(starts, n)
         pos = np.arange(n) - np.repeat(starts, np.diff(cu))
+        pin = lambda a: torch.from_numpy(np.ascontiguousarray(a)).pin_memory()
+        return dict(x=pin(x), y=pin(y), cu32=pin(cu.astype(np.int32)), cu64=pin(cu), pos=pin(pos))
+
+    def to_device(self, b):
         dev = self.device
-        seq = Seq(cu32=torch.from_numpy(cu.astype(np.int32)).to(dev, non_blocking=True),
-                  cu64=torch.from_numpy(cu).to(dev, non_blocking=True),
-                  pos=torch.from_numpy(pos).to(dev, non_blocking=True),
+        g = {k: v.to(dev, non_blocking=True) for k, v in b.items()}
+        seq = Seq(cu32=g["cu32"], cu64=g["cu64"], pos=g["pos"],
                   max_len=self.seq_len)  # a fixed upper bound: a per-batch value would recompile torch.compile graphs
         torch._dynamo.mark_dynamic(seq.cu32, 0)  # the segment count changes every batch
         torch._dynamo.mark_dynamic(seq.cu64, 0)
-        return torch.from_numpy(x).to(dev, non_blocking=True), torch.from_numpy(y).to(dev, non_blocking=True), seq
+        return g["x"], g["y"], seq
+
+    def batch(self, rows=None):
+        """(inputs [N], targets [N], Seq) with N = rows * seq_len."""
+        return self.to_device(self.cpu_batch(rows))
 
     def fixed_batches(self, count):
         """Deterministic evaluation batches: consecutive rows from the start of the first shard."""
@@ -65,3 +72,41 @@ class Loader:
 
     def load_state(self, s):
         self.rng.bit_generator.state = json.loads(s)
+
+
+class Prefetcher:
+    """Builds batches on a background thread, `depth` ahead, so the GPU never waits on the loader.
+
+    Each queued batch carries the loader's RNG state *after* it was drawn; state() reports it for the last batch
+    handed out, so a checkpoint resumes exactly at the next unconsumed batch however many were prefetched.
+    """
+
+    def __init__(self, loader, depth=3):
+        import queue
+        import threading
+
+        self.loader, self.q = loader, queue.Queue(maxsize=depth)
+        self._state = loader.state()
+        self._stop = False
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        while not self._stop:
+            b = self.loader.cpu_batch()
+            self.q.put((b, self.loader.state()))
+
+    def batch(self):
+        b, self._state = self.q.get()
+        return self.loader.to_device(b)
+
+    def state(self):
+        return self._state
+
+    def close(self):
+        self._stop = True
+        try:
+            while True:
+                self.q.get_nowait()
+        except Exception:
+            pass

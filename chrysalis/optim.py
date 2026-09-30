@@ -24,31 +24,41 @@ def orthogonalize(g):
 
 
 class Muon(torch.optim.Optimizer):
-    """Nesterov momentum 0.95, update RMS matched to AdamW (0.18 * sqrt(max(m, n))), cautious decay ∝ lr²."""
+    """Nesterov momentum 0.95, update RMS matched to AdamW (0.18 * sqrt(max(m, n))), cautious decay ∝ lr².
+
+    Matrices whose per-head (or per-expert) blocks share a shape are orthogonalized together in one batched
+    Newton-Schulz, so a step launches a few dozen kernels instead of ~40 per matrix.
+    """
 
     def __init__(self, params_heads, lr, momentum=0.95, weight_decay=0.1):
         """params_heads: (parameter, heads) pairs. 2-D: `heads` row blocks orthogonalized separately.
         3-D (MoE experts [E, out, in]): each expert's matrix separately."""
         super().__init__([p for p, _ in params_heads], dict(lr=lr, lr_max=lr, momentum=momentum, weight_decay=weight_decay))
-        self.heads = {p: h for p, h in params_heads}
+        self.block_shape = {p: (tuple(p.shape[1:]) if p.ndim == 3 else (p.shape[0] // h, p.shape[1])) for p, h in params_heads}
+        self.by_shape = {}
+        for p, _ in params_heads:
+            self.by_shape.setdefault(self.block_shape[p], []).append(p)
 
     @torch.no_grad()
     def step(self):
-        for group in self.param_groups:
-            lr, mom = group["lr"], group["momentum"]
-            decay = group["weight_decay"] * lr / group["lr_max"]  # per-step decay lr * decay ∝ lr²
-            for p in group["params"]:
-                if p.grad is None:
-                    continue
-                buf = self.state[p].setdefault("m", torch.zeros_like(p, dtype=torch.float32))
-                buf.mul_(mom).add_(p.grad)
-                u = p.grad.float().add(buf, alpha=mom)
-                h = self.heads[p]
-                blocks = u if u.ndim == 3 else u.view(h, u.shape[0] // h, u.shape[1])
-                m, n = blocks.shape[-2:]
-                u = orthogonalize(blocks).view_as(p).float() * (0.18 * max(m, n) ** 0.5)
+        group = self.param_groups[0]
+        lr, mom = group["lr"], group["momentum"]
+        decay = group["weight_decay"] * lr / group["lr_max"]  # per-step decay lr * decay ∝ lr²
+        for shape, params in self.by_shape.items():
+            params = [p for p in params if p.grad is not None]
+            if not params:
+                continue
+            bufs = [self.state[p].setdefault("m", torch.zeros_like(p, dtype=torch.float32)) for p in params]
+            grads = [p.grad.float() for p in params]
+            torch._foreach_mul_(bufs, mom)
+            torch._foreach_add_(bufs, grads)
+            updates = torch._foreach_add(grads, bufs, alpha=mom)  # Nesterov
+            blocks = torch.cat([u.view(-1, *shape) for u in updates])
+            ortho = orthogonalize(blocks).float() * (0.18 * max(shape) ** 0.5)
+            for p, o in zip(params, ortho.split([u.numel() // (shape[0] * shape[1]) for u in updates])):
+                o = o.view_as(p)
                 # cautious decay: only where the update already pushes the weight toward zero
-                p.add_(u + decay * p * ((u * p) > 0), alpha=-lr)
+                p.add_(o + decay * p * ((o * p) > 0), alpha=-lr)
 
 
 def build(model, lr, weight_decay=0.1, betas=(0.9, 0.95)):

@@ -2,7 +2,7 @@
 compare directly (prompt templates, few-shot sampling seeds, answer spans, random-baseline centering).
 Runs on the GPU box.
 
-  python eval/core.py runs/a-base/ckpt.pt [--ema] [--max-per-task 500]
+  python eval/core.py runs/a-chrysalis [--ema] [--max-per-task 500]    # a run dir (its latest checkpoint) or a checkpoint dir
 
 Many examples are packed into one forward pass as separate documents; tests/test_model.py proves packed
 documents can't see each other, so this matches one-example-at-a-time scoring.
@@ -153,12 +153,23 @@ class HF(torch.nn.Module):
 
     def forward(self, idx, seq):
         cu = seq.cu64.tolist()
-        return torch.cat([self.m(idx[s:e][None]).logits[0].float() for s, e in zip(cu, cu[1:])])
+        parts = [idx[s:e] for s, e in zip(cu, cu[1:])]
+        out, i = [], 0
+        while i < len(parts):  # right-padded batches (safe for a causal model), padding kept under ~8k tokens
+            j = i + 1
+            while j < len(parts) and (j + 1 - i) * max(len(p) for p in parts[i:j + 1]) <= 8192:
+                j += 1
+            group = parts[i:j]
+            batch = torch.nn.utils.rnn.pad_sequence(group, batch_first=True)
+            logits = self.m(batch).logits.float()
+            out += [logits[k, :len(p)] for k, p in enumerate(group)]
+            i = j
+        return torch.cat(out)
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("ckpt", help="checkpoint path, or hf:NAME (e.g. hf:openai-community/gpt2) to validate the harness")
+    ap.add_argument("ckpt", help="run dir, checkpoint dir, or hf:NAME (e.g. hf:openai-community/gpt2) to validate the harness")
     ap.add_argument("--ema", action="store_true", help="score the decay-phase EMA weights")
     ap.add_argument("--max-per-task", type=int, default=-1, help="fast proxy: first N examples per task")
     ap.add_argument("--budget", type=int, default=16384, help="tokens per packed forward pass")
@@ -179,12 +190,18 @@ def main():
         tok.post_processor = TemplateProcessing(single="<|endoftext|> $A", special_tokens=[("<|endoftext|>", 50256)])
         out_dir = f"runs/hf-{name.split('/')[-1]}"
         os.makedirs(out_dir, exist_ok=True)
-    else:
-        ck = torch.load(args.ckpt, map_location="cuda", weights_only=False)
-        model = Model(Config(**ck["config"])).cuda().eval()
-        model.load_state_dict(ck["ema"] if args.ema else ck["model"])
+    else:  # a run directory (uses ckpt/LATEST) or one checkpoint directory
+        from safetensors.torch import load_file
+
+        path = args.ckpt
+        if os.path.exists(os.path.join(path, "ckpt", "LATEST")):
+            path = os.path.join(path, "ckpt", open(os.path.join(path, "ckpt", "LATEST")).read().strip())
+        meta = json.load(open(os.path.join(path, "meta.json")))
+        cfg = {k: tuple(v) if isinstance(v, list) else v for k, v in meta["config"].items()}
+        model = Model(Config(**cfg)).cuda().eval()
+        model.load_state_dict(load_file(os.path.join(path, "ema.safetensors" if args.ema else "model.safetensors"), device="cuda"))
         repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        tok, max_len, out_dir = Tokenizer.from_file(f"{repo}/tokenizer/tokenizer.json"), MAX_LEN, os.path.dirname(args.ckpt)
+        tok, max_len, out_dir = Tokenizer.from_file(f"{repo}/tokenizer/tokenizer.json"), MAX_LEN, path
 
     tasks = yaml.safe_load(open(f"{bundle}/core.yaml"))["icl_tasks"]
     baselines = {r["Eval Task"]: float(r["Random baseline"]) for r in csv.DictReader(open(f"{bundle}/eval_meta_data.csv"))}

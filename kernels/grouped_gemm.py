@@ -26,7 +26,7 @@ def _configs():
     return out
 
 
-@triton.autotune(configs=_configs(), key=["N", "K"])
+@triton.autotune(configs=_configs(), key=["N", "K"], cache_results=True)  # cached: resumed runs pick the same kernels
 @triton.jit
 def _gmm_kernel(A, B, C, tile_expert, tile_row, offs, N, K,
                 s_am, s_ak, s_be, s_bk, s_bn, s_cm, s_cn,
@@ -63,7 +63,7 @@ def _wgrad_configs():
     return out
 
 
-@triton.autotune(configs=_wgrad_configs(), key=["N", "K"])
+@triton.autotune(configs=_wgrad_configs(), key=["N", "K"], cache_results=True)
 @triton.jit
 def _wgrad_kernel(G, X, W, offs, N, K, s_gm, s_gn, s_xm, s_xk, s_we, s_wn, s_wk,
                   BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_R: tl.constexpr):
