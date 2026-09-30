@@ -1,0 +1,20 @@
+# Notes for Claude
+
+Read README.md and RECIPE.md first. The research notes in research/ are dated 2026-09-29. Re-verify anything time-sensitive, such as prices, tool versions and open issues.
+
+## User
+
+- Wants a state-of-the-art pretraining recipe built from the newest open-lab techniques, developed on one rented RTX 5090, then scaled to a large cluster once affordable.
+- Hardware: binned M4 Max Mac Studio (14C CPU / 32C GPU, 36 GB), no Nvidia GPU. Rents 5090s on Vast.ai.
+- Treats nanochat as an outdated baseline to beat, not something to build on.
+- Prefers hand-written CUDA kernels. The evidence-based policy is in RECIPE.md §Kernels. Discuss changes to it; don't silently override it either way.
+- Casual and direct; wants verdicts, not surveys.
+
+## Working rules
+
+- **Search before naming.** Find out what the current frontier is (release timelines, leaderboards, lab names) before naming models or techniques, because training data goes stale. Verify model names the user gives: "Qwen 4" was announced as in training on 2026-09-22, and the released preview was Qwen3.8-Flash-Next.
+- **Primary sources.** Read tech reports, arXiv papers, model cards and repos. Cite URLs and mark anything unverified.
+- **Benchmarks, not just loss.** Judge techniques on benchmarks too. Several labs found loss alone overstated or understated a gain (n-gram tables, NoPE, mHC variants).
+- **Scale test.** A technique counts only if its compute multiplier holds across at least three ladder rungs.
+- **Portable kernels.** Keep kernels portable across sm_120, sm_90 and sm_100. Use libraries first, Triton for custom kernels, and give every custom op a PyTorch reference and a numerics test.
+- **Data licenses.** Use commercial-safe data only; no CC BY-NC sources.
