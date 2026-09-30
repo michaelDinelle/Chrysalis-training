@@ -168,9 +168,7 @@ def selftest():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", action="store_true", help="CPU-only check of the reference")
-    # Default: exactly the kernel paths the model runs. kda-kimi (FLA's in-kernel Kimi gate, dt_bias gradient 4-7% off)
-    # is never called; check it on demand with --kinds kda-kimi to see whether upstream has fixed it.
-    ap.add_argument("--kinds", default="gdn,kda,kda-kimi-pt")
+    ap.add_argument("--kinds", default="gdn,kda,kda-kimi,kda-kimi-pt")
     args = ap.parse_args()
     if args.selftest:
         return selftest()
@@ -186,7 +184,9 @@ def main():
         docs = torch.tensor([0, 700, 1300, 2048], device="cuda")  # packed documents, as in training
         verdicts.append(compare(kind, 1, 2048, 8, 128, cu_seqlens=docs))
         verdicts.append(long_run(kind))
-    print("\nOVERALL:", "FAIL" if "FAIL" in verdicts else "WARN" if "WARN" in verdicts else "PASS")
+    # kda-kimi (FLA's in-kernel Kimi gate) is checked to track the upstream bug; the model never uses it (kda-kimi-pt).
+    used = [v for k, v in zip([k for k in args.kinds.split(",") for _ in range(4)], verdicts) if k != "kda-kimi"]
+    print("\nOVERALL (kernels the model uses):", "FAIL" if "FAIL" in used else "WARN" if "WARN" in used else "PASS")
 
 
 if __name__ == "__main__":
