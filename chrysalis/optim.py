@@ -30,41 +30,53 @@ class Muon(torch.optim.Optimizer):
     Newton-Schulz, so a step launches a few dozen kernels instead of ~40 per matrix.
     """
 
-    def __init__(self, params_heads, lr, momentum=0.95, weight_decay=0.1):
-        """params_heads: (parameter, heads) pairs. 2-D: `heads` row blocks orthogonalized separately.
-        3-D (MoE experts [E, out, in]): each expert's matrix separately."""
-        super().__init__([p for p, _ in params_heads], dict(lr=lr, lr_max=lr, momentum=momentum, weight_decay=weight_decay))
-        self.block_shape = {p: (tuple(p.shape[1:]) if p.ndim == 3 else (p.shape[0] // h, p.shape[1])) for p, h in params_heads}
+    def __init__(self, params_blocks, lr, momentum=0.95, weight_decay=0.1):
+        """params_blocks: (parameter, block shape) pairs; the parameter is viewed as a stack of blocks of that shape
+        (attention heads, MoE experts' gate/up/down matrices), each orthogonalized separately."""
+        super().__init__([p for p, _ in params_blocks], dict(lr=lr, lr_max=lr, momentum=momentum, weight_decay=weight_decay))
+        self.block_shape = dict(params_blocks)
         self.by_shape = {}
-        for p, _ in params_heads:
-            self.by_shape.setdefault(self.block_shape[p], []).append(p)
+        for p, shape in params_blocks:
+            self.by_shape.setdefault(shape, []).append(p)
+
+    CHUNK = 32 * 2**20  # elements per batched Newton-Schulz: caps the step's temporaries at a few hundred MB
 
     @torch.no_grad()
     def step(self):
         group = self.param_groups[0]
         lr, mom = group["lr"], group["momentum"]
         decay = group["weight_decay"] * lr / group["lr_max"]  # per-step decay lr * decay ∝ lr²
-        for shape, params in self.by_shape.items():
-            params = [p for p in params if p.grad is not None]
-            if not params:
-                continue
-            # bf16 momentum (DeepSeek V3 keeps optimizer moments in bf16): 2 bytes per matrix parameter instead of 4
-            bufs = [self.state[p].setdefault("m", torch.zeros_like(p, dtype=torch.bfloat16)) for p in params]
-            grads = [p.grad for p in params]
-            torch._foreach_lerp_(bufs, [g.bfloat16() for g in grads], 1 - mom)  # m = mom*m + (1-mom)*g
-            updates = torch._foreach_add([g.float() for g in grads], [b.float() for b in bufs], alpha=mom / (1 - mom))
-            blocks = torch.cat([u.view(-1, *shape) for u in updates])
-            ortho = orthogonalize(blocks).float() * (0.18 * max(shape) ** 0.5)
-            for p, o in zip(params, ortho.split([u.numel() // (shape[0] * shape[1]) for u in updates])):
-                o = o.view_as(p)
-                # cautious decay: only where the update already pushes the weight toward zero
-                p.add_(o + decay * p * ((o * p) > 0), alpha=-lr)
+        for shape, all_params in self.by_shape.items():
+            chunk, size = [], 0
+            for p in [p for p in all_params if p.grad is not None] + [None]:
+                if p is not None and (not chunk or size + p.numel() <= self.CHUNK):
+                    chunk.append(p)
+                    size += p.numel()
+                    continue
+                if chunk:
+                    self._update(chunk, shape, lr, mom, decay)
+                chunk, size = ([p], p.numel()) if p is not None else ([], 0)
+
+    def _update(self, params, shape, lr, mom, decay):
+        # bf16 momentum (DeepSeek V3 keeps optimizer moments in bf16): 2 bytes per matrix parameter instead of 4
+        bufs = [self.state[p].setdefault("m", torch.zeros_like(p, dtype=torch.bfloat16)) for p in params]
+        grads = [p.grad for p in params]
+        torch._foreach_lerp_(bufs, [g.bfloat16() for g in grads], 1 - mom)  # m = mom*m + (1-mom)*g
+        updates = torch._foreach_add([g.float() for g in grads], [b.float() for b in bufs], alpha=mom / (1 - mom))
+        blocks = torch.cat([u.view(-1, *shape) for u in updates])
+        ortho = orthogonalize(blocks).float() * (0.18 * max(shape) ** 0.5)
+        for p, o in zip(params, ortho.split([u.numel() // (shape[0] * shape[1]) for u in updates])):
+            o = o.view_as(p)
+            # cautious decay: only where the update already pushes the weight toward zero
+            p.add_(o + decay * p * ((o * p) > 0), alpha=-lr)
 
 
 def build(model, lr, weight_decay=0.1, betas=(0.9, 0.95)):
     """(Muon over every Proj, AdamW over the rest). Scalars like A_log, dt_bias and sinks get no weight decay."""
-    projs = [(m.weight, m.heads) for m in model.modules() if isinstance(m, Proj)]
-    projs += [(p, p.shape[0]) for m in model.modules() if isinstance(m, MoE) for p in (m.w_gate, m.w_up, m.w_down)]
+    projs = [(m.weight, (m.weight.shape[0] // m.heads, m.weight.shape[1])) for m in model.modules() if isinstance(m, Proj)]
+    for m in model.modules():
+        if isinstance(m, MoE):  # each expert's gate, up and down matrices separately
+            projs += [(m.w_gu, (m.f, m.w_gu.shape[2])), (m.w_down, tuple(m.w_down.shape[1:]))]
     muon_ids = {id(p) for p, _ in projs}
     decay, no_decay, tables = [], [], []
     for name, p in model.named_parameters():

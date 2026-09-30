@@ -60,10 +60,10 @@ class Loader:
     def to_device(self, b):
         dev = self.device
         g = {k: v.to(dev, non_blocking=True) for k, v in b.items()}
-        seq = Seq(cu32=g["cu32"], cu64=g["cu64"], pos=g["pos"],
+        seq = Seq(cu32=g["cu32"], cu64=g["cu64"], pos=g["pos"], cu_cpu=b["cu64"],
                   max_len=self.seq_len)  # a fixed upper bound: a per-batch value would recompile torch.compile graphs
-        torch._dynamo.mark_dynamic(seq.cu32, 0)  # the segment count changes every batch
-        torch._dynamo.mark_dynamic(seq.cu64, 0)
+        for t in (seq.cu32, seq.cu64, seq.cu_cpu):  # the segment count changes every batch
+            torch._dynamo.mark_dynamic(t, 0)
         return g["x"], g["y"], seq
 
     def batch(self, rows=None):

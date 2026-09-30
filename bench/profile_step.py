@@ -42,6 +42,9 @@ def micro():
     x, y, seq = loader.batch()
     with torch.autocast("cuda", dtype=torch.bfloat16):
         model(x, seq, y).backward()
+        for m in model.modules():
+            if hasattr(m, "commit"):
+                m.commit()
 
 
 def opt():
@@ -70,6 +73,8 @@ print(f"rung {args.rung} {args.arch} {args.set} fp8={args.fp8} compile={args.com
 if args.no_profile:
     raise SystemExit
 
+micro()  # steady state: gradients already exist, so the profile includes gradient accumulation like 31 of 32 micro-batches
+torch.cuda.synchronize()
 t_wall = time.time()
 with profile(activities=[ProfilerActivity.CUDA]) as prof:
     micro()
@@ -79,6 +84,7 @@ t_wall = (time.time() - t_wall) * 1e3
 # Bucket kernels by what they are, so the answer is "which kernel to write", not a list of 300 names.
 buckets = defaultdict(float)
 rules = [("K1 head + CE kernel", ("softcap_ce",)),
+         ("K6 MoE expert GEMMs (Triton)", ("_gmm_kernel", "_wgrad_kernel")),
          ("MoE dispatch/combine/sort/topk (index, scatter, gather, sort, topk, kthvalue)",
           ("index", "scatter", "gather", "sort", "topk", "kthvalue", "radix", "bincount", "cumsum")),
          ("lm head + softcap + cross-entropy", ("cross_entropy", "log_softmax", "nll_loss", "tanh")),

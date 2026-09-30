@@ -98,9 +98,11 @@ def bench_grouped_gemm(E=32, n=16384, k=3, d=512, f=352):
     wd = torch.randn(E, d, f, device="cuda", requires_grad=True)
     buf = torch.randn(E, (M // E + 127) // 128 * 128, d, device="cuda", dtype=torch.bfloat16, requires_grad=True)
 
+    wgu_b, wd_b = wgu.detach().bfloat16(), wd.detach().bfloat16()
+
     def k6():
-        h = grouped_linear(x, wgu, offs, tiles)[:, :f].contiguous()
-        grouped_linear(h, wd, offs, tiles).float().sum().backward()
+        h = grouped_linear(x, wgu, offs, tiles, wgu_b)[:, :f].contiguous()
+        grouped_linear(h, wd, offs, tiles, wd_b).float().sum().backward()
 
     def bmm():
         with torch.autocast("cuda", dtype=torch.bfloat16):

@@ -63,15 +63,17 @@ def test_moe_matches_naive():
     m.w_down.data.normal_(0, 0.05)
     m.bias.data.normal_(0, 0.1)  # selection bias must pick experts but not weight them
     x = torch.randn(300, 256, device="cuda")
-    bias = m.bias.clone()  # a training forward updates the bias for the next batch
+    bias = m.bias.clone()
     y = m(x)
+    m.commit()  # applies the next batch's bias; routing above used `bias`
     scores = torch.sqrt(F.softplus(m.router(x)))
     idx = (scores + bias).topk(3, -1).indices
     ref = m.shared(x).clone()
     for t in range(300):
         w = scores[t, idx[t]] / scores[t, idx[t]].sum()
         for j, e in enumerate(idx[t]):
-            h = F.silu((m.w_gate[e] @ x[t]).clamp(max=10)) * (m.w_up[e] @ x[t]).clamp(-10, 10)
+            gate, up = m.w_gu[e, :m.f], m.w_gu[e, m.f:]
+            h = F.silu((gate @ x[t]).clamp(max=10)) * (up @ x[t]).clamp(-10, 10)
             ref[t] += w[j] * (m.w_down[e] @ h)
     err = ((y - ref).norm() / ref.norm()).item()
     assert err < 1e-2, err  # experts run in bf16 on K6; the reference is fp32
@@ -92,6 +94,7 @@ def test_quantile_balancing():
     for _ in range(6):
         with torch.no_grad():
             m(x)
+        m.commit()
         loads.append(m.balance().item())
     assert loads[0] > 1.5 and loads[-1] < 1.1, loads
     print(f"ok  Quantile Balancing: max/mean expert load {' -> '.join(f'{v:.2f}' for v in loads)}")

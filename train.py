@@ -86,6 +86,7 @@ if latest:  # resume: weights, optimizer moments, loader position, RNG states
     loader.load_state(meta["loader"])
     start_step, tokens_seen = meta["step"], meta["tokens_seen"]
 train = Prefetcher(loader)
+moes = [m for m in model.modules() if isinstance(m, MoE)]
 if not args.no_compile:  # after loading: compiled wrappers prefix parameter names
     compile_blocks(model)
     if ema is not None:
@@ -139,6 +140,8 @@ for step in range(start_step, steps):
         with torch.autocast("cuda", dtype=torch.bfloat16):
             loss = model(x, seq, y) / accum
         loss.backward()
+        for m in moes:
+            m.commit()
         total += loss.detach()
     gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
     if torch.isfinite(gnorm):  # one host sync per optimizer step
@@ -148,7 +151,7 @@ for step in range(start_step, steps):
         skipped += 1
         emit(event="skip", step=step, reason="non-finite gradient norm")
     model.zero_grad(set_to_none=True)
-    moe_imbalance = torch.stack([m.balance() for m in model.modules() if isinstance(m, MoE)] or [torch.ones((), device="cuda")]).max()
+    moe_imbalance = torch.stack([m.balance() for m in moes] or [torch.ones((), device="cuda")]).max()
     if ema is not None and step >= decay_start:  # the EMA starts from the weights at the start of the decay phase
         with torch.no_grad():
             if step == decay_start:

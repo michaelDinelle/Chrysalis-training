@@ -45,6 +45,7 @@ class Config:
     moe_shared: int = 1          # shared experts, always active
     moe_dense_layers: int = 1    # the first layers stay dense (DeepSeek, Kimi, MiniMax)
     moe_recompute: bool = False  # recompute the expert FFN in backward instead of storing it (memory for compute)
+    recompute: bool = False      # activation checkpointing per block: store block inputs, recompute the rest in backward
 
 
 RUNGS = {  # RECIPE.md size ladder: (d, layers, d_ff)
@@ -53,7 +54,9 @@ RUNGS = {  # RECIPE.md size ladder: (d, layers, d_ff)
 }
 
 ARCHS = {  # presets; every chrysalis piece has a frontier-lab precedent (README / ROADMAP)
-    "chrysalis": dict(residual="attnres", engram_rows=262139, moe_experts=32),  # sized per rung by make_config
+    # Engram: 16 tables x 81929 rows = 20x the vocabulary in slots; Qwen3.8-Next found loss keeps falling with more
+    # slots but benchmarks saturate beyond ~20x (research/03). MoE experts are sized per rung by make_config.
+    "chrysalis": dict(residual="attnres", engram_rows=81929, moe_experts=32),
     "plain": dict(attn_every=1, attn_gate=False, sink=False, gated_norm=False),  # a strong standard transformer
     "custom": {},
 }
@@ -65,7 +68,7 @@ def make_config(rung, arch="chrysalis", overrides=""):
     c = dict(d=d, layers=layers, d_ff=d_ff, **ARCHS[arch])
     if arch == "chrysalis" and rung in "DEF":  # one 32 GB GPU: 32 experts at rung E alone would be 3.5B parameters.
         # A-C (the ablation ladder) keep 32 experts; on a cluster, expert parallelism removes this limit.
-        c.update(moe_experts={"D": 16, "E": 8, "F": 8}[rung], engram_rows={"D": 131071, "E": 65521, "F": 65521}[rung])
+        c.update(moe_experts={"D": 16, "E": 8, "F": 8}[rung])
     if arch == "chrysalis" and rung in "CDEF":
         c.update(moe_recompute=True)
     fields = Config.__dataclass_fields__
@@ -83,6 +86,7 @@ class Seq:
     cu64: torch.Tensor  # [S+1] int64, for FLA
     pos: torch.Tensor   # [N] position within its segment
     max_len: int
+    cu_cpu: torch.Tensor | None = None  # cu64 on the host: FLA then builds its chunk indices without a device sync
 
 
 class Proj(nn.Linear):
@@ -196,18 +200,18 @@ class LinearAttention(nn.Module):
         from fla.ops.kda import chunk_kda
 
         n = x.shape[0]
-        qkv, _ = self.conv(self.qkv(x)[None], cu_seqlens=seq.cu64)
+        qkv, _ = self.conv(self.qkv(x)[None], cu_seqlens=seq.cu64, cu_seqlens_cpu=seq.cu_cpu)
         q, k, v = qkv.view(1, n, 3, self.h, self.hd).unbind(2)
         bf = torch.bfloat16  # FLA's kernels need one dtype; autocast would leave normalize() outputs in fp32
         q, k, v = F.normalize(q.float(), dim=-1).to(bf), F.normalize(k.float(), dim=-1).to(bf), v.to(bf)
         beta = torch.sigmoid(self.b(x).float())[None].to(bf)
         if self.kind == "gdn":
             g = -self.A_log.exp() * F.softplus(self.a(x).float() + self.dt_bias)
-            o, _ = chunk_gated_delta_rule(q, k, v, g[None].to(bf), beta, cu_seqlens=seq.cu64)
+            o, _ = chunk_gated_delta_rule(q, k, v, g[None].to(bf), beta, cu_seqlens=seq.cu64, cu_seqlens_cpu=seq.cu_cpu)
         else:
             z = self.a(x).float().view(n, self.h, self.hd) + self.dt_bias.view(self.h, self.hd)
             g = -5.0 * torch.sigmoid(self.A_log.exp()[:, None] * z)
-            o, _ = chunk_kda(q, k, v, g[None].to(bf), beta, cu_seqlens=seq.cu64)
+            o, _ = chunk_kda(q, k, v, g[None].to(bf), beta, cu_seqlens=seq.cu64, cu_seqlens_cpu=seq.cu_cpu)
         o = self.onorm(o[0]) * torch.sigmoid(self.gate(x)).view(n, self.h, self.hd)
         return self.o(o.reshape(n, -1))
 
@@ -329,13 +333,32 @@ class MoE(nn.Module):
         self.register_buffer("bias", torch.zeros(self.E))
         self.register_buffer("load", torch.zeros(self.E))
         bound = 1 / math.sqrt(c.d)
-        self.w_gate = nn.Parameter(torch.empty(self.E, f, c.d).uniform_(-bound, bound))
-        self.w_up = nn.Parameter(torch.empty(self.E, f, c.d).uniform_(-bound, bound))
+        # gate and up stored together, [E, 2f, d] (rows 0..f-1 gate, f..2f-1 up): one grouped GEMM, no per-call concat.
+        # Muon still orthogonalizes each expert's gate and up blocks separately (block shape (f, d)).
+        self.w_gu = nn.Parameter(torch.empty(self.E, 2 * f, c.d).uniform_(-bound, bound))
         self.w_down = nn.Parameter(torch.zeros(self.E, c.d, f))
+        self.f = f
+        # bf16 copies for the kernels, refreshed by sync() once per optimizer step instead of cast every micro-batch
+        self.register_buffer("wb_gu", torch.empty(self.w_gu.shape, dtype=torch.bfloat16), persistent=False)
+        self.register_buffer("wb_down", torch.empty(self.w_down.shape, dtype=torch.bfloat16), persistent=False)
+        self._synced = None
         shared = Config(**{**c.__dict__, "d_ff": f * c.moe_shared})
         self.shared = MLP(shared)
 
+    @torch.no_grad()
+    def sync(self):
+        """Refresh the bf16 expert weights if the fp32 ones changed: an optimizer step or checkpoint load bumps their
+        version, .cuda() moves their storage. Runs eagerly (Model.forward calls it before the compiled blocks), so
+        compiled code sees buffers that never change identity. Writes through .data bypass the version counter."""
+        key = tuple((w._version, w.data_ptr()) for w in (self.w_gu, self.w_down))
+        if key != self._synced:
+            self.wb_gu.copy_(self.w_gu)
+            self.wb_down.copy_(self.w_down)
+            self._synced = key
+
     def forward(self, x):
+        if not torch.compiler.is_compiling():
+            self.sync()
         n, d = x.shape
         scores = torch.sqrt(F.softplus(self.router(x).float()))  # DeepSeek V4: unbounded, so no ties at saturation
         idx = (scores + self.bias).topk(self.k, dim=-1).indices
@@ -343,10 +366,9 @@ class MoE(nn.Module):
         w = w / w.sum(-1, keepdim=True)
         e = idx.flatten()  # assignment a = token * k + j
         order = torch.argsort(e, stable=True)
-        counts = torch.bincount(e, minlength=self.E)
-        if self.training:
-            self.load += counts
-            self._rebalance(scores)
+        counts = torch.zeros(self.E, dtype=e.dtype, device=e.device).scatter_add_(0, e, torch.ones_like(e))  # bincount syncs
+        if self.training:  # no state changes here: a recomputed forward (activation checkpointing) must route identically
+            self._pending = (counts, self._rebalance(scores))
         # K6 grouped GEMM over expert-sorted rows: no padding, no zero-fill, no host sync (kernels/grouped_gemm.py).
         offs = F.pad(counts.cumsum(0), (1, 0)).to(torch.int32)
         tiles = tile_map(counts, n * self.k)
@@ -361,15 +383,14 @@ class MoE(nn.Module):
 
     def _experts(self, xs, offs, tiles):
         """Routed experts on expert-sorted rows: gate and up as one grouped GEMM, then down."""
-        f = self.w_gate.shape[1]
-        g, u = grouped_linear(xs, torch.cat([self.w_gate, self.w_up], 1), offs, tiles).split(f, dim=-1)
+        g, u = grouped_linear(xs, self.w_gu, offs, tiles, self.wb_gu).split(self.f, dim=-1)
         h = (F.silu(g.clamp(max=self.clamp)) * u.clamp(-self.clamp, self.clamp)).to(torch.bfloat16)
-        return grouped_linear(h, self.w_down, offs, tiles)
+        return grouped_linear(h, self.w_down, offs, tiles, self.wb_down)
 
     @torch.no_grad()
     def _rebalance(self, scores, iters=4, stride=4):
         """Quantile Balancing, warm-started from the current bias: 4 dual steps per micro-batch on every 4th token.
-        kthvalue is a selection, not a sort (measured 2.5x faster than torch.quantile)."""
+        kthvalue is a selection, not a sort (measured 2.5x faster than torch.quantile). Returns the next bias."""
         s = scores[::stride]
         kth = int((1 - self.k / self.E) * (s.shape[0] - 1)) + 1
         b = self.bias.clone()
@@ -377,7 +398,16 @@ class MoE(nn.Module):
             alpha = (s + b).topk(self.k + 1, dim=-1).values[:, -1:]
             b = -torch.kthvalue(s - alpha, kth, dim=0).values
             b = b - b.mean()
-        self.bias.copy_(b)  # used from the next micro-batch on; the bias is not a trained parameter
+        return b
+
+    @torch.no_grad()
+    def commit(self):
+        """After a micro-batch's backward: count its routing and apply the balancing bias for the next micro-batch."""
+        if getattr(self, "_pending", None) is not None:
+            counts, bias = self._pending
+            self.load += counts
+            self.bias.copy_(bias)  # the bias is not a trained parameter
+            self._pending = None
 
     @torch.no_grad()
     def balance(self):
@@ -429,18 +459,23 @@ class Model(nn.Module):
         self.norm = RMSNorm(c.d)
         self.head = nn.Linear(c.d, c.vocab, bias=False)
         nn.init.zeros_(self.head.weight)
+        self.moes = [b.mlp for b in self.blocks if isinstance(b.mlp, MoE)]
 
     def forward(self, idx, seq, targets=None):
+        for m in self.moes:  # eager, before the compiled blocks: refresh bf16 expert weights after an optimizer step
+            m.sync()
         x = self.embed(idx)
+        ck = self.c.recompute and self.training and torch.is_grad_enabled()
+        run = (lambda b, *a: torch.utils.checkpoint.checkpoint(b, *a, use_reentrant=False)) if ck else (lambda b, *a: b(*a))
         if self.final_res is None:
             for b in self.blocks:
-                x = b(x, seq, idx)
+                x = run(b, x, seq, idx)
         else:  # Block AttnRes: sources = [embedding, completed block sums...], x = the current block's partial sum
             sources, x = [x], None
             for i, b in enumerate(self.blocks):
                 if i > 0 and i % self.per_block == 0:
                     sources, x = sources + [x], None
-                x = b(x, seq, idx, sources)
+                x = run(b, x, seq, idx, sources)
             x = self.final_res(sources + [x])
         h = self.norm(x)
         if targets is not None:  # K1: never materializes the [N, vocab] logits
@@ -456,7 +491,7 @@ def matmul_params(model, blocks_only=False):
     for n, p in model.named_parameters():
         if n.startswith("embed") or "engram.table" in n or (blocks_only and not n.startswith("blocks")):
             continue
-        share = model.c.moe_topk / model.c.moe_experts if n.split(".")[-1] in ("w_gate", "w_up", "w_down") else 1
+        share = model.c.moe_topk / model.c.moe_experts if n.split(".")[-1] in ("w_gu", "w_down") else 1
         total += p.numel() * share
     return int(total)
 
@@ -488,7 +523,20 @@ def to_fp8(model):
 
 
 def compile_blocks(model):
-    """torch.compile each block: fuses norms, gates, clamps and FP8 casts; FLA/varlen ops stay as calls."""
+    """torch.compile each block: fuses norms, gates, clamps and FP8 casts; FLA/varlen ops stay as calls.
+
+    Blocks differ (linear vs full attention, MoE vs dense, Engram or not) and AttnRes passes a growing list of
+    sources, so Dynamo compiles one variant per layout. Its default limit of 8 recompiles silently dropped the
+    remaining blocks to eager at 16+ layers (2.7x slower at rung C), so the limit is raised to cover them all.
+    """
+    import torch._dynamo.config as dc
+
+    for name in ("recompile_limit", "cache_size_limit"):
+        if hasattr(dc, name):
+            setattr(dc, name, max(getattr(dc, name), 4 * len(model.blocks) + 16))
+    for name in ("accumulated_recompile_limit", "accumulated_cache_size_limit"):
+        if hasattr(dc, name):
+            setattr(dc, name, max(getattr(dc, name), 1024))
     for i, b in enumerate(model.blocks):
         model.blocks[i] = torch.compile(b)
     return model

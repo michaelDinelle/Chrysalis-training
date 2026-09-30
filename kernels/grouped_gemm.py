@@ -127,8 +127,8 @@ def _wgrad(g, x, offs, E):
 
 class GroupedLinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, w, offs, tile_expert, tile_row):
-        wb = w.to(x.dtype)
+    def forward(ctx, x, w, wb, offs, tile_expert, tile_row):
+        """w: the fp32 parameter (receives the gradient); wb: its bf16 copy, used for the matmuls."""
         ctx.save_for_backward(x, wb, offs, tile_expert, tile_row)
         return _gmm(x, wb, offs, (tile_expert, tile_row), transpose_b=True)
 
@@ -138,12 +138,13 @@ class GroupedLinear(torch.autograd.Function):
         gy = gy.contiguous()
         gx = _gmm(gy, wb, offs, (tile_expert, tile_row), transpose_b=False)  # dX = dY @ W_e
         gw = _wgrad(gy, x, offs, wb.shape[0])  # dW_e = dY_e^T @ X_e
-        return gx, gw, None, None, None
+        return gx, gw, None, None, None, None
 
 
-def grouped_linear(x, w, offs, tiles):
-    """x [M, K] rows sorted by expert (bf16), w [E, N, K], offs [E+1] int32 row offsets, tiles from tile_map()."""
-    return GroupedLinear.apply(x.contiguous(), w, offs, *tiles)
+def grouped_linear(x, w, offs, tiles, wb=None):
+    """x [M, K] rows sorted by expert (bf16), w [E, N, K], offs [E+1] int32 row offsets, tiles from tile_map().
+    wb: an optional cached bf16 copy of w (the MoE keeps one per optimizer step instead of casting per call)."""
+    return GroupedLinear.apply(x.contiguous(), w, w.to(x.dtype) if wb is None else wb, offs, *tiles)
 
 
 def reference(x, w, offs):
