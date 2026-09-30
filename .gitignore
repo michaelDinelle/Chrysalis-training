@@ -7,3 +7,4 @@ wandb/
 *.pt
 *.bin
 *.safetensors
+.DS_Store
