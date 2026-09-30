@@ -4,6 +4,22 @@ Build order for Project Chrysalis. Every item comes from the research in [resear
 
 Legend: ✅ done · ▶ in progress · ☐ next
 
+## Path to a trained model (as of 2026-09-30 05:25 UTC)
+
+GPU wall-clock on one RTX 5090. Throughput is measured for rungs A (243k tok/s) and C (89k tok/s); B, D and E are estimates until measured.
+
+| # | Step | GPU time | Output |
+|---|---|---|---|
+| 1 | Finish the LR sweep, GPT-2 harness validation, and tokenizing the new data | ~30 min | Peak LR; confirmation that our CORE numbers compare with nanochat's |
+| 2 | Rung A baseline at full length (0.57B tokens) on the current mix, then CORE | ~1 h | First trained model and a reference CORE score |
+| 3 | Data mixture search: ~20 rung-A proxy runs over the 9 sources | ~3 h | Data mix |
+| 4 | Ablation screen at rung A: AttnRes, Engram, KDA vs GDN, no attention gate, MoE, MTP | ~4–5 h | Surviving techniques |
+| 5 | Confirm at rung B: baseline vs the winners combined | ~6–8 h | Scale check at the second rung |
+| 6 | Confirm at rung C: baseline vs the full recipe | ~26 h | Third rung; a technique counts only if its gain holds across A, B and C |
+| 7 | Flagship: rung D compute-optimal (≈ nanochat's best compute) or the E shape at that compute, then full CORE | ~40 h | **The trained model**, scored against nanochat's best (0.2690) |
+
+In parallel with steps 2–4, without needing the GPU: the MoE block, the MTP head, FP8 for K1's head GEMMs, and measured D/E throughput.
+
 ## 0. Foundations ✅
 
 - ✅ Frontier survey (research/00–08): Kimi K3, Qwen3.8-Next (the Qwen4 preview), GLM-5.x, DeepSeek V4/V4.1, MiMo-V2.6, MiniMax M3, Hy4, Nemotron 3, Laguna, Instella-MoE, the speedrun, and open data.
