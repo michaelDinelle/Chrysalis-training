@@ -9,6 +9,8 @@ Read README.md and RECIPE.md first. The research notes in research/ are dated 20
 - Treats nanochat as an outdated baseline to beat, not something to build on.
 - Prefers hand-written CUDA kernels. The evidence-based policy is in RECIPE.md §Kernels. Discuss changes to it; don't silently override it either way.
 - Casual and direct; wants verdicts, not surveys.
+- **The user owns budget and schedule.** Don't bring up cost or time, and don't push work to "later", a "next rental" or "the cluster phase". Build it now, in [ROADMAP.md](ROADMAP.md) order.
+- **All compute runs on the rented GPU box, never the Mac.** That includes data prep, tokenizer training, tests and training. The Mac is only for editing and git.
 
 ## Working rules
 

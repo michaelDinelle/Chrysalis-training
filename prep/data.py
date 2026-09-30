@@ -1,0 +1,173 @@
+"""Data prep, run on the GPU box: train the tokenizer, then tokenize each source into uint16 shards.
+
+  python prep/data.py tokenizer --sample-gb 3        # -> $CHRYSALIS_DATA/tokenizer.json (+ bytes/token per source)
+  python prep/data.py tokenize dclm --tokens 2e9     # -> $CHRYSALIS_DATA/tokens/dclm/{val,train}_NNN.bin
+
+Shards are raw uint16 token ids; every document starts with <|bos|>, which is how the loader finds boundaries.
+Sources are commercial-safe only (research/07). Nemotron-CC v2 is added once HF access is approved.
+"""
+import argparse
+import io
+import json
+import os
+import random
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pyarrow.parquet as pq
+import zstandard
+from huggingface_hub import HfApi, hf_hub_download
+
+DATA = os.environ.get("CHRYSALIS_DATA", "/root/data")
+VOCAB = 65536  # ids fit in uint16
+SPECIALS = ["<|bos|>", "<|eos|>", "<|pad|>"] + [f"<|reserved_{i}|>" for i in range(13)]
+# Llama-3-style pre-tokenizer split, except digits are split one at a time (as Qwen/DeepSeek do) for arithmetic.
+SPLIT = r"""(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"""
+SHARD = 2**27  # tokens per shard file (256 MiB)
+
+
+def finephrase_text(row):
+    """FinePhrase keeps the source doc in `text`; the synthetic rephrase is in rollout_results."""
+    for r in row["rollout_results"] or []:
+        text = r.get("text") or ""
+        if r.get("finish_reason") == "stop" and len(text) > 200:  # drops failed rollouts ("No answer")
+            return text
+    return None
+
+
+# name: (repo, file prefix, file suffix, columns to read, row -> text)
+SOURCES = {
+    "dclm": ("mlfoundations/dclm-baseline-1.0", "global-shard_", ".jsonl.zst", None, lambda r: r["text"]),
+    "finephrase": ("HuggingFaceFW/finephrase", "", ".parquet", ["rollout_results"], finephrase_text),
+    "finepdfs": ("HuggingFaceFW/finepdfs-edu", "data/eng_Latn/train/", ".parquet", ["text"], lambda r: r["text"]),
+    "math": ("openbmb/UltraData-Math", "data/UltraData-Math-L3/", ".parquet", ["content"], lambda r: r["content"]),
+    "code": ("openbmb/UltraData-Code", "data/UltraData-Code-L3/", ".parquet", ["full_content"], lambda r: r["full_content"]),
+}
+
+
+def files_of(name):
+    """(val_file, train_files): a fixed shuffle so every run holds out the same file."""
+    repo, prefix, suffix, _, _ = SOURCES[name]
+    files = sorted(f for f in HfApi().list_repo_files(repo, repo_type="dataset")
+                   if f.startswith(prefix) and f.endswith(suffix))
+    random.Random(0).shuffle(files)
+    return files[0], files[1:]
+
+
+def fetch(name, f):
+    return hf_hub_download(SOURCES[name][0], f, repo_type="dataset", local_dir=f"{DATA}/raw/{name}")
+
+
+def texts(name, files):
+    """Yield document texts, downloading the next file while the current one is read, deleting each after."""
+    _, _, suffix, columns, extract = SOURCES[name]
+    with ThreadPoolExecutor(1) as pool:
+        nxt = pool.submit(fetch, name, files[0])
+        for i in range(len(files)):
+            path = nxt.result()
+            if i + 1 < len(files):
+                nxt = pool.submit(fetch, name, files[i + 1])
+            if suffix == ".parquet":
+                rows = (r for b in pq.ParquetFile(path).iter_batches(batch_size=1024, columns=columns) for r in b.to_pylist())
+            else:
+                fh = open(path, "rb")
+                rows = map(json.loads, io.TextIOWrapper(zstandard.ZstdDecompressor().stream_reader(fh), encoding="utf-8"))
+            for r in rows:
+                t = extract(r)
+                if t:
+                    yield t
+            os.remove(path)
+
+
+def train_tokenizer(sample_gb):
+    from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, processors, trainers
+
+    mix = {"dclm": 0.4, "finephrase": 0.2, "finepdfs": 0.15, "math": 0.1, "code": 0.15}  # by bytes
+
+    def sample():
+        for name, share in mix.items():
+            budget = share * sample_gb * 1e9
+            for t in texts(name, files_of(name)[1]):
+                yield t
+                budget -= len(t)
+                if budget <= 0:
+                    break
+
+    tok = Tokenizer(models.BPE())
+    tok.pre_tokenizer = pre_tokenizers.Sequence([
+        pre_tokenizers.Split(Regex(SPLIT), behavior="isolated"),
+        pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+    ])
+    tok.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(vocab_size=VOCAB, min_frequency=2, special_tokens=SPECIALS,
+                                  initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), show_progress=False)
+    tok.train_from_iterator(sample(), trainer=trainer)
+    assert tok.get_vocab_size() == VOCAB, tok.get_vocab_size()
+    tok.post_processor = processors.TemplateProcessing(single="<|bos|> $A", special_tokens=[("<|bos|>", 0)])
+    tok.save(f"{DATA}/tokenizer.json")
+
+    # Compression on held-out text, per source: higher bytes/token = cheaper training per byte of data.
+    for name in SOURCES:
+        sample_texts, n = [], 0
+        for t in texts(name, [files_of(name)[0]]):
+            sample_texts.append(t)
+            n += len(t.encode())
+            if n > 5e6:
+                break
+        ntok = sum(len(e.ids) for e in tok.encode_batch(sample_texts, add_special_tokens=False))
+        print(f"{name:<11} {n / ntok:.2f} bytes/token", flush=True)
+        # round trip must be lossless
+        assert tok.decode(tok.encode(sample_texts[0]).ids) == sample_texts[0], name
+
+
+def tokenize(name, max_tokens, val_tokens=20_000_000):
+    from tokenizers import Tokenizer
+
+    tok = Tokenizer.from_file(f"{DATA}/tokenizer.json")
+    out = f"{DATA}/tokens/{name}"
+    os.makedirs(out, exist_ok=True)
+    val_file, train_files = files_of(name)
+    counts = {}
+    for split, files, limit in (("val", [val_file], val_tokens), ("train", train_files, max_tokens)):
+        buf, n_buf, shard, total = [], 0, 0, 0
+
+        def flush():
+            nonlocal buf, n_buf, shard
+            np.concatenate(buf).astype(np.uint16).tofile(f"{out}/{split}_{shard:03d}.bin")
+            buf, n_buf, shard = [], 0, shard + 1
+
+        batch = []
+        for t in texts(name, files):
+            batch.append(t)
+            if len(batch) < 1024:
+                continue
+            ids = np.concatenate([np.asarray(e.ids, dtype=np.uint16) for e in tok.encode_batch_fast(batch)])  # <|bos|> doc
+            batch = []
+            buf.append(ids)
+            n_buf += len(ids)
+            total += len(ids)
+            if n_buf >= SHARD:
+                flush()
+            if total >= limit:
+                break
+        if buf:
+            flush()
+        counts[split] = total
+        print(f"{name} {split}: {total / 1e9:.3f}B tokens in {shard} shard(s)", flush=True)
+    with open(f"{out}/meta.json", "w") as f:
+        json.dump(counts, f)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    t = sub.add_parser("tokenizer")
+    t.add_argument("--sample-gb", type=float, default=3)
+    k = sub.add_parser("tokenize")
+    k.add_argument("source", choices=list(SOURCES))
+    k.add_argument("--tokens", type=float, required=True)
+    a = ap.parse_args()
+    if a.cmd == "tokenizer":
+        train_tokenizer(a.sample_gb)
+    else:
+        tokenize(a.source, int(a.tokens))

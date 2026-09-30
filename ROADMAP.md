@@ -1,0 +1,130 @@
+# Roadmap
+
+Build order for Project Chrysalis. Every item comes from the research in [research/](research/) or the 5090 measurements in [results/](results/).
+
+Legend: ✅ done · ▶ in progress · ☐ next
+
+## 0. Foundations ✅
+
+- ✅ Frontier survey (research/00–08): Kimi K3, Qwen3.8-Next (the Qwen4 preview), GLM-5.x, DeepSeek V4/V4.1, MiMo-V2.6, MiniMax M3, Hy4, Nemotron 3, Laguna, Instella-MoE, the speedrun, and open data.
+- ✅ 5090 validation ([results/2026-09-30…](results/2026-09-30_0358_NVIDIA_GeForce_RTX_5090/)):
+  - FLA's GDN and KDA kernels pass the gradient check on sm_120.
+  - FP8 GEMMs run 2.0–2.9× faster than BF16.
+  - cuDNN and flash attention tie at ~180 TFLOPS.
+
+## 1. Data ▶
+
+Code: [prep/data.py](prep/data.py). Runs on the box.
+
+- ▶ **Tokenizer:** byte-level BPE, 65,536 tokens, digits split one at a time. Trained on a 3 GB mix: web 40%, rephrased 20%, PDFs 15%, math 10%, code 15%.
+  - Done when `tokenizer.json` exists and bytes/token per source are recorded.
+- ▶ **Token shards** (uint16, `<|bos|>`-separated, one held-out validation file per source):
+
+  | Source | Tokens |
+  |---|---|
+  | DCLM-baseline | 2B |
+  | FinePhrase rephrases | 1B |
+  | FinePDFs-Edu | 1B |
+  | UltraData-Math L3 | 0.5B |
+  | UltraData-Code L3 | 0.5B |
+
+- ☐ **Nemotron-CC v2 High-Quality:** added as soon as HF access is approved. **User action:** request access on its HF page and put an HF token on the box.
+- ☐ **Loader:**
+  - Weighted sampling across sources.
+  - Packing into 4096-token rows, with document boundaries turned into `cu_seqlens` (varlen GDN) and a document mask (attention).
+  - Deterministic and resumable: offsets and RNG state are saved in checkpoints.
+- ☐ **Mixture search:**
+  - About 25 rung-A proxy runs over source weights.
+  - A regression surrogate picks the mix, as Laguna's AutoMixer and NVIDIA's CLIMB do.
+  - Judged on the eval proxy set (§6), not loss alone.
+
+## 2. Model: `chrysalis/model.py`
+
+Every component sits behind a config flag and has a PyTorch reference test.
+
+- ☐ **Backbone:**
+  - Groups of `[GDN, GDN, GDN, full attention]` (Qwen3.8-Next measured 53.8 vs 49.9 for all-full attention).
+  - Zero-centred RMSNorm with weight decay on the norm weights.
+  - SwiGLU clamped at ±10.
+  - Untied embeddings and a logit softcap.
+- ☐ **Full attention:**
+  - GQA with 2 KV heads, head_dim 128.
+  - RoPE on half the dims (never NoPE: Qwen saw endless generation after post-training).
+  - QK-norm, a sigmoid output gate, and an attention sink.
+  - Document-masked attention. The kernel is cuDNN or flash (measured tie) or FlexAttention for the mask.
+- ☐ **GDN:**
+  - FLA `chunk_gated_delta_rule` with `cu_seqlens`, a width-4 short convolution, L2-normalized q/k, and a sigmoid output gate.
+  - **KDA variant:** Kimi's gate is computed in PyTorch; FLA's in-kernel gate has 4–7% dt_bias gradient error.
+- ☐ **GatedNorm:** `RMSNorm(u) ⊙ σ(W₂·SiLU(W₁·RMSNorm(u)))`, low-rank. It cut loss spikes 10× in Qwen's tests.
+- ☐ **Residual variants:** pre-norm (baseline), Block AttnRes (Kimi: ≈1.25× compute at 194–528M active), Gated Residual (Qwen), and mHC (DeepSeek).
+- ☐ **Engram n-gram memory:** hashed 2- and 3-grams, 8 heads, injected at layer 2 through a contextual gate; sparse Adam, no weight decay, LR ×5.
+- ☐ **MoE block:**
+  - Sigmoid router with top-k chosen on biased scores and aux-free balancing (Quantile Balancing).
+  - 1 shared expert.
+  - Sized to fit 32 GB, about 1.5–2B total parameters.
+- ☐ **MTP head:** one layer.
+
+## 3. Optimizer and schedule: `chrysalis/optim.py`
+
+- ☐ **Muon:**
+  - Q/K/V and gate/up split per head before Newton–Schulz.
+  - DeepSeek V4's 8+2 Newton–Schulz steps, or Polar Express.
+  - Update scaled by 0.18·√max(m,n), Nesterov momentum 0.95.
+  - Cautious weight decay ∝ lr².
+  - AdamW (0.9/0.95) for embeddings, head, norms, gates and scalars. Gradient clipping at 0.5.
+- ☐ **Schedule:**
+  - WSD with a 1−√ decay over the last 20–30%, and no batch-size warmup.
+  - Poolside's LR law as the starting point, then swept.
+  - Tail EMA and checkpoint averaging (Nemotron: +2–4 points).
+- ☐ **Stability screen:** hold LR constant at 2–4× the optimum and count loss spikes (Qwen's protocol).
+
+## 4. Systems: `train.py`
+
+- ☐ `torch.compile` per block, with CUDA graphs for the step.
+- ☐ FP8 GEMMs via torchao, tensorwise scaling (measured 2.0–2.9×). The LM-head gradient is accumulated in FP32 (Nemotron Ultra diverged without this).
+- ☐ Checkpoint and resume, including loader state; metrics logged as JSONL.
+- ☐ A profiling harness: per-op time breakdown of one training step at rungs C and E. This sets the kernel order in §5.
+
+## 5. Kernels: `kernels/`
+
+All in Triton, with per-architecture configs (99 KB shared memory on sm_120, 227 KB on sm_90/100). Each gets a PyTorch reference and a numerics test.
+
+- ☐ **K1 — fused linear + cross-entropy, chunked.** Avoids materializing the 16k×65k logits: 2 GB in bf16, 4 GB in fp32. FP8 matmul inside.
+- ☐ **K2 — batched per-head Newton–Schulz for Muon.** Hundreds of small matmuls per step are launch-bound; one batched kernel plus a CUDA graph.
+- ☐ **K3 — fused norm stack:** zero-centred RMSNorm / GatedNorm, QK-norm and partial RoPE, with an FP8 quantize epilogue.
+- ☐ **K4 — Engram:** hash, gather and gate fused, plus sparse Adam for the table.
+- ☐ **K5 — AttnRes / Gated-Residual mixing, fused.**
+
+## 6. Evaluation: `eval/`
+
+- ☐ Validation bits-per-byte per source.
+- ☐ CORE: the 22-task DCLM suite with the same protocol as nanochat's leaderboard, so the numbers compare directly.
+- ☐ A fast proxy set for ablations: HellaSwag, ARC-E/C, PIQA, Winogrande, MMLU-cloze.
+
+## 7. Experiments
+
+- ☐ Rung A/B/C baselines (see the ladder in RECIPE.md), plus an LR and weight-decay sweep at A and B to check they transfer.
+- ☐ Ablations from A to C, with compute multipliers; finalists go to D:
+  - Residual variant
+  - Engram
+  - Attention gates
+  - GDN vs KDA vs SWA-hybrid
+  - Attention ratio
+  - MoE vs dense
+  - MTP
+- ☐ Run the stability screen on the winning configuration.
+
+## 8. Flagship
+
+- ☐ Rung E (1536 × 24, the same shape as nanochat d24) with the winning recipe:
+  - FP8 training.
+  - WSD, with the decay-phase curriculum weighting up FinePDFs-Edu, math L3 and code L3.
+  - Checkpoint averaging at the end.
+- ☐ Target: **CORE > 0.2690** (nanochat's best) at equal or lower compute.
+
+## 9. Scale-out
+
+- ☐ FSDP2 wrapping per block. Validate on a 2–4× 5090 box that sharded loss matches single-GPU loss.
+- ☐ Kernel portability runs on H100 (sm_90) and B200 (sm_100).
+- ☐ Context extension 4K → 32K → 128K, with the GDN hybrid carrying long context.
+- ☐ A sparse-attention indexer (DSA/QSA-style) for ≥64K context.

@@ -20,6 +20,7 @@ A state-of-the-art small-scale LLM pretraining recipe built from the open labs' 
 
 ## Layout
 
+- [ROADMAP.md](ROADMAP.md): build order and status
 - [RECIPE.md](RECIPE.md): the plan, covering the size ladder, default techniques, ablations, kernel policy, data and the first-rental checklist
 - [research/](research/): dated research notes, with sources
   - [00](research/00-frontier-map-2026-09.md) open-weight frontier map (who released what, when)
