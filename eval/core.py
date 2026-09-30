@@ -101,10 +101,13 @@ def forward_packed(model, seqs):
 
 
 def evaluate_task(model, tok, data, kind, shots_n, delim, budget, max_len):
-    correct, pending = 0, []  # pending: (gold, kind, seq offsets, spans)
+    """(accuracy, answer loss): answer loss is the mean per-token loss on the correct continuation. Accuracy sits at
+    chance for small models; answer loss moves smoothly from the start and predicts accuracy at scale (OLMo's
+    model ladders), so it gives a benchmark signal at speed-run scale."""
+    correct, answer_loss, pending = 0, 0.0, []  # pending: (gold, kind, seq offsets, spans)
 
     def flush():
-        nonlocal correct, pending
+        nonlocal correct, answer_loss, pending
         seqs = [s for p in pending for s in p[2]]
         losses, preds, idx, cu = forward_packed(model, seqs)
         k = 0
@@ -112,16 +115,18 @@ def evaluate_task(model, tok, data, kind, shots_n, delim, budget, max_len):
             scores = []
             for (s, e) in spans:
                 base = cu[k]
+                loss = losses[base + s - 1: base + e - 1].mean().item()
                 if kind == "language_modeling":
-                    ok = torch.equal(preds[base + s - 1: base + e - 1], idx[base + s: base + e])
-                    scores.append(ok)
+                    scores.append(torch.equal(preds[base + s - 1: base + e - 1], idx[base + s: base + e]))
+                    answer_loss += loss
                 else:
-                    scores.append(losses[base + s - 1: base + e - 1].mean().item())
+                    scores.append(loss)
                 k += 1
             if kind == "language_modeling":
                 correct += int(scores[0])
             else:
                 correct += int(scores.index(min(scores)) == gold)
+                answer_loss += scores[gold]
         pending = []
 
     total = 0
@@ -138,7 +143,7 @@ def evaluate_task(model, tok, data, kind, shots_n, delim, budget, max_len):
             total = 0
     if pending:
         flush()
-    return correct / len(data)
+    return correct / len(data), answer_loss / len(data)
 
 
 class HF(torch.nn.Module):
@@ -205,23 +210,27 @@ def main():
 
     tasks = yaml.safe_load(open(f"{bundle}/core.yaml"))["icl_tasks"]
     baselines = {r["Eval Task"]: float(r["Random baseline"]) for r in csv.DictReader(open(f"{bundle}/eval_meta_data.csv"))}
-    results, centered = {}, {}
+    results, centered, answer = {}, {}, {}
     for t in tasks:
         t0 = time.time()
         data = [json.loads(line) for line in open(f"{bundle}/eval_data/{t['dataset_uri']}")]
         random.Random(1337).shuffle(data)
         if args.max_per_task > 0:
             data = data[: args.max_per_task]
-        acc = evaluate_task(model, tok, data, t["icl_task_type"], t["num_fewshot"][0],
+        acc, answer[t["label"]] = evaluate_task(model, tok, data, t["icl_task_type"], t["num_fewshot"][0],
                             t.get("continuation_delimiter", " "), args.budget, max_len)
         rb = baselines[t["label"]] / 100
         results[t["label"]], centered[t["label"]] = acc, (acc - rb) / (1 - rb)
-        print(f"{t['label']:<35} acc {acc:.4f}  centered {centered[t['label']]:+.4f}  ({time.time() - t0:.0f}s)", flush=True)
+        print(f"{t['label']:<35} acc {acc:.4f}  centered {centered[t['label']]:+.4f}  answer loss {answer[t['label']]:.4f}"
+              f"  ({time.time() - t0:.0f}s)", flush=True)
     core = sum(centered.values()) / len(centered)
+    answer_mean = sum(answer.values()) / len(answer)
     print(f"CORE {core:.4f}")
+    print(f"ANSWER_LOSS {answer_mean:.4f}")
     out = os.path.join(out_dir, f"core{'_ema' if args.ema else ''}"
                        f"{'' if args.max_per_task < 0 else f'_{args.max_per_task}'}.json")
-    json.dump(dict(core=core, results=results, centered=centered), open(out, "w"), indent=1)
+    json.dump(dict(core=core, answer_loss=answer_mean, results=results, centered=centered, answer=answer),
+              open(out, "w"), indent=1)
 
 
 if __name__ == "__main__":
