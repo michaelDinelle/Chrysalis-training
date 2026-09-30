@@ -122,14 +122,16 @@ export function App() {
     <>
       <header>
         <div className="brand">Chrysalis <span className="muted">playground</span></div>
-        <label className="pick">checkpoint
-          <select value={pick.a} onChange={(e) => setPick({ ...pick, a: e.target.value })}>{options}</select>
-        </label>
-        <label className="pick">compare with
-          <select value={pick.b} onChange={(e) => setPick({ ...pick, b: e.target.value })}>
-            <option value="">nothing</option>{options}
-          </select>
-        </label>
+        <div className="picks">
+          <label className="pick">checkpoint
+            <select value={pick.a} onChange={(e) => setPick({ ...pick, a: e.target.value })}>{options}</select>
+          </label>
+          <label className="pick">compare with
+            <select value={pick.b} onChange={(e) => setPick({ ...pick, b: e.target.value })}>
+              <option value="">nothing</option>{options}
+            </select>
+          </label>
+        </div>
         <span className="muted dev">{dev}</span>
         <button className="theme" onClick={() => setTheme(theme === "dark" ? "light" : "dark")} aria-label="toggle light and dark theme">◐</button>
       </header>

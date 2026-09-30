@@ -15,11 +15,13 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 13.5px/1.45 -
 .err { color: var(--bad); }
 
 header { position: sticky; top: 0; z-index: 5; background: var(--bg); border-bottom: 1px solid var(--border);
-  display: flex; align-items: center; gap: 22px; padding: 0 20px; min-height: 46px; flex-wrap: wrap; }
+  display: flex; align-items: center; gap: 22px; padding: 6px 20px; min-height: 46px; }
+.picks { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 6px 22px; }
 .brand { font-weight: 600; font-size: 14px; }
 .brand .muted { font-weight: 400; margin-left: 4px; }
-.pick { color: var(--muted); font-size: 12.5px; display: inline-flex; align-items: center; gap: 8px; }
-.dev { margin-left: auto; font-family: var(--mono); font-size: 12px; }
+.pick { color: var(--muted); font-size: 12.5px; display: inline-flex; align-items: center; gap: 8px; min-width: 0; }
+.pick select { max-width: 100%; min-width: 0; }
+.dev { font-family: var(--mono); font-size: 12px; }
 button.theme { background: none; border: 0; color: var(--muted); font-size: 16px; cursor: pointer; }
 main { padding: 14px 20px 24px; max-width: 2400px; margin: 0 auto; }
 
