@@ -90,6 +90,48 @@ monitor/open.sh PORT root@HOST    # syncs, (re)starts it on the box, tunnels; op
 
 Hand-written notices go in `runs/<run>/notices.jsonl` as `{"time": <unix seconds>, "text": "..."}`.
 
+## Inference
+
+One model definition generates on CUDA, on a Mac (MPS) or on a CPU. Without Triton and FLA, `chrysalis/model.py`
+runs PyTorch paths (`kernels/reference.py`):
+
+- The gated delta rule runs chunked for prompts and as a recurrence while decoding.
+- Attention and the experts run in plain PyTorch.
+
+A `Cache` holds each layer's decoding state, so a new token costs one step rather than a pass over the whole
+context:
+
+- the attention layers' keys and values
+- the linear-attention layers' delta-rule state and convolution window
+- Engram's most recent tokens
+
+- **Checked:**
+  - Decoding reproduces the full forward pass, and packed documents stay apart (`tests/test_generate.py`).
+  - On the Mac, the step-2,000 checkpoint re-scored five CORE tasks within 0.003 answer loss of the box's CUDA
+    kernels. Accuracy was equal, or within 2 of 500 examples on near-ties.
+- **Speed on the M4 Max (635M model, 95M active):** about 32 tokens/s decoding, with the first token after about
+  0.4 s.
+- **Server:** `serve.py` serves every checkpoint under `checkpoints/<run>/step_N/`:
+  - OpenAI-style `/v1/completions`, streamed as server-sent events with logprobs and the top alternatives
+  - `/v1/models`
+  
+  One worker owns the GPU and advances every active request one token at a time.
+- **Playground:** `playground/` (Bun, React, TypeScript) lets you:
+  - pick a checkpoint, and optionally a second one to compare side by side
+  - start from probe presets and adjust the sampling
+  - see each token shaded by the model's confidence, with the alternatives it considered on hover
+
+```bash
+playground/pull.sh PORT root@HOST     # copies scored checkpoints from the box (only reads there)
+cd playground && bun install && bun run start   # also starts serve.py; open http://localhost:8688
+```
+
+The Mac needs a venv once:
+
+```bash
+uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python torch==2.14.0 safetensors tokenizers numpy pyyaml jinja2
+```
+
 ## Decisions
 
 | Date | Decision | Why |
@@ -102,11 +144,13 @@ Hand-written notices go in `runs/<run>/notices.jsonl` as `{"time": <unix seconds
 | 2026-09-30 | Chrysalis is cheaper per result on the 5090: given the same 10 GPU-minutes at 512×8, it reaches validation loss 2.790 vs 2.869 for the plain transformer (answer loss 4.159 vs 4.178, CORE 0.064 vs 0.047) while processing 143M vs 229M tokens | [results/2026-09-30_equal_gpu_time](results/2026-09-30_equal_gpu_time/report.txt), experiments/equal_gpu_time.sh |
 | 2026-09-30 | Chrysalis is ready to scale: it reaches a tuned plain transformer's loss with 1.79× / 1.58× / 1.73× less compute at 384×6 / 512×8 / 640×10, and its lead on benchmark answer loss grows with size (+0.08 / +0.20 / +0.57) | [results/2026-09-30_speedrun15](results/2026-09-30_speedrun15/report.txt), pre-registered rule in experiments/speedrun15_report.py |
 | 2026-09-30 | Learning rate calibrated once at rung A (0.008), then transferred via Muon's RMS-matched updates. No per-rung sweeps | [experiments/a_lr_sweep.sh](experiments/a_lr_sweep.sh) |
+| 2026-09-30 | Inference and the playground run on the Mac (MPS) from the same model code, with PyTorch paths for every CUDA kernel. The training box's GPU stays with training | The user's call; the Mac path matches the box's CORE scores (Inference, above) |
 
 ## Layout
 
 - [ROADMAP.md](ROADMAP.md): build order and status. [RECIPE.md](RECIPE.md): the size ladder and plan.
-- [chrysalis/](chrysalis/): model, optimizer, data loader, checkpoints.
+- [chrysalis/](chrysalis/): model, optimizer, data loader, checkpoints, [generate.py](chrysalis/generate.py) (decoding and sampling).
+- [serve.py](serve.py) (inference server), [playground/](playground/) (its web front end), [monitor/](monitor/) (training dashboard).
 - [kernels/](kernels/), [tests/](tests/), [bench/](bench/), [eval/core.py](eval/core.py) (CORE, validated against GPT-2's reference scores), [prep/data.py](prep/data.py).
 - [research/](research/): dated research notes with sources. [rental/](rental/): Vast.ai scripts.
 - [CLAUDE.md](CLAUDE.md): context for Claude Code sessions in this repo.

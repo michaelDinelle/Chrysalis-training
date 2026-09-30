@@ -10,12 +10,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.utils.checkpoint
-from torch.nn.attention.varlen import AuxRequest, varlen_attn
 
-from kernels.depth_attn import depth_attn, merge
-from kernels.moe_balance import quantile_balance, reference as quantile_balance_reference
-from kernels.grouped_gemm import FP8, grouped_linear, grouped_linear_fp8, quantize_weight, tile_map
-from kernels.linear_ce import linear_softcap_ce
+from kernels.reference import linear_softcap_ce as softcap_ce_reference, quantile_balance as quantile_balance_reference
+
+try:  # the Triton kernels (CUDA machines). Without Triton (a Mac) the model still runs, on the PyTorch paths below:
+    # inference and evaluation, with the same outputs (tests/test_generate.py, eval/core.py cross-checks).
+    from torch.nn.attention.varlen import AuxRequest, varlen_attn
+    from kernels.depth_attn import depth_attn, merge
+    from kernels.moe_balance import quantile_balance
+    from kernels.grouped_gemm import FP8, grouped_linear, grouped_linear_fp8, quantize_weight, tile_map
+    from kernels.linear_ce import linear_softcap_ce
+except ImportError:
+    from kernels.reference import depth_attn, merge
 
 
 @dataclass
@@ -155,20 +161,72 @@ class Attention(nn.Module):
         self.sink = nn.Parameter(torch.zeros(self.h)) if c.sink else None
         self.o = Proj(self.h * self.hd, c.d, zero=True)
 
-    def forward(self, x, seq):
+    def forward(self, x, seq, cache=None):
         n = x.shape[0]
         q, k, v = self.qkv(x).view(n, -1, self.hd).split([self.h, self.kvh, self.kvh], dim=1)
         q = rope(self.qn(q), seq.pos, self.c.rope_frac, self.c.rope_theta)
         k = rope(self.kn(k), seq.pos, self.c.rope_frac, self.c.rope_theta)
         q, k = q.to(v.dtype), k.to(v.dtype)  # autocast leaves rms_norm outputs in fp32
-        y, lse = varlen_attn(q, k, v, seq.cu32, seq.cu32, seq.max_len, seq.max_len, window_size=(-1, 0),
-                             enable_gqa=True, return_aux=AuxRequest(lse=True))
+        if cache is None and x.is_cuda:
+            y, lse = varlen_attn(q, k, v, seq.cu32, seq.cu32, seq.max_len, seq.max_len, window_size=(-1, 0),
+                                 enable_gqa=True, return_aux=AuxRequest(lse=True))
+        elif cache is not None:  # decoding: attend over every key this sequence has produced
+            k = cache["k"] = torch.cat([cache["k"], k]) if "k" in cache else k
+            v = cache["v"] = torch.cat([cache["v"], v]) if "v" in cache else v
+            y, lse = self._attend(q, k, v, seq.pos, torch.arange(k.shape[0], device=k.device))
+        else:  # no flash attention here (a Mac): one document at a time
+            cu = seq.cu64.tolist()
+            parts = [self._attend(q[s:e], k[s:e], v[s:e], seq.pos[s:e], seq.pos[s:e]) for s, e in zip(cu, cu[1:])]
+            y, lse = torch.cat([p[0] for p in parts]), torch.cat([p[1] for p in parts], 1)
         if self.sink is not None:
             # A sink logit s joins each softmax: out * sum(e^a) / (sum(e^a) + e^s) = out * sigmoid(lse - s).
             y = y * torch.sigmoid(lse - self.sink[:, None]).T[..., None].to(y.dtype)  # lse is [H, N]
         if self.gate is not None:
             y = y * torch.sigmoid(self.gate(x)).view_as(y)
         return self.o(y.reshape(n, -1))
+
+    def _attend(self, q, k, v, qpos, kpos):
+        """Causal GQA attention in PyTorch, scores in fp32: q [T, H, D] at positions qpos over k, v [S, KVH, D] at kpos.
+        Returns (y [T, H, D], lse [H, T]) as varlen_attn does."""
+        rep = self.h // self.kvh
+        k, v = k.repeat_interleave(rep, 1).float(), v.repeat_interleave(rep, 1).float()
+        s = torch.einsum("thd,shd->hts", q.float(), k) / math.sqrt(self.hd)
+        s = s.masked_fill(kpos[None, None, :] > qpos[None, :, None], float("-inf"))
+        lse = s.logsumexp(-1)
+        return torch.einsum("hts,shd->thd", (s - lse[..., None]).exp(), v).to(q.dtype), lse
+
+
+def chunk_gated_delta(q, k, v, g, beta, S, chunk=64):
+    """The gated delta rule over one sequence, 64 tokens per step: FLA's naive_chunk_gated_delta_rule (fla 0.5.2), with
+    its token-by-token forward substitution replaced by one triangular solve. q (already scaled), k, v: [T, H, D];
+    g (log decay), beta: [T, H]; S: the state [H, D, D] entering. Returns (o [T, H, D], S leaving). fp32."""
+    T, pad = q.shape[0], -q.shape[0] % chunk
+    q, k, v = (F.pad(x.transpose(0, 1), (0, 0, 0, pad)) for x in (q, k, v))  # [H, L, D]; padding decays by 1, adds 0
+    g, beta = F.pad(g.T, (0, pad)), F.pad(beta.T, (0, pad))
+    H, L, D = q.shape
+    n = L // chunk
+    kb, v = (k * beta[..., None]).view(H, n, chunk, D), (v * beta[..., None]).view(H, n, chunk, D)
+    q, k = q.view(H, n, chunk, D), k.view(H, n, chunk, D)
+    g = g.view(H, n, chunk).cumsum(-1)
+    decay = (g[..., :, None] - g[..., None, :]).tril().exp().tril()  # [H, n, c, c]
+    eye = torch.eye(chunk, device=q.device).expand(H, n, chunk, chunk)
+    A = torch.linalg.solve_triangular(eye + ((kb @ k.transpose(-1, -2)) * decay).tril(-1), eye, upper=False,
+                                      unitriangular=True)  # (I + tril(beta k k^T * decay, -1))^-1
+    u, w = A @ v, A @ (kb * g.exp()[..., None])
+    o = torch.empty_like(u)
+    for i in range(n):
+        qi, ki = q[:, i], k[:, i]
+        vn = u[:, i] - w[:, i] @ S
+        o[:, i] = (qi * g[:, i, :, None].exp()) @ S + ((qi @ ki.transpose(-1, -2)) * decay[:, i]).tril() @ vn
+        S = S * g[:, i, -1, None, None].exp() + (ki * (g[:, i, -1, None] - g[:, i]).exp()[..., None]).transpose(-1, -2) @ vn
+    return o.view(H, L, D)[:, :T].transpose(0, 1), S
+
+
+class ShortConv(nn.Conv1d):
+    """FLA's ShortConvolution parameters without FLA (weight [C, 1, K], no bias): LinearAttention._recurrent runs it."""
+
+    def __init__(self, hidden_size, kernel_size, activation="silu"):
+        super().__init__(hidden_size, hidden_size, kernel_size, groups=hidden_size, bias=False, padding=kernel_size - 1)
 
 
 class LinearAttention(nn.Module):
@@ -181,7 +239,10 @@ class LinearAttention(nn.Module):
 
     def __init__(self, c):
         super().__init__()
-        from fla.modules import ShortConvolution
+        try:
+            from fla.modules import ShortConvolution
+        except ImportError:  # no FLA (a Mac): the same parameters, run by _recurrent
+            ShortConvolution = ShortConv
 
         self.kind, self.h, self.hd = c.linear, c.d // c.head_dim, c.head_dim
         self.qkv = Proj(c.d, 3 * self.h * self.hd, heads=3 * self.h)
@@ -200,7 +261,9 @@ class LinearAttention(nn.Module):
         self.gate = nn.Linear(c.d, self.h * self.hd, bias=False)
         self.o = Proj(self.h * self.hd, c.d, zero=True)
 
-    def forward(self, x, seq):
+    def forward(self, x, seq, cache=None):
+        if cache is not None or not x.is_cuda:
+            return self._recurrent(x, seq, cache)
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule
         from fla.ops.kda import chunk_kda
 
@@ -218,6 +281,47 @@ class LinearAttention(nn.Module):
             g = -5.0 * torch.sigmoid(self.A_log.exp()[:, None] * z)
             o, _ = chunk_kda(q, k, v, g[None].to(bf), beta, cu_seqlens=seq.cu64, cu_seqlens_cpu=seq.cu_cpu)
         o = self.onorm(o[0]) * torch.sigmoid(self.gate(x)).view(n, self.h, self.hd)
+        return self.o(o.reshape(n, -1))
+
+    def _recurrent(self, x, seq, cache):
+        """The layer in plain PyTorch: the causal short convolution, then the delta rule, chunked for a prompt or a
+        document (chunk_gated_delta) and as FLA's naive recurrence for a single token or KDA (naive_recurrent_gated_delta_rule
+        / naive_recurrent_kda: the same step with a per-head or a per-channel decay). Inputs are rounded to bf16 as for
+        FLA's kernels. With a cache (decoding) it continues this sequence's convolution window and state; without one,
+        each document starts from zeros."""
+        n, K = x.shape[0], self.conv.weight.shape[-1]
+        u = self.qkv(x)
+        bf = torch.bfloat16
+        beta = torch.sigmoid(self.b(x).float()).to(bf).float()
+        if self.kind == "gdn":
+            decay = (-self.A_log.exp() * F.softplus(self.a(x).float() + self.dt_bias)).to(bf).float()[:, :, None]  # [n, H, 1]
+        else:
+            z = self.a(x).float().view(n, self.h, self.hd) + self.dt_bias.view(self.h, self.hd)
+            decay = (-5.0 * torch.sigmoid(self.A_log.exp()[:, None] * z)).to(bf).float()  # [n, H, D]
+        cu = [0, n] if cache is not None else seq.cu64.tolist()
+        outs = []
+        for s, e in zip(cu, cu[1:]):
+            st = cache if cache is not None else {}
+            window = torch.cat([st.get("conv", u.new_zeros(K - 1, u.shape[1])), u[s:e]])  # zeros before a document
+            st["conv"] = window[-(K - 1):]
+            with torch.autocast(x.device.type, enabled=False):  # fp32 weights and sums, bf16 out, as FLA's kernel
+                y = F.silu(F.conv1d(window.float().T[None], self.conv.weight.float(), groups=window.shape[1])[0].T).to(bf)
+            q, k, v = y.view(e - s, 3, self.h, self.hd).unbind(1)
+            q = F.normalize(q.float(), dim=-1).to(bf).float() * self.hd ** -0.5
+            k, v = F.normalize(k.float(), dim=-1).to(bf).float(), v.to(bf).float()
+            S = st.get("state", x.new_zeros(self.h, self.hd, self.hd, dtype=torch.float32))
+            if self.kind == "gdn" and e - s > 1:  # a prompt or a document: 64 tokens at a time
+                o, S = chunk_gated_delta(q, k, v, decay[s:e, :, 0], beta[s:e], S)
+            else:  # one token (decoding), or KDA's per-channel decay
+                o = []
+                for t in range(e - s):
+                    S = S * decay[s + t].exp()[:, :, None]
+                    S = S + (beta[s + t, :, None] * k[t])[:, :, None] * (v[t] - (k[t][:, :, None] * S).sum(1))[:, None, :]
+                    o.append(torch.einsum("hk,hkv->hv", q[t], S))
+                o = torch.stack(o)
+            st["state"] = S
+            outs.append(o)
+        o = self.onorm(torch.cat(outs).to(bf)) * torch.sigmoid(self.gate(x)).view(n, self.h, self.hd)
         return self.o(o.reshape(n, -1))
 
 
@@ -299,20 +403,30 @@ class Engram(nn.Module):
         self.dilation = max(self.orders)
         self.d = c.d
 
-    def forward(self, h, idx, seq):
-        tok = self.canon[idx]
+    def forward(self, h, idx, seq, cache=None):
+        """cache (decoding): this sequence's last tokens and convolution inputs, which new n-grams and taps reach."""
+        tok, pos, past = self.canon[idx], seq.pos, 0
+        if cache:
+            past = cache["tok"].shape[0]
+            tok, pos = torch.cat([cache["tok"], tok]), torch.cat([cache["pos"], pos])
         z = []
         for oi, n in enumerate(self.orders):
-            hk = torch.zeros(idx.shape[0], self.heads, dtype=torch.int64, device=idx.device)
+            hk = torch.zeros(tok.shape[0], self.heads, dtype=torch.int64, device=idx.device)
             for j in range(n):  # multiplicative-XOR hash over the suffix n-gram (int64 products wrap)
-                hk = hk ^ (shift(tok, j, seq.pos, self.pad)[:, None] * self.mult[oi * self.heads:(oi + 1) * self.heads, j])
+                hk = hk ^ (shift(tok, j, pos, self.pad)[:, None] * self.mult[oi * self.heads:(oi + 1) * self.heads, j])
             z.append(torch.remainder(hk, self.rows))
-        e = F.embedding(torch.cat(z, 1) + self.offset, self.table).flatten(1)  # [N, d]
+        e = F.embedding(torch.cat(z, 1)[past:] + self.offset, self.table).flatten(1)  # [N, d]
         k, v = self.wk(e), self.wv(e)
         alpha = torch.sigmoid((self.hn(h).float() * self.kn(k).float()).sum(-1, keepdim=True) / math.sqrt(self.d))
         vt = alpha.to(v.dtype) * v
-        u = self.vn(vt)
-        conv = sum(self.conv[j].to(u.dtype) * shift(u, j * self.dilation, seq.pos) for j in range(4))
+        u, upos, upast = self.vn(vt), seq.pos, 0
+        if cache is not None:
+            if "u" in cache:
+                upast = cache["u"].shape[0]
+                u, upos = torch.cat([cache["u"], u]), torch.cat([cache["upos"], upos])
+            back, taps = max(self.orders) - 1, 3 * self.dilation
+            cache.update(tok=tok[-back:], pos=pos[-back:], u=u[-taps:], upos=upos[-taps:])
+        conv = sum(self.conv[j].to(u.dtype) * shift(u, j * self.dilation, upos) for j in range(4))[upast:]
         return F.silu(conv) + vt
 
 
@@ -387,6 +501,8 @@ class MoE(nn.Module):
         idx = (scores + self.bias).topk(self.k, dim=-1).indices
         w = scores.gather(1, idx)
         w = w / w.sum(-1, keepdim=True)
+        if not x.is_cuda:  # no Triton (a Mac)
+            return self._experts_portable(x, idx, w) + self.shared(x)
         e = idx.flatten()  # assignment a = token * k + j
         order = torch.argsort(e, stable=True)
         counts = torch.zeros(self.E, dtype=e.dtype, device=e.device).scatter_add_(0, e, torch.ones_like(e))  # bincount syncs
@@ -403,6 +519,22 @@ class MoE(nn.Module):
         per_assignment[order] = out
         y = (per_assignment.view(n, self.k, d).float() * w[..., None]).sum(1)
         return y.to(x.dtype) + self.shared(x)
+
+    def _experts_portable(self, x, idx, w):
+        """The routed experts in plain PyTorch: the kernels' bf16 matmuls, fp32 mixing. A few tokens (decoding) gather
+        their experts' weights, with no host sync; more (a prompt, an evaluation) go one active expert at a time."""
+        xb, bf = x.to(torch.bfloat16), torch.bfloat16
+        if idx.numel() <= 64:
+            g, u = torch.einsum("nd,nkfd->nkf", xb, self.wb_gu[idx]).split(self.f, dim=-1)
+            h = (F.silu(g.clamp(max=self.clamp)) * u.clamp(-self.clamp, self.clamp)).to(bf)
+            return (torch.einsum("nkf,nkdf->nkd", h, self.wb_down[idx]).float() * w[..., None]).sum(1).to(x.dtype)
+        y = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
+        for e in idx.unique().tolist():
+            rows, slot = (idx == e).nonzero(as_tuple=True)
+            g, u = (xb[rows] @ self.wb_gu[e].T).split(self.f, dim=-1)
+            h = (F.silu(g.clamp(max=self.clamp)) * u.clamp(-self.clamp, self.clamp)).to(torch.bfloat16)
+            y[rows] += w[rows, slot, None] * (h @ self.wb_down[e].T).float()
+        return y.to(x.dtype)
 
     def _experts(self, xs, offs, tiles):
         """Routed experts on expert-sorted rows: gate and up as one grouped GEMM, then down."""
@@ -454,13 +586,17 @@ class Block(nn.Module):
         if self.attnres:
             self.res1, self.res2 = DepthAttn(c.d), DepthAttn(c.d)
 
-    def forward(self, x, seq, idx, sources=None):
+    def forward(self, x, seq, idx, sources=None, cache=None):
         """prenorm: x is the residual stream. attnres: x is this AttnRes block's partial sum (None at a block start)
-        and `sources` are the completed block sums, embedding first; returns the updated partial sum."""
+        and `sources` are the completed block sums, embedding first; returns the updated partial sum.
+        cache: this block's decoding state (Model.step), None in training."""
+        ec = mc = None
+        if cache is not None:
+            ec, mc = cache.setdefault("engram", {}), cache.setdefault("mix", {})
         if not self.attnres:
             if self.engram is not None:
-                x = x + self.engram(x, idx, seq)
-            x = x + self.mix(self.n1(x), seq)
+                x = x + self.engram(x, idx, seq, ec)
+            x = x + self.mix(self.n1(x), seq, mc)
             return x + self.mlp(self.n2(x))
         # Both AttnRes calls attend over the completed sources: one K7 pass for the two queries, then each folds in
         # its own partial sum (the block's running sum before the mixer, and after it).
@@ -468,11 +604,20 @@ class Block(nn.Module):
         o, lse = depth_attn(sources, qs)
         h = o[0] if x is None else merge(o[0], lse[0], x, qs[0])
         if self.engram is not None:
-            y = self.engram(h, idx, seq)
+            y = self.engram(h, idx, seq, ec)
             h, x = h + y, y if x is None else x + y
-        a = self.mix(self.n1(h), seq)
+        a = self.mix(self.n1(h), seq, mc)
         x = a if x is None else x + a
         return x + self.mlp(self.n2(merge(o[1], lse[1], x, qs[1])))
+
+
+class Cache:
+    """One sequence's decoding state: its length so far and each block's state (the attention layers' keys and values,
+    the linear-attention layers' delta-rule state and convolution window, Engram's recent tokens), so a new token
+    costs one step instead of a pass over the whole context. Model.step fills it."""
+
+    def __init__(self, layers):
+        self.pos, self.blocks = 0, [{} for _ in range(layers)]
 
 
 class Model(nn.Module):
@@ -493,31 +638,44 @@ class Model(nn.Module):
     def forward(self, idx, seq, targets=None):
         h = self.trunk(idx, seq)
         if targets is not None:  # fused LM head + loss: never materializes the [N, vocab] logits
+            if not h.is_cuda:
+                return softcap_ce_reference(h, self.head.weight, targets, self.c.softcap)
             return linear_softcap_ce(h.to(torch.bfloat16), self.head.weight, targets, self.c.softcap)
         return self.logits(h)
+
+    @torch.no_grad()
+    def step(self, idx, cache):
+        """Logits for the tokens `idx` appended to the sequence in `cache` (a whole prompt at once, or one token while
+        decoding); updates the cache."""
+        n = idx.shape[0]
+        cu = torch.tensor([0, n], device=idx.device)
+        pos = torch.arange(cache.pos, cache.pos + n, device=idx.device)
+        logits = self.logits(self.trunk(idx, Seq(cu.int(), cu, pos, n), cache))
+        cache.pos += n
+        return logits
 
     def logits(self, h):
         """Softcapped logits for final hidden states (any subset of rows, so evaluation can go in chunks)."""
         logits = self.head(h).float()
         return self.c.softcap * torch.tanh(logits / self.c.softcap)
 
-    def trunk(self, idx, seq):
-        """Final hidden states, after the last norm and before the LM head."""
+    def trunk(self, idx, seq, cache=None):
+        """Final hidden states, after the last norm and before the LM head. cache: see Model.step."""
         for m in self.moes:  # eager, before the compiled blocks: refresh bf16 expert weights after an optimizer step
             m.sync()
         x = self.embed(idx)
         ck = self.c.recompute and self.training and torch.is_grad_enabled()
         run = (lambda b, *a: torch.utils.checkpoint.checkpoint(b, *a, use_reentrant=False)) if ck else (lambda b, *a: b(*a))
         if self.final_res is None:
-            for b in self.blocks:
-                x = run(b, x, seq, idx)
+            for i, b in enumerate(self.blocks):
+                x = run(b, x, seq, idx, *(() if cache is None else (None, cache.blocks[i])))
         else:  # Block AttnRes: sources = [embedding, completed block sums...], x = the current block's partial sum
             dt = torch.bfloat16 if self.c.attnres_bf16 else torch.float32  # one cast per source, not per use
             sources, x = [x.to(dt)], None
             for i, b in enumerate(self.blocks):
                 if i > 0 and i % self.per_block == 0:
                     sources, x = sources + [x.to(dt)], None
-                x = run(b, x, seq, idx, sources)
+                x = run(b, x, seq, idx, sources, *(() if cache is None else (cache.blocks[i],)))
             q = self.final_res.q()
             o, lse = depth_attn(sources, q[None])
             x = merge(o[0], lse[0], x, q)

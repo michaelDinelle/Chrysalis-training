@@ -16,6 +16,8 @@ import torch
 import triton
 import triton.language as tl
 
+from kernels.reference import depth_attn as reference, merge  # noqa: F401  (merge: re-exported)
+
 MAX_S = 32
 
 
@@ -169,19 +171,6 @@ def _backward(ctx, dout, dlse):
 _depth_attn.register_autograd(_backward, setup_context=_setup)
 
 
-def reference(sources, qs, eps=1e-6):
-    """The same outputs in fp32 PyTorch: (out [NQ, N, D], lse [NQ, N])."""
-    x = [s.float() for s in sources]
-    r = [torch.rsqrt(s.pow(2).mean(-1) + eps) for s in x]
-    outs, lses = [], []
-    for q in qs.float():
-        scores = torch.stack([(s @ q) * ri for s, ri in zip(x, r)])
-        a = scores.softmax(0)
-        outs.append(sum(a[i, :, None] * s for i, s in enumerate(x)))
-        lses.append(scores.logsumexp(0))
-    return torch.stack(outs), torch.stack(lses)
-
-
 def depth_attn(sources, qs, eps=1e-6):
     """sources: list of [N, D] tensors; qs: [NQ, D] pseudo-queries (NQ = 1 or 2, already scaled by the norm gain).
     Returns (out [NQ, N, D], lse [NQ, N]) in fp32: K7 on CUDA, the PyTorch math elsewhere."""
@@ -189,12 +178,3 @@ def depth_attn(sources, qs, eps=1e-6):
         return reference(sources, qs, eps)
     dt = torch.bfloat16 if all(s.dtype == torch.bfloat16 for s in sources) else torch.float32
     return _depth_attn([s.to(dt).contiguous() for s in sources], qs.float().contiguous(), eps)
-
-
-def merge(out, lse, partial, q, eps=1e-6):
-    """Depth attention over (the sources behind out/lse) + [partial]: fold one more source into the softmax."""
-    p = partial.float()
-    lp = (p @ q) * torch.rsqrt(p.pow(2).mean(-1) + eps)
-    m = torch.maximum(lse, lp)
-    wa, wb = torch.exp(lse - m), torch.exp(lp - m)
-    return (out * wa[:, None] + p * wb[:, None]) / (wa + wb)[:, None]

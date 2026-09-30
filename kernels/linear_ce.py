@@ -13,6 +13,8 @@ import torch
 import triton
 import triton.language as tl
 
+from kernels.reference import linear_softcap_ce as reference  # noqa: F401  (tests)
+
 
 @triton.jit
 def _tanh(x):
@@ -77,8 +79,3 @@ def linear_softcap_ce(h, weight, targets, cap, chunk=4096):
     """mean(cross_entropy(cap * tanh((h @ weight.T) / cap), targets)) without materializing the logits."""
     need_grad = torch.is_grad_enabled() and (h.requires_grad or weight.requires_grad)
     return LinearSoftcapCE.apply(h, weight, targets, cap, chunk, need_grad)
-
-
-def reference(h, weight, targets, cap):
-    z = h.float() @ weight.float().T
-    return torch.nn.functional.cross_entropy(cap * torch.tanh(z / cap), targets.long())

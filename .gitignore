@@ -8,3 +8,4 @@ wandb/
 *.bin
 *.safetensors
 .DS_Store
+node_modules/

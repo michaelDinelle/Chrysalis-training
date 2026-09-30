@@ -12,6 +12,8 @@ import torch
 import triton
 import triton.language as tl
 
+from kernels.reference import grouped_linear as reference  # noqa: F401  (tests)
+
 BLOCK_M = 128  # rows per tile; fixed because the tile map depends on it
 FP8_MAX = tl.constexpr(448.0)  # largest e4m3 value
 
@@ -262,12 +264,3 @@ def grouped_linear_fp8(x, w, w8, w8t, w_amax, offs, tiles, fuse=False):
 @torch.compiler.disable
 def _grouped_linear_fp8_fused(x, w, w8, w8t, w_amax, offs, tiles):
     return GroupedLinearFP8.apply(x, w, w8, w8t, w_amax, offs, *tiles, True)
-
-
-def reference(x, w, offs):
-    """Per-expert matmuls in fp32."""
-    out = torch.empty(x.shape[0], w.shape[1], device=x.device, dtype=torch.float32)
-    for e in range(w.shape[0]):
-        s, t = int(offs[e]), int(offs[e + 1])
-        out[s:t] = x[s:t].float() @ w[e].float().T
-    return out

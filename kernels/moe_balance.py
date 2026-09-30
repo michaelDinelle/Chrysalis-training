@@ -11,6 +11,8 @@ import torch
 import triton
 import triton.language as tl
 
+from kernels.reference import quantile_balance as reference  # noqa: F401  (tests, model)
+
 
 @triton.jit
 def _alpha_kernel(S, B, ALPHA, T, s_row, E: tl.constexpr, K1: tl.constexpr, BLOCK_T: tl.constexpr):
@@ -56,14 +58,3 @@ def quantile_balance(scores, bias, k, iters=4, stride=4):
         _alpha_kernel[(triton.cdiv(T, 64),)](s, b, alpha, T, s.stride(0), E=E, K1=k + 1, BLOCK_T=64)
         _kth_kernel[(E,)](s, alpha, b, T, s.stride(0), kth, E=E, BLOCK_T=triton.next_power_of_2(T), num_warps=8)
     return b - b.mean()
-
-
-def reference(scores, bias, k, iters=4, stride=4):
-    s = scores[::stride]
-    kth = int((1 - k / s.shape[1]) * (s.shape[0] - 1)) + 1
-    b = bias.clone()
-    for _ in range(iters):
-        alpha = (s + b).topk(k + 1, dim=-1).values[:, -1:]
-        b = -torch.kthvalue(s - alpha, kth, dim=0).values
-        b = b - b.mean()
-    return b

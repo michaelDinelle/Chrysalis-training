@@ -30,7 +30,10 @@ from jinja2 import Template
 from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from chrysalis.generate import device  # noqa: E402
 from chrysalis.model import Config, Model, Seq  # noqa: E402
+
+DEVICE = device()  # CUDA on the GPU box; on a Mac the model's PyTorch paths on MPS (same scores, slower)
 
 BUNDLE_URL = "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip"
 MAX_LEN = 4096  # the training context; longer prompts keep their last MAX_LEN tokens (1024 for GPT-2)
@@ -97,16 +100,16 @@ def forward_packed(model, seqs, chunk=1024):
     over `chunk` tokens at a time, so the [tokens, vocab] logits never exist at once and the evaluation fits on the
     GPU next to a training run."""
     lens = [len(s) for s in seqs]
-    cu = torch.tensor([0] + lens, device="cuda").cumsum(0)
-    idx = torch.tensor([t for s in seqs for t in s], device="cuda")
-    pos = torch.cat([torch.arange(n, device="cuda") for n in lens])
+    cu = torch.tensor([0] + lens, device=DEVICE).cumsum(0)
+    idx = torch.tensor([t for s in seqs for t in s], device=DEVICE)
+    pos = torch.cat([torch.arange(n, device=DEVICE) for n in lens])
     seq = Seq(cu.int(), cu, pos, max(lens))
     head = getattr(model, "logits", None)  # None for the HF wrapper, which returns logits directly
-    with torch.autocast("cuda", dtype=torch.bfloat16):
+    with torch.autocast(DEVICE.type, dtype=torch.bfloat16):
         h = model.trunk(idx, seq) if head else model(idx, seq)
     losses, preds = [], []
     for a in range(0, len(idx), chunk):
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        with torch.autocast(DEVICE.type, dtype=torch.bfloat16):
             logits = head(h[a:a + chunk]) if head else h[a:a + chunk]
         t = idx[a + 1:a + chunk + 1]  # entry i predicts token i + 1
         losses.append(F.cross_entropy(logits[:len(t)], t, reduction="none"))
@@ -169,7 +172,7 @@ class HF(torch.nn.Module):
         super().__init__()
         from transformers import AutoModelForCausalLM
 
-        self.m = AutoModelForCausalLM.from_pretrained(name).cuda().eval()
+        self.m = AutoModelForCausalLM.from_pretrained(name).to(DEVICE).eval()
 
     def forward(self, idx, seq):
         cu = seq.cu64.tolist()
@@ -187,9 +190,9 @@ class HF(torch.nn.Module):
         return torch.cat(out)
 
 
-def core(model, tok, max_len, bundle, max_per_task, budget):
-    """CORE over the bundle's 22 tasks: one printed line per task, then the scores."""
-    tasks = yaml.safe_load(open(f"{bundle}/core.yaml"))["icl_tasks"]
+def core(model, tok, max_len, bundle, max_per_task, budget, only=()):
+    """CORE over the bundle's 22 tasks (or the labels in `only`): one printed line per task, then the scores."""
+    tasks = [t for t in yaml.safe_load(open(f"{bundle}/core.yaml"))["icl_tasks"] if not only or t["label"] in only]
     baselines = {r["Eval Task"]: float(r["Random baseline"]) for r in csv.DictReader(open(f"{bundle}/eval_meta_data.csv"))}
     results, centered, answer = {}, {}, {}
     for t in tasks:
@@ -218,7 +221,7 @@ def load(model, path, ema=False):
     meta = json.load(open(os.path.join(path, "meta.json")))
     if model is None:
         cfg = {k: tuple(v) if isinstance(v, list) else v for k, v in meta["config"].items()}
-        model = Model(Config(**cfg)).cuda().eval()
+        model = Model(Config(**cfg)).to(DEVICE).eval()
     # staged on the CPU: loading straight to the GPU would briefly hold a second copy of the weights there
     model.load_state_dict(load_file(os.path.join(path, "ema.safetensors" if ema else "model.safetensors")))
     return model, meta
@@ -238,7 +241,8 @@ def watch(run, every, tok, bundle, args):
     """Scores each checkpoint whose step is a multiple of `every` as the trainer saves it, until the run finishes.
     Shares the GPU with the trainer, so it caps its own memory: measured at 5.3 GiB for the whole process on the
     635M-parameter model's largest packs, leaving the trainer's 22.6 GiB plus 3.6 GiB free on a 32 GB card."""
-    torch.cuda.set_per_process_memory_fraction(0.17)
+    if DEVICE.type == "cuda":
+        torch.cuda.set_per_process_memory_fraction(0.17)
     log, evals = os.path.join(run, "log.jsonl"), os.path.join(run, "evals.jsonl")
     seen = {r["step"] for r in map(json.loads, open(evals)) if r["examples_per_task"] == args.max_per_task} \
         if os.path.exists(evals) else set()
@@ -280,6 +284,7 @@ def main():
     ap.add_argument("--ema", action="store_true", help="score the decay-phase EMA weights")
     ap.add_argument("--max-per-task", type=int, default=-1, help="fast proxy: first N examples per task")
     ap.add_argument("--budget", type=int, default=16384, help="tokens per packed forward pass")
+    ap.add_argument("--tasks", default="", help="comma-separated task labels to run (default: all 22)")
     ap.add_argument("--watch", type=int, default=0, metavar="STEPS",
                     help="with a run dir: score every checkpoint at a multiple of STEPS while the run trains")
     ap.add_argument("--data", default=os.environ.get("CHRYSALIS_DATA", "/root/data"))
@@ -312,8 +317,10 @@ def main():
         parent = os.path.dirname(os.path.abspath(path))
         run = os.path.dirname(parent) if os.path.basename(parent) == "ckpt" else None
 
-    started = time.time()
-    scores = core(model, tok, max_len, bundle, args.max_per_task, args.budget)
+    started, only = time.time(), [t for t in args.tasks.split(",") if t]
+    scores = core(model, tok, max_len, bundle, args.max_per_task, args.budget, only)
+    if only:  # a subset of the tasks isn't CORE: printed only
+        return
     out = os.path.join(out_dir, f"core{'_ema' if args.ema else ''}"
                        f"{'' if args.max_per_task < 0 else f'_{args.max_per_task}'}.json")
     json.dump(scores, open(out, "w"), indent=1)
