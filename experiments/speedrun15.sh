@@ -24,12 +24,16 @@ if [ "${1:-}" = "--preflight" ]; then
   rm -rf $R
 fi
 mkdir -p $R
+# Three processes share the GPU (two trainings and a scoring pass): expandable segments stop each caching allocator
+# from stranding memory in fragments, which ran cuBLAS out of memory in the first run.
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 run() {  # NAME ARCH WIDTH LR: final checkpoint only, validation loss every 1/8 of the run
   train $1 $2 $3 $4 ${STEPS[$3]} --save-every ${STEPS[$3]} --eval-every $(( ${STEPS[$3]} / 8 )) --eval-batches 4
 }
 
 answers() {  # CORE answer loss for a finished run, cut at EVAL_END
+  grep -qs "^ANSWER_LOSS" $R/$1/core.log && return 0
   local left=$(( EVAL_END - $(date +%s) ))
   if [ $left -lt 20 ]; then echo "no time left to score $1"; return 0; fi
   timeout $left python eval/core.py $R/$1 --max-per-task $PER_TASK --budget 8192 > $R/$1/core.log 2>&1 || echo "answer loss cut: $1"
