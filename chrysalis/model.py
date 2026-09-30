@@ -11,6 +11,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.attention.varlen import AuxRequest, varlen_attn
 
+from kernels.linear_ce import linear_softcap_ce
+
 
 @dataclass
 class Config:
@@ -211,9 +213,11 @@ class Model(nn.Module):
         x = self.embed(idx)
         for b in self.blocks:
             x = b(x, seq)
-        logits = self.head(self.norm(x)).float()
-        logits = self.c.softcap * torch.tanh(logits / self.c.softcap)
-        return logits if targets is None else F.cross_entropy(logits, targets.long())
+        h = self.norm(x)
+        if targets is not None:  # K1: never materializes the [N, vocab] logits
+            return linear_softcap_ce(h.to(torch.bfloat16), self.head.weight, targets, self.c.softcap)
+        logits = self.head(h).float()
+        return self.c.softcap * torch.tanh(logits / self.c.softcap)
 
 
 def matmul_params(model):
@@ -226,3 +230,28 @@ def flops_per_token(model, seq_len):
     c = model.c
     n_full = sum(isinstance(b.mix, Attention) for b in model.blocks)
     return 6 * matmul_params(model) + 6 * n_full * (c.d // c.head_dim) * c.head_dim * seq_len
+
+
+def to_fp8(model):
+    """Run the big hidden-layer GEMMs in FP8 (torchao, tensorwise scaling: 2.0-2.9x BF16 on the 5090).
+
+    Call after building the optimizers: the swapped modules keep the same weight Parameters, which is checked.
+    The LM head is excluded (K1 handles it); so are low-rank gates narrower than 256.
+    """
+    from torchao.float8 import Float8LinearConfig, convert_to_float8_training
+
+    before = [p for p in model.parameters()]
+    convert_to_float8_training(model, config=Float8LinearConfig.from_recipe_name("tensorwise"),
+                               module_filter_fn=lambda m, fqn: isinstance(m, nn.Linear) and fqn != "head"
+                               and min(m.in_features, m.out_features) >= 256
+                               and m.in_features % 16 == 0 and m.out_features % 16 == 0)
+    after = {id(p) for p in model.parameters()}
+    assert all(id(p) in after for p in before), "FP8 conversion replaced parameters; optimizers would go stale"
+    return model
+
+
+def compile_blocks(model):
+    """torch.compile each block: fuses norms, gates, clamps and FP8 casts; FLA/varlen ops stay as calls."""
+    for i, b in enumerate(model.blocks):
+        model.blocks[i] = torch.compile(b)
+    return model

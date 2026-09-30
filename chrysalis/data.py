@@ -48,7 +48,9 @@ class Loader:
         seq = Seq(cu32=torch.from_numpy(cu.astype(np.int32)).to(dev, non_blocking=True),
                   cu64=torch.from_numpy(cu).to(dev, non_blocking=True),
                   pos=torch.from_numpy(pos).to(dev, non_blocking=True),
-                  max_len=int(np.diff(cu).max()))
+                  max_len=self.seq_len)  # a fixed upper bound: a per-batch value would recompile torch.compile graphs
+        torch._dynamo.mark_dynamic(seq.cu32, 0)  # the segment count changes every batch
+        torch._dynamo.mark_dynamic(seq.cu64, 0)
         return torch.from_numpy(x).to(dev, non_blocking=True), torch.from_numpy(y).to(dev, non_blocking=True), seq
 
     def fixed_batches(self, count):

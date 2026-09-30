@@ -1,0 +1,99 @@
+"""Where does a training step's GPU time go? Drives the kernel order in ROADMAP.md §5. CUDA only.
+
+  python bench/profile_step.py --rung C [--mix math=1]
+"""
+import argparse
+import os
+import sys
+from collections import defaultdict
+
+import torch
+from torch.profiler import ProfilerActivity, profile
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from chrysalis.data import Loader  # noqa: E402
+from chrysalis.model import RUNGS, Config, Model, compile_blocks, to_fp8  # noqa: E402
+from chrysalis.optim import build  # noqa: E402
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--rung", default="A")
+ap.add_argument("--mix", default="math=0.5,code=0.5")
+ap.add_argument("--micro-tokens", type=int, default=16384)
+ap.add_argument("--data", default="/root/data")
+ap.add_argument("--fp8", action="store_true")
+ap.add_argument("--compile", action="store_true")
+ap.add_argument("--no-profile", action="store_true")
+args = ap.parse_args()
+
+d, layers, d_ff = RUNGS[args.rung]
+model = Model(Config(d=d, layers=layers, d_ff=d_ff)).cuda()
+muon, adamw = build(model, 0.01)
+if args.fp8:
+    to_fp8(model)
+if args.compile:
+    compile_blocks(model)
+mix = {k: float(v) for k, v in (kv.split("=") for kv in args.mix.split(","))}
+loader = Loader(args.data, mix, 4096, args.micro_tokens // 4096)
+
+
+def micro():
+    x, y, seq = loader.batch()
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        model(x, seq, y).backward()
+
+
+def opt():
+    muon.step()
+    adamw.step()
+    model.zero_grad(set_to_none=True)
+
+
+for _ in range(5):  # compile Triton kernels / torch.compile graphs, warm caches
+    micro()
+    opt()
+torch.cuda.synchronize()
+
+timing = {}
+for name, fn in (("fwd+bwd (one micro-batch)", micro), ("optimizer step", opt)):
+    s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    s.record()
+    fn()
+    e.record()
+    torch.cuda.synchronize()
+    timing[name] = s.elapsed_time(e)
+print(f"rung {args.rung} fp8={args.fp8} compile={args.compile}: " + ", ".join(f"{k} {v:.1f} ms" for k, v in timing.items())
+      + f", peak {torch.cuda.max_memory_allocated() / 1e9:.1f} GB")
+if args.no_profile:
+    raise SystemExit
+
+with profile(activities=[ProfilerActivity.CUDA]) as prof:
+    micro()
+    opt()
+    torch.cuda.synchronize()
+
+# Bucket kernels by what they are, so the answer is "which kernel to write", not a list of 300 names.
+buckets = defaultdict(float)
+rules = [("lm head + softcap + cross-entropy", ("cross_entropy", "log_softmax", "nll_loss", "tanh")),
+         ("FLA linear attention (Triton)", ("chunk", "recompute_w_u", "wy_", "solve_tril", "kkt", "causal_conv", "conv1d")),
+         ("full attention (flash varlen)", ("flash", "fmha", "attn")),
+         ("GEMM (cuBLAS)", ("gemm", "sm90_xmma", "sm120", "cutlass", "ampere", "nvjet")),
+         ("norms (rms_norm)", ("rms_norm", "norm")),
+         ("optimizer / elementwise", ("elementwise", "vectorized", "multi_tensor", "adam", "foreach", "reduce", "copy"))]
+total = 0.0
+for ev in prof.key_averages():
+    t = ev.self_device_time_total / 1e3
+    if t <= 0:
+        continue
+    total += t
+    name = ev.key.lower()
+    for bucket, keys in rules:
+        if any(k in name for k in keys):
+            buckets[bucket] += t
+            break
+    else:
+        buckets["other"] += t
+print(f"\nGPU time by category (one micro-batch + optimizer step, {total:.1f} ms of kernels):")
+for b, t in sorted(buckets.items(), key=lambda kv: -kv[1]):
+    print(f"  {b:<36} {t:8.1f} ms  {100 * t / total:5.1f}%")
+print("\nTop kernels:")
+print(prof.key_averages().table(sort_by="self_cuda_time_total", row_limit=18, max_name_column_width=70))

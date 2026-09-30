@@ -15,7 +15,7 @@ import time
 import torch
 
 from chrysalis.data import Loader
-from chrysalis.model import RUNGS, Config, Model, flops_per_token
+from chrysalis.model import RUNGS, Config, Model, compile_blocks, flops_per_token, to_fp8
 from chrysalis.optim import build, set_lr, wsd
 
 PEAK_BF16 = 209.5e12  # RTX 5090 dense BF16 spec
@@ -28,7 +28,7 @@ ap.add_argument("--mix", default="dclm=0.4,finephrase=0.2,finepdfs=0.15,math=0.1
 ap.add_argument("--tokens", type=float, default=0, help="training tokens; 0 = 20 x non-embedding params")
 ap.add_argument("--seq-len", type=int, default=4096)
 ap.add_argument("--batch-tokens", type=int, default=262144)
-ap.add_argument("--micro-tokens", type=int, default=16384)
+ap.add_argument("--micro-tokens", type=int, default=16384, help="per micro-batch; C+ at 16k needs --fp8 --compile")
 ap.add_argument("--lr", type=float, default=0.01)
 ap.add_argument("--wd", type=float, default=0.1)
 ap.add_argument("--warmup", type=int, default=100)
@@ -40,7 +40,8 @@ ap.add_argument("--attn-every", type=int, default=4)
 ap.add_argument("--no-attn-gate", action="store_true")
 ap.add_argument("--no-sink", action="store_true")
 ap.add_argument("--no-gated-norm", action="store_true")
-ap.add_argument("--compile", action="store_true")
+ap.add_argument("--compile", action="store_true", help="torch.compile each block (1.26x at rung C)")
+ap.add_argument("--fp8", action="store_true", help="FP8 hidden GEMMs via torchao (with --compile: 1.41x at rung C)")
 ap.add_argument("--eval-every", type=int, default=250)
 ap.add_argument("--eval-batches", type=int, default=8)
 ap.add_argument("--save-every", type=int, default=0)
@@ -61,13 +62,10 @@ rows = args.micro_tokens // args.seq_len
 accum = args.batch_tokens // args.micro_tokens
 steps = tokens // args.batch_tokens
 fpt = flops_per_token(model, args.seq_len)
-muon, adamw = build(model, args.lr, args.wd)
+muon, adamw = build(model, args.lr, args.wd)  # before to_fp8, which keeps the same Parameters
 opts = (muon, adamw)
-if args.compile:
-    for b in model.blocks:
-        b.mlp.compile()
-        b.n1.compile()
-        b.n2.compile()
+if args.fp8:
+    to_fp8(model)
 
 mix = {k: float(v) for k, v in (kv.split("=") for kv in args.mix.split(","))}
 train = Loader(args.data, mix, args.seq_len, rows, "train", args.seed)
@@ -86,6 +84,10 @@ if os.path.exists(ckpt_path):  # resume
         ema = copy.deepcopy(model)
         ema.load_state_dict(ck["ema"])
 
+if args.compile:  # after loading state: compiled wrappers prefix state_dict keys
+    compile_blocks(model)
+    if ema is not None:
+        compile_blocks(ema)
 log = open(f"{args.out}/log.jsonl", "a")
 
 
@@ -110,9 +112,15 @@ def evaluate(m):
     return out
 
 
+def plain(sd):
+    """State dict without torch.compile's wrapper prefix, so it loads into an uncompiled model."""
+    return {k.replace("._orig_mod", ""): v for k, v in sd.items()}
+
+
 def save(step):
-    torch.save(dict(model=model.state_dict(), muon=muon.state_dict(), adamw=adamw.state_dict(), loader=train.state(),
-                    step=step, ema=ema.state_dict() if ema else None, config=vars(cfg), args=vars(args)), ckpt_path + ".tmp")
+    torch.save(dict(model=plain(model.state_dict()), muon=muon.state_dict(), adamw=adamw.state_dict(), loader=train.state(),
+                    step=step, ema=plain(ema.state_dict()) if ema else None, config=vars(cfg), args=vars(args)),
+               ckpt_path + ".tmp")
     os.replace(ckpt_path + ".tmp", ckpt_path)
 
 

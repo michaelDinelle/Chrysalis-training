@@ -1,0 +1,83 @@
+"""K1: fused LM head + logit softcap + cross-entropy (ROADMAP.md §5).
+
+The full [N, V] logits tensor never exists. Tokens go through in chunks: a cuBLAS GEMM makes one chunk of bf16
+logits, one Triton program per row applies the softcap, takes an online log-sum-exp, writes the loss, then overwrites
+the logits with d(loss)/d(logits); two more GEMMs turn that into the input and weight gradients. Gradients are
+computed in the forward pass (the loss is the last op), and the weight gradient is accumulated in fp32
+(Nemotron 3 Ultra diverged when this was bf16; research/05).
+
+Profiled on the 5090 at rung A: the unfused path was ~45% of a micro-batch and OOMed rung C at 16k tokens.
+Portable: a streaming kernel with no shared-memory tiling, so the same code runs on sm_120, sm_90 and sm_100.
+"""
+import torch
+import triton
+import triton.language as tl
+
+
+@triton.jit
+def _tanh(x):
+    return 1.0 - 2.0 / (tl.exp(2.0 * x) + 1.0)  # saturates cleanly at +-1 for large |x|
+
+
+@triton.jit
+def _softcap_ce_kernel(logits, stride, targets, losses, V, cap, grad_scale,
+                       WRITE_GRAD: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0)
+    ptr = logits + row.to(tl.int64) * stride
+    t = tl.load(targets + row)
+    m = -float("inf")
+    s = 0.0
+    for start in range(0, V, BLOCK):  # pass 1: online log-sum-exp of the capped logits
+        cols = start + tl.arange(0, BLOCK)
+        z = cap * _tanh(tl.load(ptr + cols, mask=cols < V, other=0.0).to(tl.float32) / cap)
+        z = tl.where(cols < V, z, -float("inf"))
+        m_new = tl.maximum(m, tl.max(z, 0))
+        s = s * tl.exp(m - m_new) + tl.sum(tl.exp(z - m_new), 0)
+        m = m_new
+    lse = m + tl.log(s)
+    z_t = cap * _tanh(tl.load(ptr + t).to(tl.float32) / cap)
+    tl.store(losses + row, lse - z_t)
+    if WRITE_GRAD:
+        for start in range(0, V, BLOCK):  # pass 2: overwrite logits with dloss/dlogits
+            cols = start + tl.arange(0, BLOCK)
+            y = tl.load(ptr + cols, mask=cols < V, other=0.0).to(tl.float32) / cap
+            th = _tanh(y)
+            p = tl.exp(cap * th - lse)
+            g = (p - tl.where(cols == t, 1.0, 0.0)) * (1.0 - th * th) * grad_scale
+            tl.store(ptr + cols, g.to(logits.dtype.element_ty), mask=cols < V)
+
+
+class LinearSoftcapCE(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, h, weight, targets, cap, chunk, need_grad):
+        n, V = h.shape[0], weight.shape[0]
+        w = weight.to(h.dtype)
+        losses = torch.empty(n, device=h.device, dtype=torch.float32)
+        grad_h = torch.empty_like(h) if need_grad else None
+        grad_w = torch.zeros(V, h.shape[1], device=h.device, dtype=torch.float32) if need_grad else None
+        for s in range(0, n, chunk):
+            hc = h[s: s + chunk]
+            logits = hc @ w.T  # [c, V] bf16
+            _softcap_ce_kernel[(hc.shape[0],)](logits, logits.stride(0), targets[s: s + chunk], losses[s: s + chunk],
+                                               V, cap, 1.0 / n, WRITE_GRAD=need_grad, BLOCK=4096, num_warps=8)
+            if need_grad:
+                grad_h[s: s + chunk] = logits @ w
+                grad_w.add_((logits.T @ hc).float())  # fp32 accumulation across chunks
+        ctx.save_for_backward(grad_h, grad_w)
+        return losses.mean()
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        grad_h, grad_w = ctx.saved_tensors
+        return grad_h * grad_out.to(grad_h.dtype), grad_w * grad_out, None, None, None, None
+
+
+def linear_softcap_ce(h, weight, targets, cap, chunk=4096):
+    """mean(cross_entropy(cap * tanh((h @ weight.T) / cap), targets)) without materializing the logits."""
+    need_grad = torch.is_grad_enabled() and (h.requires_grad or weight.requires_grad)
+    return LinearSoftcapCE.apply(h, weight, targets, cap, chunk, need_grad)
+
+
+def reference(h, weight, targets, cap):
+    z = h.float() @ weight.float().T
+    return torch.nn.functional.cross_entropy(cap * torch.tanh(z / cap), targets.long())
