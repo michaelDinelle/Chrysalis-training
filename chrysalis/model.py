@@ -171,7 +171,8 @@ class LinearAttention(nn.Module):
     """Gated DeltaNet (Qwen3.8-Next) or Kimi Delta Attention (Kimi K3) via FLA's chunked kernels.
 
     q, k = L2Norm(SiLU(ShortConv(W x))), v = SiLU(ShortConv(W x)), output = W_o[sigmoid(W_g x) * RMSNorm(o)].
-    KDA's gate is computed here in PyTorch: FLA's in-kernel version had 4-7% dt_bias gradient error on sm_120.
+    KDA's gate is computed here in fp32 and the full-precision kernel is called: FLA's safe_gate fast mode (with or
+    without its in-kernel gate) leaves dt_bias gradients 7% off (bench/fla_gradcheck.py --kinds kda-kimi-fast).
     """
 
     def __init__(self, c):

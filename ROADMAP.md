@@ -74,7 +74,7 @@ Every component sits behind a config flag and has a PyTorch reference test.
   - Document masking via `torch.nn.attention.varlen.varlen_attn` (flash). The sink uses its log-sum-exp output: `out · σ(lse − s)`.
 - ✅ **GDN:**
   - FLA `chunk_gated_delta_rule` with `cu_seqlens`, a width-4 short convolution, L2-normalized q/k, and a sigmoid output gate.
-  - **KDA variant:** Kimi's gate is computed in PyTorch; FLA's in-kernel gate has 4–7% dt_bias gradient error.
+  - **KDA variant:** Kimi's gate is computed in fp32 PyTorch with the full-precision kernel; FLA's `safe_gate` fast mode costs 7% dt_bias gradient precision, so it's off.
 - ✅ **GatedNorm:** `RMSNorm(u) ⊙ σ(W₂·SiLU(W₁·RMSNorm(u)))`, low-rank. It cut loss spikes 10× in Qwen's tests.
 - ☐ **Residual variants:** pre-norm (baseline), Block AttnRes (Kimi: ≈1.25× compute at 194–528M active), Gated Residual (Qwen), and mHC (DeepSeek).
 - ☐ **Engram n-gram memory:** hashed 2- and 3-grams, 8 heads, injected at layer 2 through a contextual gate; sparse Adam, no weight decay, LR ×5.

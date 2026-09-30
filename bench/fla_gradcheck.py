@@ -36,7 +36,7 @@ def delta_rule_ref(q, k, v, g, beta, scale):
 
 
 def kimi_gate(g_raw, A_log, dt_bias):
-    """chunk_kda's gate with use_gate_in_kernel + safe_gate: lower_bound * sigmoid(exp(A_log) * (g + dt_bias))."""
+    """Kimi's KDA gate as Chrysalis computes it (fp32): lower_bound * sigmoid(exp(A_log) * (g + dt_bias))."""
     H, K = g_raw.shape[-2:]
     return LOWER_BOUND * torch.sigmoid(A_log.float().exp()[:, None] * (g_raw.float() + dt_bias.float().view(H, K)))
 
@@ -49,7 +49,7 @@ def make_inputs(kind, B, T, H, D, seed=0):
         g = F.logsigmoid(2 * r(B, T, H) + 3)
     elif kind == "kda":  # same, per key channel
         g = F.logsigmoid(2 * r(B, T, H, D) + 3)
-    else:  # kda-kimi*: raw gate input; Kimi's gate is applied in-kernel (kda-kimi) or in PyTorch (kda-kimi-pt)
+    else:  # kda-kimi*: raw gate input; the gate runs in fp32 PyTorch (kda-kimi) or in FLA's fast mode (kda-kimi-fast)
         g = r(B, T, H, D)
     x = {"q": F.normalize(r(B, T, H, D), dim=-1), "k": F.normalize(r(B, T, H, D), dim=-1), "v": r(B, T, H, D),
          "g": g, "beta": torch.sigmoid(r(B, T, H))}
@@ -70,9 +70,12 @@ def kernel(kind, x, cu_seqlens=None):
         return chunk_gated_delta_rule(*args, scale=scale, cu_seqlens=cu_seqlens)[0]
     if kind == "kda":
         return chunk_kda(*args, scale=scale, cu_seqlens=cu_seqlens)[0]
-    if kind == "kda-kimi-pt":  # Kimi's gate computed in fp32 PyTorch, then the plain kernel
+    if kind == "kda-kimi":  # what Chrysalis runs: Kimi's gate in fp32 PyTorch, then the full-precision kernel
         g = kimi_gate(x["g"], x["A_log"], x["dt_bias"]).to(x["q"].dtype)
         return chunk_kda(x["q"], x["k"], x["v"], g, x["beta"], scale=scale, cu_seqlens=cu_seqlens)[0]
+    # kda-kimi-fast: FLA's safe_gate fast mode (bounded gate, M=16 tensor-core path), gate fused in-kernel. Its
+    # A_log / dt_bias gradients come out 1.5-2% / 7% off whether or not the gate is fused (measured 2026-09-30), so
+    # Chrysalis doesn't use it. Check it with --kinds kda-kimi-fast.
     return chunk_kda(*args, scale=scale, cu_seqlens=cu_seqlens, use_gate_in_kernel=True, safe_gate=True,
                      lower_bound=LOWER_BOUND, A_log=x["A_log"], dt_bias=x["dt_bias"])[0]
 
@@ -168,7 +171,7 @@ def selftest():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", action="store_true", help="CPU-only check of the reference")
-    ap.add_argument("--kinds", default="gdn,kda,kda-kimi,kda-kimi-pt")
+    ap.add_argument("--kinds", default="gdn,kda,kda-kimi", help="also: kda-kimi-fast (FLA's safe_gate mode)")
     args = ap.parse_args()
     if args.selftest:
         return selftest()
@@ -184,9 +187,7 @@ def main():
         docs = torch.tensor([0, 700, 1300, 2048], device="cuda")  # packed documents, as in training
         verdicts.append(compare(kind, 1, 2048, 8, 128, cu_seqlens=docs))
         verdicts.append(long_run(kind))
-    # kda-kimi (FLA's in-kernel Kimi gate) is checked to track the upstream bug; the model never uses it (kda-kimi-pt).
-    used = [v for k, v in zip([k for k in args.kinds.split(",") for _ in range(4)], verdicts) if k != "kda-kimi"]
-    print("\nOVERALL (kernels the model uses):", "FAIL" if "FAIL" in used else "WARN" if "WARN" in used else "PASS")
+    print("\nOVERALL:", "FAIL" if "FAIL" in verdicts else "WARN" if "WARN" in verdicts else "PASS")
 
 
 if __name__ == "__main__":

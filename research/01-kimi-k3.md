@@ -99,6 +99,7 @@ LatentMoE with 896 experts, histogram-based QB, MoonEP, KDA context parallelism,
 
 - **KDA training:** `fla-org/flash-linear-attention` (Triton).
   - Use `chunk_kda(..., use_gate_in_kernel=True, safe_gate=True, lower_bound=-5)`, which has both forward and backward.
+    - *Measured 2026-09-30:* `safe_gate=True` costs 7% dt_bias gradient precision on sm_120; Chrysalis computes the gate in fp32 and runs the full-precision kernel instead (RECIPE.md).
 - **MoonshotAI/FlashKDA** (CUTLASS, supports sm120a) is **forward-only** in its public release.
   - FLA refuses to use it when gradients are enabled.
   - The report says Moonshot also uses it for training.

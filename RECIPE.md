@@ -78,7 +78,7 @@ How each rung is used:
   - Qwen3.8-Next measured 53.81 for this hybrid, against 49.87 for all-full attention and 51.15 for a sliding-window hybrid (25B total / 3B active, 4K context) [03].
   - Kimi K3 and GLM-5.3-Flash use the same 3:1 layout with KDA [01][03].
   - **Cleared on the 5090 (2026-09-30):** FLA 0.5.2's GDN and KDA kernels match the fp32 reference (~4e-3 relative error on outputs and all gradients), including packed documents, with no NaNs and bitwise-repeatable results ([results/2026-09-30_0358_NVIDIA_GeForce_RTX_5090](results/2026-09-30_0358_NVIDIA_GeForce_RTX_5090/fla_gradcheck.txt)). FLA issue #913 did not reproduce.
-  - **KDA gate:** don't use FLA's in-kernel Kimi gate (`use_gate_in_kernel=True, safe_gate=True`). Its dt_bias gradient is 4–7% off. Compute the gate in PyTorch and call the plain kernel, which passes ([results/2026-09-30_0358_NVIDIA_GeForce_RTX_5090](results/2026-09-30_0358_NVIDIA_GeForce_RTX_5090/fla_gradcheck_kimi_gate.txt)).
+  - **KDA gate:** FLA's `safe_gate=True` fast mode (bounded gate, M=16 tensor-core path) costs gate-parameter gradient precision: dt_bias 7%, A_log 1.5–2% off, whether the gate is fused in-kernel or computed by us (measured 2026-09-30). Chrysalis computes the gate in fp32 PyTorch (fused by torch.compile) and calls the full-precision kernel: every gradient within 0.6% of fp32 (`bench/fla_gradcheck.py`).
   - The fallback, if needed later, is sliding-window (128–512 token window) : global at 3:1 [05].
 - **GDN layers** [03]:
   - head_dim 128, a width-4 convolution, and L2-normalized q/k.
