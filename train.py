@@ -28,7 +28,10 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--rung", default="A", choices=list(RUNGS))
 ap.add_argument("--out", required=True)
 ap.add_argument("--data", default=os.environ.get("CHRYSALIS_DATA", "/root/data"))
-ap.add_argument("--mix", default="dclm=0.4,finephrase=0.2,finepdfs=0.15,math=0.1,code=0.15")
+ap.add_argument("--mix", default="ew_hq=0.25,dclm=0.2,finephrase=0.1,ufw_style=0.1,ufw_qa=0.1,finepdfs=0.1,math=0.07,code=0.08",
+                help="stable-phase data mix (prior: real web 45%%, rephrased 30%%, PDFs/math/code 25%%; research/05, /07)")
+ap.add_argument("--decay-mix", default="ew_hq=0.2,dclm=0.1,finephrase=0.1,ufw_style=0.1,ufw_qa=0.05,finepdfs=0.2,math=0.1,code=0.1,nemo_spec=0.05",
+                help="mix for the decay phase: up-weights curated PDFs, math, code and knowledge Q&A (Nemotron, Index-1.9B)")
 ap.add_argument("--tokens", type=float, default=0, help="training tokens; 0 = 20 x active non-embedding params")
 ap.add_argument("--seq-len", type=int, default=4096)
 ap.add_argument("--batch-tokens", type=int, default=262144)
@@ -69,9 +72,11 @@ opts = (muon, adamw)
 if not args.no_fp8:
     to_fp8(model)
 
-mix = {k: float(v) for k, v in (kv.split("=") for kv in args.mix.split(","))}
-loader = Loader(args.data, mix, args.seq_len, rows, "train", args.seed)
-val = {n: Loader(args.data, {n: 1}, args.seq_len, rows, "val").fixed_batches(args.eval_batches) for n in mix}
+parse = lambda m: {k: float(v) for k, v in (kv.split("=") for kv in m.split(",") if kv)}
+mix, decay_mix = parse(args.mix), parse(args.decay_mix) or parse(args.mix)
+decay_start = int(steps * (1 - args.decay_frac))
+loader = Loader(args.data, mix, args.seq_len, rows, "train", args.seed, switch=(decay_start * accum, decay_mix))
+val = {n: Loader(args.data, {n: 1}, args.seq_len, rows, "val").fixed_batches(args.eval_batches) for n in loader.names}
 ckpt = Checkpointer(args.out, keep=args.keep)
 ema = copy.deepcopy(model) if args.ema else None
 start_step, tokens_seen = 0, 0
@@ -121,12 +126,13 @@ def save(step, blocking=False):
 emit(event="resume" if start_step else "start", step=start_step, rung=args.rung, arch=args.arch,
      params=sum(p.numel() for p in model.parameters()), active_non_embed=non_embed, tokens=tokens, steps=steps,
      accum=accum, flops_per_token=fpt, config=vars(cfg), args=vars(args))
-decay_start = int(steps * (1 - args.decay_frac))
 t0, tok_window, skipped = time.time(), 0, 0
 step = start_step
 for step in range(start_step, steps):
     frac = wsd(step, steps, args.warmup, args.decay_frac)
     set_lr(opts, frac)
+    if step == decay_start:  # the loader switches to the curriculum mix at this step's first batch
+        emit(event="decay_mix", step=step, mix=decay_mix)
     total = torch.zeros((), device="cuda")
     for _ in range(accum):
         x, y, seq = train.batch()

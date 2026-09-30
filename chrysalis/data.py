@@ -15,10 +15,14 @@ BOS = 0
 
 
 class Loader:
-    def __init__(self, root, weights, seq_len, rows, split="train", seed=0, device="cuda"):
-        self.names = list(weights)
-        p = np.array([weights[n] for n in self.names], dtype=np.float64)
-        self.p = p / p.sum()
+    def __init__(self, root, weights, seq_len, rows, split="train", seed=0, device="cuda", switch=None):
+        """weights: sampling weights by source. switch: (batch index, weights) to change the mix from that batch on
+        (the decay-phase curriculum). Tied to the batch count, not wall-clock, so prefetching and resume stay exact."""
+        self.switch = switch
+        self.names = list(dict.fromkeys([*weights, *(switch[1] if switch else {})]))
+        self.p = self._probs(weights)
+        self.p_after = self._probs(switch[1]) if switch else None
+        self.count = 0  # batches drawn
         self.shards = {n: [np.memmap(f, dtype=np.uint16, mode="r") for f in sorted(glob.glob(f"{root}/tokens/{n}/{split}_*.bin"))]
                        for n in self.names}
         for n, s in self.shards.items():
@@ -26,9 +30,15 @@ class Loader:
         self.seq_len, self.rows, self.device = seq_len, rows, device
         self.rng = np.random.default_rng(seed)
 
+    def _probs(self, weights):
+        p = np.array([weights.get(n, 0.0) for n in self.names], dtype=np.float64)
+        return p / p.sum()
+
     def sample_rows(self):
         out = np.empty((self.rows, self.seq_len + 1), dtype=np.int64)
-        for r, src in enumerate(self.rng.choice(len(self.names), size=self.rows, p=self.p)):
+        p = self.p_after if self.switch and self.count >= self.switch[0] else self.p
+        self.count += 1
+        for r, src in enumerate(self.rng.choice(len(self.names), size=self.rows, p=p)):
             shards = self.shards[self.names[src]]
             sizes = np.array([len(s) for s in shards], dtype=np.float64)
             s = shards[self.rng.choice(len(shards), p=sizes / sizes.sum())]
@@ -68,10 +78,11 @@ class Loader:
                 for i in range(count)]
 
     def state(self):
-        return json.dumps(self.rng.bit_generator.state)
+        return json.dumps(dict(rng=self.rng.bit_generator.state, count=self.count))
 
     def load_state(self, s):
-        self.rng.bit_generator.state = json.loads(s)
+        s = json.loads(s)
+        self.rng.bit_generator.state, self.count = s["rng"], s["count"]
 
 
 class Prefetcher:

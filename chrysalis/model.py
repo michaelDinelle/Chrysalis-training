@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint
 from torch.nn.attention.varlen import AuxRequest, varlen_attn
 
 from kernels.grouped_gemm import grouped_linear, tile_map
@@ -43,6 +44,7 @@ class Config:
     moe_topk: int = 3            # routed experts per token (+ the shared expert: compute matches the dense MLP)
     moe_shared: int = 1          # shared experts, always active
     moe_dense_layers: int = 1    # the first layers stay dense (DeepSeek, Kimi, MiniMax)
+    moe_recompute: bool = False  # recompute the expert FFN in backward instead of storing it (memory for compute)
 
 
 RUNGS = {  # RECIPE.md size ladder: (d, layers, d_ff)
@@ -51,7 +53,7 @@ RUNGS = {  # RECIPE.md size ladder: (d, layers, d_ff)
 }
 
 ARCHS = {  # presets; every chrysalis piece has a frontier-lab precedent (README / ROADMAP)
-    "chrysalis": dict(residual="attnres", engram_rows=262139, moe_experts=32),
+    "chrysalis": dict(residual="attnres", engram_rows=262139, moe_experts=32),  # sized per rung by make_config
     "plain": dict(attn_every=1, attn_gate=False, sink=False, gated_norm=False),  # a strong standard transformer
     "custom": {},
 }
@@ -61,6 +63,11 @@ def make_config(rung, arch="chrysalis", overrides=""):
     """Config for a ladder rung and preset, then "key=value,key=value" overrides of any Config field."""
     d, layers, d_ff = RUNGS[rung]
     c = dict(d=d, layers=layers, d_ff=d_ff, **ARCHS[arch])
+    if arch == "chrysalis" and rung in "DEF":  # one 32 GB GPU: 32 experts at rung E alone would be 3.5B parameters.
+        # A-C (the ablation ladder) keep 32 experts; on a cluster, expert parallelism removes this limit.
+        c.update(moe_experts={"D": 16, "E": 8, "F": 8}[rung], engram_rows={"D": 131071, "E": 65521, "F": 65521}[rung])
+    if arch == "chrysalis" and rung in "CDEF":
+        c.update(moe_recompute=True)
     fields = Config.__dataclass_fields__
     for kv in filter(None, overrides.split(",")):
         k, v = kv.split("=")
@@ -316,7 +323,7 @@ class MoE(nn.Module):
 
     def __init__(self, c):
         super().__init__()
-        self.E, self.k, self.clamp = c.moe_experts, c.moe_topk, c.clamp
+        self.E, self.k, self.clamp, self.recompute = c.moe_experts, c.moe_topk, c.clamp, c.moe_recompute
         f = c.d_ff // (c.moe_topk + c.moe_shared)
         self.router = nn.Linear(c.d, self.E, bias=False)  # AdamW: Muon destabilized the router in Qwen's runs
         self.register_buffer("bias", torch.zeros(self.E))
@@ -345,14 +352,19 @@ class MoE(nn.Module):
         tiles = tile_map(counts, n * self.k)
         bf = torch.bfloat16
         xs = x.to(bf).unsqueeze(1).expand(n, self.k, d).reshape(n * self.k, d)[order]  # unique indices: deterministic
-        f = self.w_gate.shape[1]
-        g, u = grouped_linear(xs, torch.cat([self.w_gate, self.w_up], 1), offs, tiles).split(f, dim=-1)
-        h = (F.silu(g.clamp(max=self.clamp)) * u.clamp(-self.clamp, self.clamp)).to(bf)
-        out = grouped_linear(h, self.w_down, offs, tiles)
+        out = (torch.utils.checkpoint.checkpoint(self._experts, xs, offs, tiles, use_reentrant=False)
+               if self.recompute and self.training else self._experts(xs, offs, tiles))
         per_assignment = torch.empty_like(out)
         per_assignment[order] = out
         y = (per_assignment.view(n, self.k, d).float() * w[..., None]).sum(1)
         return y.to(x.dtype) + self.shared(x)
+
+    def _experts(self, xs, offs, tiles):
+        """Routed experts on expert-sorted rows: gate and up as one grouped GEMM, then down."""
+        f = self.w_gate.shape[1]
+        g, u = grouped_linear(xs, torch.cat([self.w_gate, self.w_up], 1), offs, tiles).split(f, dim=-1)
+        h = (F.silu(g.clamp(max=self.clamp)) * u.clamp(-self.clamp, self.clamp)).to(torch.bfloat16)
+        return grouped_linear(h, self.w_down, offs, tiles)
 
     @torch.no_grad()
     def _rebalance(self, scores, iters=4, stride=4):

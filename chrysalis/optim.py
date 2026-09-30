@@ -48,11 +48,11 @@ class Muon(torch.optim.Optimizer):
             params = [p for p in params if p.grad is not None]
             if not params:
                 continue
-            bufs = [self.state[p].setdefault("m", torch.zeros_like(p, dtype=torch.float32)) for p in params]
-            grads = [p.grad.float() for p in params]
-            torch._foreach_mul_(bufs, mom)
-            torch._foreach_add_(bufs, grads)
-            updates = torch._foreach_add(grads, bufs, alpha=mom)  # Nesterov
+            # bf16 momentum (DeepSeek V3 keeps optimizer moments in bf16): 2 bytes per matrix parameter instead of 4
+            bufs = [self.state[p].setdefault("m", torch.zeros_like(p, dtype=torch.bfloat16)) for p in params]
+            grads = [p.grad for p in params]
+            torch._foreach_lerp_(bufs, [g.bfloat16() for g in grads], 1 - mom)  # m = mom*m + (1-mom)*g
+            updates = torch._foreach_add([g.float() for g in grads], [b.float() for b in bufs], alpha=mom / (1 - mom))
             blocks = torch.cat([u.view(-1, *shape) for u in updates])
             ortho = orthogonalize(blocks).float() * (0.18 * max(shape) ** 0.5)
             for p, o in zip(params, ortho.split([u.numel() // (shape[0] * shape[1]) for u in updates])):
