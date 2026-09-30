@@ -16,6 +16,7 @@ Verdict rule, fixed before the runs:
 import glob
 import json
 import math
+import os
 import re
 import statistics
 import sys
@@ -74,6 +75,10 @@ if sys.argv[1] == "best":
     raise SystemExit
 
 R = sys.argv[1]
+# speedrun30.sh trains both architectures at once, so logged tok/s are shared-GPU numbers. The GPU-hours multiplier
+# then uses solo speeds measured with FP8 + compile (2026-09-30), known at 512x8 only.
+concurrent = os.path.exists(f"{R}/.concurrent")
+SOLO = {512: {"plain": 358e3, "chrysalis": 183e3}}
 print(f"{'size':<8}{'plain':>8}{'chrys':>8}{'gap':>8}{'x FLOPs':>10}{'x 5090-h':>10}{'CORE plain':>12}{'CORE chrys':>12}"
       f"{'tok/s plain':>13}{'tok/s chrys':>13}")
 mult, cores = {}, {}
@@ -88,9 +93,13 @@ for w in (384, 512, 640):
     if len(curve["chrysalis"]) < 2:
         continue
     row = []
+    tps = {a: SOLO.get(w, {}).get(a) if concurrent else main[a]["tps"] for a in best}
     for key in ("flops", "hours"):
-        c_plain = main["plain"]["flops"] if key == "flops" else main["plain"]["tokens"] / main["plain"]["tps"]
-        pts = [(r["flops"] if key == "flops" else r["tokens"] / main["chrysalis"]["tps"], r["val"]) for r in curve["chrysalis"]]
+        if key == "hours" and None in tps.values():
+            row.append("n/a ")
+            continue
+        c_plain = main["plain"]["flops"] if key == "flops" else main["plain"]["tokens"] / tps["plain"]
+        pts = [(r["flops"] if key == "flops" else r["tokens"] / tps["chrysalis"], r["val"]) for r in curve["chrysalis"]]
         c, extra = cost_to_reach(pts, main["plain"]["val"])
         row.append(f"{c_plain / c:.2f}{'*' if extra else ' '}")
         if key == "flops":
@@ -105,6 +114,8 @@ for w in (384, 512, 640):
         if best[a] in ("0.002", "0.032"):
             print(f"  note: {a}'s best learning rate {best[a]} is at the edge of the bracket")
 print("  gap = plain minus Chrysalis validation loss (positive: Chrysalis better). * = extrapolated beyond the curve.")
+if concurrent:
+    print("  both architectures trained at once: tok/s columns are shared-GPU; x 5090-h uses solo speeds (512x8 only)")
 
 # Controls at 384x6: seed noise and the plain model's FP8 cost.
 noise_val, noise_core = [], []
@@ -125,7 +136,15 @@ for a in ("plain", "chrysalis"):
 if noise_val:
     print(f"seed noise at 384x6: validation loss {max(noise_val):.4f}, CORE {max(noise_core or [0]):.4f}")
 
-if len(mult) < 3:
+if len(mult) < 3 and {384, 512} <= set(mult):  # the 30-minute run (experiments/speedrun30.sh), fixed beforehand
+    m384, m512 = mult[384], mult[512]
+    if m512 >= 1.5 and m512 >= 0.9 * m384:
+        print(f"verdict (30-minute run): ON TRACK. {m384:.2f}x -> {m512:.2f}x compute saved. Next: 3 sizes + CORE")
+    elif m512 < 1.1 or m512 < 0.75 * m384:
+        print(f"verdict (30-minute run): OFF TRACK ({m384:.2f}x -> {m512:.2f}x). Next: ablate one part at a time")
+    else:
+        print(f"verdict (30-minute run): TOO CLOSE ({m384:.2f}x -> {m512:.2f}x). Next: the full run decides")
+elif len(mult) < 3:
     print(f"verdict: pending ({len(mult)} of 3 sizes done)")
 else:
     m384, m640 = mult[384], mult[640]

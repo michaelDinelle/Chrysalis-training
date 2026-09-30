@@ -23,8 +23,10 @@ train() {  # NAME ARCH WIDTH LR STEPS [more train.py args]
   local name=$1 arch=$2 w=$3 lr=$4 steps=$5
   shift 5
   done_ $name && return 0
+  local left=$(( ${DEADLINE:-9999999999} - $(date +%s) ))
+  if [ $left -lt 60 ]; then echo "deadline: skipping $name"; return 1; fi
   echo "$(date +%H:%M) $name"
-  python train.py --out $R/$name --arch $arch --rung A --set ${SHAPE[$w]} --lr $lr --tokens $((steps * B)) \
+  timeout $left python train.py --out $R/$name --arch $arch --rung A --set ${SHAPE[$w]} --lr $lr --tokens $((steps * B)) \
     --batch-tokens $B --warmup ${WARM[$w]} --save-every $((steps / 4)) --keep 8 --eval-every 1000000 "$@" \
     > $R/$name.out 2>&1 || { echo "FAILED: $name"; tail -30 $R/$name.out; exit 1; }
 }
@@ -52,6 +54,7 @@ prune() {  # keep only the final weights (for CORE and later use)
 }
 best() { python experiments/speedrun_report.py best $R/$1; }
 
+main() {
 if [ ! -f $R/.smoke_ok ]; then  # every config builds, trains two steps and checkpoints, before hours of runs
   for w in 384 512 640; do
     for arch in plain chrysalis; do
@@ -102,3 +105,6 @@ for w in 512 640; do
   done
   python experiments/speedrun_report.py $R | tee $R/report-$w.txt
 done
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then main; fi  # experiments/speedrun30.sh sources this file for its functions
