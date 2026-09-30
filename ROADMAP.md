@@ -28,7 +28,9 @@ Code: [prep/data.py](prep/data.py). Runs on the box.
   | UltraData-Math L3 | 0.5B |
   | UltraData-Code L3 | 0.5B |
 
-- ☐ **Nemotron-CC v2 High-Quality:** added as soon as HF access is approved. **User action:** request access on its HF page and put an HF token on the box.
+- ☐ **Nemotron-CC v2.1** (`nemo_hq` 26B organic from 2025 crawls, `nemo_syn` 93.5B rephrased, `nemo_dqa` 8B STEM Q&A), wired into prep/data.py.
+  - License: model training is allowed and the models are ours. The data and our tokenized shards must never be redistributed, so they stay on the box.
+  - **User action:** request access on the HF page, then run `hf auth login` on the box.
 - ✅ **Loader** ([chrysalis/data.py](chrysalis/data.py)):
   - Weighted sampling across sources.
   - Packing into 4096-token rows, with document boundaries turned into `cu_seqlens` (varlen GDN) and a document mask (attention).

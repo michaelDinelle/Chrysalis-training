@@ -4,7 +4,7 @@
   python prep/data.py tokenize dclm --tokens 2e9     # -> $CHRYSALIS_DATA/tokens/dclm/{val,train}_NNN.bin
 
 Shards are raw uint16 token ids; every document starts with <|bos|>, which is how the loader finds boundaries.
-Sources are commercial-safe only (research/07). Nemotron-CC v2 is added once HF access is approved.
+Sources are commercial-safe only (research/07). Nemotron-CC v2.1 sources need HF access (gated, manual approval).
 """
 import argparse
 import io
@@ -42,6 +42,11 @@ SOURCES = {
     "finepdfs": ("HuggingFaceFW/finepdfs-edu", "data/eng_Latn/train/", ".parquet", ["text"], lambda r: r["text"]),
     "math": ("openbmb/UltraData-Math", "data/UltraData-Math-L3/", ".parquet", ["content"], lambda r: r["content"]),
     "code": ("openbmb/UltraData-Code", "data/UltraData-Code-L3/", ".parquet", ["full_content"], lambda r: r["full_content"]),
+    # Nemotron-CC v2.1 (gated; NVIDIA Data Agreement: training OK, models ours, the data itself and our shards must
+    # never be redistributed, so they stay on the training box). Needs `hf auth login` on the box.
+    "nemo_hq": ("nvidia/Nemotron-CC-v2.1", "High-Quality/", ".parquet", ["text"], lambda r: r["text"]),
+    "nemo_syn": ("nvidia/Nemotron-CC-v2.1", "High-Quality-Synthetic/", ".parquet", ["text"], lambda r: r["text"]),
+    "nemo_dqa": ("nvidia/Nemotron-CC-v2.1", "High-Quality-DQA/", ".parquet", ["text"], lambda r: r["text"]),
 }
 
 
