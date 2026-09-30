@@ -160,7 +160,7 @@ export class Run {
   evals(tr = this.train()): EvalPoint[] {
     const when = (step: number) => tr.findLast((p) => p.step < step)?.t ?? null; // the checkpoint is saved after step - 1
     return this.evalRecords().map((r) => ({ step: r.step, tokens: r.tokens, t: when(r.step), examples: r.examples_per_task,
-      bench: r.bench }));
+      bench: r.bench, tasks: r.tasks ?? {} }));
   }
 
   /** Trainer events, automatic alerts, benchmark results and hand-written notes (runs/<run>/notices.jsonl). */

@@ -44,6 +44,29 @@ export const evalSeries = (runs: Run[], colors: string[], key: string, view: Vie
   return { label: r.title, x: pts.map((p) => x(p)!), y: pts.map((p) => p.bench[key] ?? null), color: colors[i]!, points: true };
 });
 
+// CORE's 22 tasks in the Mosaic Eval Gauntlet's categories (llm-foundry scripts/eval/yamls/eval_gauntlet_v0.1.yaml),
+// the suite DCLM drew CORE from: world knowledge, commonsense reasoning, language understanding, symbolic problem
+// solving, reading comprehension (short names here, full ones in the chart's tooltip).
+const CATEGORIES: [string, string, string[]][] = [
+  ["knowledge", "#4f8ff7", ["jeopardy", "bigbench_qa_wikidata", "arc_easy", "arc_challenge"]],
+  ["commonsense", "#3fb950", ["copa", "commonsense_qa", "piqa", "openbook_qa"]],
+  ["language", "#d2a8ff", ["lambada_openai", "hellaswag_zeroshot", "hellaswag", "winograd", "winogrande",
+    "bigbench_language_identification"]],
+  ["symbolic", "#e3b341", ["bigbench_dyck_languages", "agi_eval_lsat_ar", "bigbench_cs_algorithms",
+    "bigbench_operators", "bigbench_repeat_copy_logic"]],
+  ["reading", "#56d4bc", ["squad", "coqa", "boolq"]],
+];
+
+/** CORE per category: the mean centered accuracy of its tasks at each evaluation; each run gets its own dash. */
+export const categorySeries = (runs: Run[], view: View): Series[] => runs.flatMap((r, i) => {
+  const x = xOf(r, view), pts = r.evals.filter((p) => x(p) != null);
+  return CATEGORIES.map(([name, color, tasks]) => ({
+    label: runs.length > 1 ? `${r.title} · ${name}` : name, x: pts.map((p) => x(p)!), color, points: true,
+    dash: i ? [6, 4] : undefined,
+    y: pts.map((p) => (tasks.every((t) => p.tasks[t] != null) ? tasks.reduce((s, t) => s + p.tasks[t]!, 0) / tasks.length : null)),
+  }));
+});
+
 const gpuSeries = (s: State, fields: [keyof State["telemetry"][number], string][], scale = 1): Series[] => {
   const t0 = Math.min(...s.runs.map((r) => r.started ?? Infinity), s.telemetry[0]?.time ?? Infinity);
   return fields.map(([f, label], i) => ({ label, x: s.telemetry.map((p) => (p.time - t0) / 3600),

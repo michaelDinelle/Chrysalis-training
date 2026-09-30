@@ -85,7 +85,8 @@ test("benchmarks: one score per step, and a slowdown while CORE shares the GPU i
   writeFileSync(join(root, "r", "evals.jsonl"), [ev(0.01), ev(0.05)].map((r) => JSON.stringify(r)).join("\n") + "\n");
   const run = new Run(root, "r");
   run.refresh();
-  expect(run.evals()).toEqual([{ step: 200, tokens: 200 * BATCH, t: 1190, examples: 500, bench: { CORE: 0.05, "CORE answer loss": 4.2 } }]);
+  expect(run.evals()).toEqual([{ step: 200, tokens: 200 * BATCH, t: 1190, examples: 500, bench: { CORE: 0.05, "CORE answer loss": 4.2 },
+    tasks: {} }]);
   const texts = run.notices().map((n) => n.text);
   expect(texts).toContain("step 200 benchmarks: CORE 0.0500, answer loss 4.200 · scored in 1 min on the shared GPU, training at 50% speed meanwhile");
   expect(texts.some((t) => t.startsWith("steps "))).toBe(false);

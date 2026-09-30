@@ -3,7 +3,7 @@
 import { useState } from "react";
 import type { Run, State } from "../types.ts";
 import { Chart, type Ref } from "./Chart.tsx";
-import { Controls, evalSeries, Grid, hardware, training, type View, xFmt, xLabel } from "./Charts.tsx";
+import { categorySeries, Controls, evalSeries, Grid, hardware, training, type View, xFmt, xLabel } from "./Charts.tsx";
 import { Composition } from "./Composition.tsx";
 import { ago, dur, fmt, int, local } from "./format.ts";
 import { Setup } from "./Setup.tsx";
@@ -111,9 +111,16 @@ function Tile({ label, value, d }: { label: string; value: string; d?: number | 
   );
 }
 
+/** Steps whose evaluation ran but produced no score for this benchmark (e.g. a non-finite value), for the header. */
+const unscored = (evals: State["runs"][number]["evals"], key: string) => {
+  const steps = evals.filter((e) => e.bench[key] == null && Object.values(e.bench).some((v) => v != null)).map((e) => int(e.step));
+  return steps.length ? ` · no score at step ${steps.join(", ")}` : "";
+};
+
 function Benchmarks({ state, colors, view, theme }: { state: State; colors: string[]; view: View; theme: string }) {
   const evals = state.runs.flatMap((r) => r.evals);
   const keys = [...new Set(evals.flatMap((e) => Object.keys(e.bench)))];
+  const byCategory = evals.some((e) => Object.keys(e.tasks).length);
   const cores = evals.map((e) => e.bench.CORE).filter((x): x is number => x != null);
   const now = Math.max(...state.runs.map((r) => (view.x === "tokens" ? r.tokens : view.x === "step" ? r.step
     : r.started ? (r.last - r.started) / 3600 : 0))); // the axis reaches the present, not just the last score
@@ -126,11 +133,16 @@ function Benchmarks({ state, colors, view, theme }: { state: State; colors: stri
       {keys.length ? (
         <div className="grid">
           {keys.map((k) => (
-            <Chart key={k} title={k} sub={BENCH[k]?.sub(evals.at(-1)?.examples ?? -1)} hint={BENCH[k]?.hint}
+            <Chart key={k} title={k} sub={(BENCH[k]?.sub(evals.at(-1)?.examples ?? -1) ?? "") + unscored(evals, k)} hint={BENCH[k]?.hint}
               series={evalSeries(state.runs, colors, k, view)} xName={view.x} xLabel={xLabel(view)} yLabel={BENCH[k]?.y ?? k}
               xFmt={xFmt(view)} theme={theme} delta xMax={now} zero={BENCH[k]?.core}
               refs={BENCH[k]?.core ? refsFor(cores.length ? Math.max(...cores) : null) : []} />
           ))}
+          {byCategory && (
+            <Chart title="CORE by category" sub="mean of each category's tasks" series={categorySeries(state.runs, view)}
+              hint="CORE's 22 tasks grouped as in the Mosaic Eval Gauntlet: world knowledge, commonsense reasoning, language understanding, symbolic problem solving, reading comprehension"
+              xName={view.x} xLabel={xLabel(view)} yLabel="centered accuracy" xFmt={xFmt(view)} theme={theme} xMax={now} zero />
+          )}
         </div>
       ) : (
         <div className="card muted">No benchmark results yet. Checkpoints are scored as the run trains (eval/core.py --watch).</div>

@@ -25,7 +25,8 @@ export interface EvalPoint {
   tokens: number;
   t: number | null; // when training reached this checkpoint
   examples: number; // per task; -1 = all
-  bench: Record<string, number>;
+  bench: Record<string, number | null>; // null: the score came out non-finite
+  tasks: Record<string, number>; // CORE's centered accuracy per task
 }
 
 export interface Source {
