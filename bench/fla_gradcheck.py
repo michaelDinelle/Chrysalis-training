@@ -49,12 +49,12 @@ def make_inputs(kind, B, T, H, D, seed=0):
         g = F.logsigmoid(2 * r(B, T, H) + 3)
     elif kind == "kda":  # same, per key channel
         g = F.logsigmoid(2 * r(B, T, H, D) + 3)
-    else:  # kda-kimi: raw gate input, activated in-kernel
+    else:  # kda-kimi*: raw gate input; Kimi's gate is applied in-kernel (kda-kimi) or in PyTorch (kda-kimi-pt)
         g = r(B, T, H, D)
     x = {"q": F.normalize(r(B, T, H, D), dim=-1), "k": F.normalize(r(B, T, H, D), dim=-1), "v": r(B, T, H, D),
          "g": g, "beta": torch.sigmoid(r(B, T, H))}
     x = {n: t.bfloat16().requires_grad_() for n, t in x.items()}
-    if kind == "kda-kimi":
+    if kind.startswith("kda-kimi"):
         x["A_log"] = (0.5 * r(H)).requires_grad_()  # fp32, like the model's parameters
         x["dt_bias"] = (0.5 * r(H * D)).requires_grad_()
     return x
@@ -70,12 +70,15 @@ def kernel(kind, x, cu_seqlens=None):
         return chunk_gated_delta_rule(*args, scale=scale, cu_seqlens=cu_seqlens)[0]
     if kind == "kda":
         return chunk_kda(*args, scale=scale, cu_seqlens=cu_seqlens)[0]
+    if kind == "kda-kimi-pt":  # Kimi's gate computed in fp32 PyTorch, then the plain kernel
+        g = kimi_gate(x["g"], x["A_log"], x["dt_bias"]).to(x["q"].dtype)
+        return chunk_kda(x["q"], x["k"], x["v"], g, x["beta"], scale=scale, cu_seqlens=cu_seqlens)[0]
     return chunk_kda(*args, scale=scale, cu_seqlens=cu_seqlens, use_gate_in_kernel=True, safe_gate=True,
                      lower_bound=LOWER_BOUND, A_log=x["A_log"], dt_bias=x["dt_bias"])[0]
 
 
 def reference(kind, x, cu_seqlens=None):
-    g = kimi_gate(x["g"], x["A_log"], x["dt_bias"]) if kind == "kda-kimi" else x["g"]
+    g = kimi_gate(x["g"], x["A_log"], x["dt_bias"]) if kind.startswith("kda-kimi") else x["g"]
     scale = x["q"].shape[-1] ** -0.5
     bounds = [0, x["q"].shape[1]] if cu_seqlens is None else cu_seqlens.tolist()
     return torch.cat([delta_rule_ref(x["q"][:, s:e], x["k"][:, s:e], x["v"][:, s:e], g[:, s:e], x["beta"][:, s:e], scale)
@@ -165,7 +168,9 @@ def selftest():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--selftest", action="store_true", help="CPU-only check of the reference")
-    if ap.parse_args().selftest:
+    ap.add_argument("--kinds", default="gdn,kda,kda-kimi,kda-kimi-pt")
+    args = ap.parse_args()
+    if args.selftest:
         return selftest()
     import fla
 
@@ -173,7 +178,7 @@ def main():
           "sm_%d%d" % torch.cuda.get_device_capability())
     oracle_check()
     verdicts = []
-    for kind in ("gdn", "kda", "kda-kimi"):
+    for kind in args.kinds.split(","):
         for H in (8, 12):  # rung C, rung E
             verdicts.append(compare(kind, 1, 1024, H, 128))
         docs = torch.tensor([0, 700, 1300, 2048], device="cuda")  # packed documents, as in training

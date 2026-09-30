@@ -77,7 +77,9 @@ How each rung is used:
 - **Attention group: 3 × Gated DeltaNet (GDN) + 1 × full attention.**
   - Qwen3.8-Next measured 53.81 for this hybrid, against 49.87 for all-full attention and 51.15 for a sliding-window hybrid (25B total / 3B active, 4K context) [03].
   - Kimi K3 and GLM-5.3-Flash use the same 3:1 layout with KDA [01][03].
-  - **Precondition:** FLA's kernels must pass a bf16 gradient check on sm_120 first. The fallback is sliding-window (128–512 token window) : global at 3:1 [05].
+  - **Cleared on the 5090 (2026-09-30):** FLA 0.5.2's GDN and KDA kernels match the fp32 reference (~4e-3 relative error on outputs and all gradients), including packed documents, with no NaNs and bitwise-repeatable results ([results/2026-09-30_0358_NVIDIA_GeForce_RTX_5090](results/2026-09-30_0358_NVIDIA_GeForce_RTX_5090/fla_gradcheck.txt)). FLA issue #913 did not reproduce.
+  - **KDA gate:** don't use FLA's in-kernel Kimi gate (`use_gate_in_kernel=True, safe_gate=True`). Its dt_bias gradient is 4–7% off. Compute the gate in PyTorch and call the plain kernel, which passes ([results/2026-09-30_0358_NVIDIA_GeForce_RTX_5090](results/2026-09-30_0358_NVIDIA_GeForce_RTX_5090/fla_gradcheck_kimi_gate.txt)).
+  - The fallback, if needed later, is sliding-window (128–512 token window) : global at 3:1 [05].
 - **GDN layers** [03]:
   - head_dim 128, a width-4 convolution, and L2-normalized q/k.
   - Sigmoid output gate, which beat SiLU in Qwen's tests.
@@ -109,8 +111,8 @@ How each rung is used:
 ### Precision [05][06]
 
 - **BF16 baseline first**, then FP8 GEMMs through cuBLASLt or Transformer Engine blockwise scaling.
-  - An FP8 GEMM on the 5090 may be about 3× a BF16 one (single source) [06].
-  - Puro-2B measured 1.36× end-to-end.
+  - **Measured on our 5090** ([results/2026-09-30_0358_NVIDIA_GeForce_RTX_5090](results/2026-09-30_0358_NVIDIA_GeForce_RTX_5090/gemm_bench.txt)): BF16 GEMMs run at 205–229 TFLOPS, sustained 213 at the 575 W power limit. FP8 with tensorwise scaling runs 435–625 TFLOPS, **2.0–2.9× BF16** at ladder shapes. Rowwise scaling is 1.7–2.0×, and fast accumulation makes no difference.
+  - Puro-2B measured 1.36× end-to-end [06]; the non-GEMM work limits the end-to-end gain.
 - **Keep the LM head's gradient accumulation in FP32.** Nemotron Ultra diverged from accumulating it in BF16 [05].
 - **No FP4/NVFP4** during the 5090 phase.
 
@@ -155,10 +157,10 @@ On one 32 GB card, spend spare memory on the n-gram table rather than on experts
 
 - **Libraries:**
   - **GEMMs:** cuBLASLt, via `torch.mm`, `torch._scaled_mm` or Transformer Engine.
-  - **Attention:** behind one call site. cuDNN SDPA or FA2/FA4-sm120 on the 5090; FA3 on H100; FA4 or cuDNN on B200.
+  - **Attention:** behind one call site. cuDNN or SDPA's flash backend on the 5090. They measured a tie: 175–195 TFLOPS forward and 171–182 forward+backward, causal, head_dim 128. The efficient backend is 2–3.5× slower ([results/2026-09-30_0358_NVIDIA_GeForce_RTX_5090](results/2026-09-30_0358_NVIDIA_GeForce_RTX_5090/attn_bench.txt)); FA3 on H100; FA4 or cuDNN on B200.
   - **Everything else:** `torch.compile(fullgraph=True)`, CUDA graphs, and a compiled optimizer.
 - **Custom kernels.** Write these in Triton first, since it is portable. Use CuTe or CUDA only where Triton falls short, built per architecture behind one interface, each with a PyTorch reference and a numerics test.
-  1. GDN chunked forward/backward for sm_120. Only needed if FLA fails the gradient check (see FLA issue #913).
+  1. ~~GDN chunked forward/backward for sm_120~~: not needed, because FLA passed on the 5090. Its fwd+bwd at B=4, T=4096, H=12 takes 2.4 ms for GDN and 4.7 ms for KDA, versus 4.1 ms for cuDNN attention at the same size.
   2. Batched per-head Newton–Schulz. The optimizer does many small matmuls, so it is limited by kernel launch overhead.
   3. Fused n-gram hash + gather + gate, plus sparse Adam.
   4. Fused linear + cross-entropy, or take Liger's or QuACK's.
@@ -173,7 +175,7 @@ On one 32 GB card, spend spare memory on the n-gram table rather than on experts
   - PyTorch 2.14 (cu130), CUDA ≥ 12.8, Triton 3.8, Transformer Engine 2.19.
   - FLA 0.5.x, pinned. After issue #913, some users pinned 0.4.2.
 
-## First rental checklist (~1 h, <$1)
+## First rental checklist: done 2026-09-30 ([results/2026-09-30_0358_NVIDIA_GeForce_RTX_5090](results/2026-09-30_0358_NVIDIA_GeForce_RTX_5090/), about 30 min on the Alberta datacenter host)
 
 1. Measure BF16 vs FP8 (tensorwise and MXFP8) GEMM TFLOPS at the ladder's matrix shapes.
 2. Gradient-check FLA's `chunk_gated_delta_rule` and `chunk_kda` forward and backward against the naive recurrent reference, in bf16, at ladder shapes.
