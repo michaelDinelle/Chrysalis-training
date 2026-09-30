@@ -48,14 +48,17 @@ Every piece has a precedent in a September 2026 frontier model.
 ## Monitoring
 
 A live dashboard, laid out like Xiaomi's public MiMo-V2.6 RL dashboard ([mimo.xiaomi.com/rl](https://mimo.xiaomi.com/rl/)):
-notices (trainer events, automatic alerts for loss spikes, slow throughput and skipped updates, and hand-written notes),
-a card per run with progress, ETA and GPU cost, charts with step / tokens / hours axes, log scale, smoothing and a
-comparison run, GPU telemetry (power, clock, temperature, utilization), the data mix with epochs per source, a live
-feed and benchmark results. [monitor/server.py](monitor/server.py) runs on the GPU box, reads the run logs and never
-touches training; it binds to localhost, so it is reached through an SSH tunnel:
+notices (trainer events, automatic alerts for non-finite loss, loss spikes, slow throughput and skipped updates, and
+hand-written notes), a card per run with progress, ETA and GPU cost, uPlot charts with step / tokens / hours axes, log
+scale, smoothing, drag-to-zoom and a comparison run, GPU telemetry (power, clock, temperature, utilization), the data
+mix with epochs per source, a live feed and benchmark results.
+
+[monitor/](monitor/) is a Bun + React + TypeScript app: `src/server.ts` (Bun.serve) reads the run logs and samples
+nvidia-smi on the GPU box and never touches training; `src/web/` is the React front end, bundled by Bun;
+`bun test` covers the log parsing and alerts. It binds to localhost and is reached through an SSH tunnel:
 
 ```bash
-monitor/open.sh PORT root@HOST    # then open http://localhost:8686
+monitor/open.sh PORT root@HOST    # syncs, (re)starts it on the box, tunnels; open http://localhost:8686
 ```
 
 Hand-written notices go in `runs/<run>/notices.jsonl` as `{"time": <unix seconds>, "text": "..."}`.
