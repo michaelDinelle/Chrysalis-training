@@ -10,17 +10,17 @@
 set -euo pipefail
 source "$(dirname "$0")/speedrun.sh"
 R=runs/speedrun15
-declare -A STEPS=([384]=72 [512]=176)  # ~1.8 tokens per plain non-embedding parameter at 262k tokens a step
+declare -A STEPS=([384]=72 [512]=160)  # 1.8 and 1.6 tokens per plain non-embedding parameter, 262k tokens a step
 declare -A WARM=([384]=6 [512]=12)
-PER_TASK=200  # CORE examples per task for answer loss
+PER_TASK=40  # CORE examples per task for answer loss (paired across the two architectures)
 T0=$(date +%s)
-DEADLINE=$(( T0 + 750 ))   # training ends by 12:30
-EVAL_END=$(( T0 + 840 ))   # answer loss by 14:00, report after
+DEADLINE=$(( T0 + 690 ))   # training ends by 11:30
+EVAL_END=$(( T0 + 855 ))   # answer loss by 14:15, report after
 if [ "${1:-}" = "--preflight" ]; then
   R=runs/preflight
   STEPS=([384]=8 [512]=8)
   WARM=([384]=1 [512]=1)
-  PER_TASK=2
+  PER_TASK=12  # 10-shot tasks need 11+ examples to draw shots from
   rm -rf $R
 fi
 mkdir -p $R
@@ -32,7 +32,7 @@ run() {  # NAME ARCH WIDTH LR: final checkpoint only, validation loss every 1/8 
 answers() {  # CORE answer loss for a finished run, cut at EVAL_END
   local left=$(( EVAL_END - $(date +%s) ))
   if [ $left -lt 20 ]; then echo "no time left to score $1"; return 0; fi
-  timeout $left python eval/core.py $R/$1 --max-per-task $PER_TASK > $R/$1/core.log 2>&1 || echo "answer loss cut: $1"
+  timeout $left python eval/core.py $R/$1 --max-per-task $PER_TASK --budget 8192 > $R/$1/core.log 2>&1 || echo "answer loss cut: $1"
 }
 
 lane_chrysalis() {
