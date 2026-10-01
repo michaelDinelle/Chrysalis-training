@@ -202,6 +202,32 @@ class Attention(nn.Module):
         return torch.einsum("hts,shd->thd", (s - lse[..., None]).exp(), v).to(q.dtype), lse
 
 
+@torch.library.custom_op("chrysalis::unit_lower_inverse", mutates_args=())
+def unit_lower_inverse(lower: torch.Tensor) -> torch.Tensor:
+    """(I + lower)^-1 for strictly lower-triangular [..., c, c] matrices, by forward substitution (a triangular solve).
+    An op of its own so torch.compile treats it as one opaque call: its stand-in for solve_triangular gets the output
+    strides wrong (LAPACK's column-major result)."""
+    eye = torch.eye(lower.shape[-1], device=lower.device, dtype=lower.dtype).expand_as(lower)
+    return torch.linalg.solve_triangular(eye + lower, eye, upper=False, unitriangular=True).contiguous()
+
+
+@unit_lower_inverse.register_fake
+def _(lower):
+    return torch.empty_like(lower, memory_format=torch.contiguous_format)
+
+
+def _unit_lower_inverse_setup(ctx, inputs, output):
+    ctx.save_for_backward(output)
+
+
+def _unit_lower_inverse_backward(ctx, grad):  # d(X^-1) = -X^-1 dX X^-1
+    inv, = ctx.saved_tensors
+    return -(inv.mT @ grad @ inv.mT)
+
+
+unit_lower_inverse.register_autograd(_unit_lower_inverse_backward, setup_context=_unit_lower_inverse_setup)
+
+
 def chunk_gated_delta(q, k, v, g, beta, S, chunk=64):
     """The gated delta rule over one sequence, 64 tokens per step: FLA's naive_chunk_gated_delta_rule (fla 0.5.2), with
     its token-by-token forward substitution replaced by one triangular solve. q (already scaled), k, v: [T, H, D];
@@ -218,9 +244,7 @@ def chunk_gated_delta(q, k, v, g, beta, S, chunk=64):
     # A = (I + tril(beta k k^T * decay, -1))^-1 by a triangular solve: forward substitution, stable. (Its finite
     # Neumann product (I - L)(I + L^2)(I + L^4)... is exact on paper but cancels catastrophically in fp32 on real text,
     # where consecutive keys are nearly parallel: NaN by the 4th chunk.)
-    eye = torch.eye(chunk, device=q.device).expand(H, n, chunk, chunk)
-    A = torch.linalg.solve_triangular(eye + ((kb @ k.transpose(-1, -2)) * decay).tril(-1), eye, upper=False,
-                                      unitriangular=True)
+    A = unit_lower_inverse(((kb @ k.transpose(-1, -2)) * decay).tril(-1))
     u, w = A @ v, A @ (kb * g.exp()[..., None])
     o = torch.empty_like(u)
     for i in range(n):
@@ -641,12 +665,12 @@ class Cache:
     the linear-attention layers' delta-rule state and convolution window, Engram's recent tokens), so a new token
     costs one step instead of a pass over the whole context. Model.step fills it."""
 
-    CHUNK = 64  # prompt tokens per compiled prefill step (Model.chunk)
+    CHUNKS = (256, 64)  # prompt tokens per compiled prefill step (Model.chunk): long prompts in 256s, the tail in 64s
 
     def __init__(self, layers, max_len=4096):
         """max_len: the longest sequence it can hold (4096 = the training context). The attention layers' key and value
         buffers have a chunk more, for the pads of a prompt's last chunk."""
-        self.pos, self.max_len, self.slots = 0, max_len, max_len + self.CHUNK
+        self.pos, self.max_len, self.slots = 0, max_len, max_len + max(self.CHUNKS)
         self.blocks = [{"mix": {"cap": self.slots}} for _ in range(layers)]
 
 
@@ -691,7 +715,7 @@ class Model(nn.Module):
         return self.logits(self.trunk(idx, Seq(cu.int(), cu, pos, cache.slots), cache))
 
     def chunk(self, idx, pos, n, cache):
-        """Logits after a prompt chunk of Cache.CHUNK tokens whose first n (a [1] tensor) are real and the rest pads (any
+        """Logits after a prompt chunk of c tokens (one of Cache.CHUNKS) whose first n (a [1] tensor) are real and the rest pads (any
         token): pads leave the state as it was. Fixed shapes, for torch.compile. The caller advances cache.pos by n."""
         c = idx.shape[0]
         cu = torch.tensor([0, c], device=idx.device)
