@@ -73,7 +73,8 @@ A live dashboard on one page, laid out like Xiaomi's public MiMo-V2.6 RL dashboa
   epochs per pool.
 - **Setup:** each run's configuration in plain words, with the raw config folded away.
 
-Every chart has labelled axes.
+Every chart has labelled axes. The dashboard re-reads each run's files on every refresh: the logs are the only
+source of truth, so a run that was rolled back, branched or extended shows exactly what its log says.
 
 Main runs are the top-level folders in `runs/`. Experiments grouped as `runs/<group>/<name>` stay off the page, and
 moving a finished run into `runs/archive/` retires it. Checkpoints are scored while the run trains, on the same GPU,

@@ -1,6 +1,6 @@
 // Run logs -> dashboard state. Read-only: tails runs/<run>/log.jsonl written by train.py and runs/<run>/evals.jsonl
 // written by eval/core.py, never touches training.
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import type { EvalPoint, Level, Mix, Notice, Run as RunData, State, Status, TrainPoint, ValPoint } from "./types.ts";
 import type { Telemetry } from "./telemetry.ts";
@@ -51,35 +51,44 @@ export function parseLine(line: string): Rec | null {
 export class Run {
   readonly dir: string;
   records: Rec[] = [];
-  private offset = 0;
-  private stamped = new Map<number, number>();
+  private stamped = new Map<number, number>(); // record index -> time, for records the trainer logged without one
+  private times = new Map<string, number>(); // such a line -> the time first given to it, kept across re-reads
+  private read = false;
 
   constructor(readonly root: string, readonly name: string) {
     this.dir = join(root, name);
   }
 
-  /** Reads lines appended since the last call. Records without a `time` (logs from before train.py stamped them)
-   * get one: arrival time for lines seen live, and for lines already there, a reconstruction backwards from the
-   * file's modification time using each training window's tokens / tok_s. */
+  /** Re-derives the run from its whole log on every call: the file is the only source of truth, so a log that was
+   * rewritten, truncated or replaced (a run rolled back or branched) can never leave stale records behind. Records
+   * without a `time` (logs from before train.py stamped them) get one, once: their arrival time when they appear while
+   * watching, and for lines already there at the first read, a reconstruction backwards from the file's modification
+   * time using each training window's tokens / tok_s. */
   refresh(now = Date.now() / 1000) {
     const path = join(this.dir, "log.jsonl");
-    const size = statSync(path).size;
-    if (size <= this.offset) return;
-    const buf = Buffer.alloc(size - this.offset);
-    const fd = openSync(path, "r");
-    readSync(fd, buf, 0, buf.length, this.offset);
-    closeSync(fd);
-    const end = buf.lastIndexOf(10) + 1; // complete lines only
-    if (!end) return;
-    this.offset += end;
-    const initial = this.records.length === 0;
-    for (const line of buf.subarray(0, end).toString("utf8").split("\n")) {
+    const text = readFileSync(path, "utf8");
+    const records: Rec[] = [], untimed: (string | null)[] = [];
+    for (const line of text.slice(0, text.lastIndexOf("\n") + 1).split("\n")) { // complete lines only
       const r = line ? parseLine(line) : null;
       if (!r) continue;
-      if (!("time" in r) && !initial) this.stamped.set(this.records.length, now);
-      this.records.push(r);
+      records.push(r);
+      untimed.push("time" in r ? null : line);
     }
-    if (initial && this.records.length) this.backfill(statSync(path).mtimeMs / 1000);
+    const stamped = new Map<number, number>();
+    untimed.forEach((line, i) => {
+      if (line == null) return;
+      const t = this.times.get(line) ?? (this.read ? now : null); // new while watching: it arrived now
+      if (t == null) return;
+      this.times.set(line, t);
+      stamped.set(i, t);
+    });
+    this.records = records;
+    this.stamped = stamped;
+    if (!this.read && records.length) {
+      this.backfill(statSync(path).mtimeMs / 1000);
+      untimed.forEach((line, i) => { if (line != null) this.times.set(line, this.stamped.get(i)!); });
+    }
+    this.read = true;
   }
 
   private backfill(tEnd: number) {

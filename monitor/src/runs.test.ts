@@ -58,6 +58,25 @@ test("lines that arrive while watching are stamped on arrival; logged times are 
   expect(run.t(3)).toBe(5);
 });
 
+test("a log rewritten under the dashboard (a run rolled back and branched) is read afresh: nothing stale survives", () => {
+  const now = 1_000_000;
+  const root = runDir([{ ...start, time: now - 900 }, { ...window(50, 3), time: now - 800 }, { ...window(99, 2.5), time: now - 700 },
+    { event: "done", step: 100, tokens_seen: 100 * BATCH, time: now - 690 }]);
+  const run = new Run(root, "r");
+  run.refresh(now);
+  expect(run.data(new Set(), 1, now).status).toBe("done");
+  // rolled back to step 50 and resumed toward a larger budget: the file shrinks, then grows past its old length
+  const branch = [{ ...start, time: now - 900 }, { ...window(40, 3.1), time: now - 850 },
+    { ...start, event: "resume", step: 50, steps: 200, tokens: 200 * BATCH, time: now - 60 }];
+  for (let s = 50; s < 120; s += 10) branch.push({ ...window(s, 3), time: now - 50 + s / 10 });
+  writeFileSync(join(root, "r", "log.jsonl"), branch.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  run.refresh(now);
+  const d = run.data(new Set(["r"]), 1, now);
+  expect([d.status, d.steps, d.step]).toEqual(["running", 200, 111]);
+  expect(run.train().map((p) => p.loss)).not.toContain(2.5);
+  expect(run.notices().map((n) => n.text).some((t) => t.startsWith("training finished"))).toBe(false);
+});
+
 test("alerts: a loss spike, a non-finite loss, and one slowdown notice per stretch of two or more slow windows", () => {
   const recs: object[] = [start];
   for (let s = 0; s < 30; s++) recs.push(window(s * 10, 3 + 0.01 * Math.sin(s)));
