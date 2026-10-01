@@ -12,7 +12,7 @@ from kernels import metal  # noqa: E402
 from chrysalis.model import Attention, Config, LinearAttention, MoE, Seq  # noqa: E402
 
 TOK = os.path.join(ROOT, "tokenizer/tokenizer.json")
-DEV = torch.device("mps")
+DEV = torch.device("mps")  # the tests run only where MPS exists (see __main__)
 
 
 def both(f, *args):
@@ -122,6 +122,9 @@ def test_gdn_decode():
 
 
 if __name__ == "__main__":
+    if not torch.backends.mps.is_available():
+        print("skip  no MPS device: the Metal kernels run only on a Mac")
+        sys.exit(0)
     test_moe_decode()
     test_attend_decode()
     test_gdn_decode()
