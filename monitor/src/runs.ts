@@ -261,7 +261,9 @@ export class Run {
       return Object.fromEntries(Object.entries(m).map(([k, v]) => [k, s ? v / s : 0]));
     };
     const stable = norm(parse(a.mix)), decayRaw = parse(a.decay_mix), decay = norm(Object.keys(decayRaw).length ? decayRaw : parse(a.mix));
-    const steps = h.steps ?? 0, batch = a.batch_tokens ?? 0, decayStart = Math.floor(steps * (1 - (a.decay_frac ?? 0.25)));
+    const steps = h.steps ?? 0, batch = a.batch_tokens ?? 0;
+    const start = (r: Rec) => Math.floor(r.decay_start ?? (r.steps ?? 0) * (1 - (r.args?.decay_frac ?? 0.25))); // a session's own
+    const decayStart = start(h);
     const step = tr.length ? tr.at(-1)!.step + 1 : 0;
     // Each session draws the stable mix before its own decay start and the decay mix after: a run extended past its
     // decay switched once at its first budget and switches again at its new one.
@@ -269,7 +271,7 @@ export class Run {
     const ss = this.sessions();
     ss.forEach(({ r }, k) => {
       const from = r.step ?? 0, to = k + 1 < ss.length ? ss[k + 1]!.r.step ?? 0 : step;
-      const d = Math.floor((r.steps ?? 0) * (1 - (r.args?.decay_frac ?? 0.25)));
+      const d = start(r);
       stableTok += Math.max(0, Math.min(to, d) - from) * batch;
       decayTok += Math.max(0, to - Math.max(from, d)) * batch;
     });

@@ -49,6 +49,9 @@ Every piece has a precedent in a September 2026 frontier model.
     kept for good), so the decay happens once, at the end: the first new step is bitwise equal to a run planned that
     long from the start. (Resuming the decayed state instead would mean re-warming the learning rate, which cost most
     of the decay's gain here: +0.18 validation loss, measured.)
+  - With `--keep-decay`, a run in the middle of its decay keeps the decay done so far: the rest of it is stretched to
+    the new end and the learning rate goes on from where it is, without a jump. A resume with no flags always continues
+    the run's own schedule exactly, wherever it is.
   - Saves on SIGTERM for preemption.
   - A prefetching loader whose checkpointed position is exact.
   - Non-finite gradient steps are skipped.
@@ -93,6 +96,7 @@ checkpoint, whatever its step):
 rental/launch.sh b-chrysalis --rung B          # start
 rental/launch.sh b-chrysalis                   # resume, with the run's own settings
 rental/launch.sh b-chrysalis --steps 12000     # extend to 12,000 steps
+rental/launch.sh b-chrysalis --steps 12000 --keep-decay   # extend mid-decay, keeping the decay done so far
 ```
 
 [monitor/](monitor/) is a Bun + React + TypeScript app:

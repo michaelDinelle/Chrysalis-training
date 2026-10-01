@@ -6,11 +6,14 @@
 
   python train.py --out runs/a-chrysalis                                  # resume: the run's own settings
   python train.py --out runs/a-chrysalis --steps 12000                    # extend it to 12,000 steps
+  python train.py --out runs/a-chrysalis --steps 12000 --keep-decay       # extend, keeping the decay done so far
 
 Resumes automatically from OUT/ckpt/LATEST, with the arguments the run was trained with (flags given now override
-only the bookkeeping and the extension's own: --steps/--tokens, --max-steps, cadences). Extending a run that already
-began its decay archives it as runs/archive/<name>-<old steps> and continues from the last state before the decay
-(ckpt/pre_decay), as if the longer run had been planned. Checkpoints (safetensors, async, atomic, last 3 kept) every
+only the bookkeeping and the extension's own: --steps/--tokens, --keep-decay, --max-steps, cadences). Extending a run
+still in its stable phase moves its decay to the new end. Extending a run that already began its decay archives it as
+runs/archive/<name>-<old steps> and continues from the last state before the decay (ckpt/pre_decay), as if the longer
+run had been planned; with --keep-decay it instead keeps the decay done so far and stretches the rest of it over the
+new steps, the learning rate going on from where it is. Checkpoints (safetensors, async, atomic, last 3 kept) every
 --save-every steps, at the end, and on SIGTERM/SIGINT/SIGUSR1 (preemption). Logs JSON lines to OUT/log.jsonl.
 On the GPU box, rental/launch.sh runs this in the background with the CORE scorer alongside.
 """
@@ -48,6 +51,9 @@ ap.add_argument("--micro-tokens", type=int, default=16384)
 ap.add_argument("--lr", type=float, default=0.008, help="calibrated at rung A (experiments/a_lr_sweep.sh)")
 ap.add_argument("--wd", type=float, default=0.1)
 ap.add_argument("--warmup", type=int, default=100)
+ap.add_argument("--keep-decay", action="store_true", help="extending a run in its decay: keep it, stretching the rest of the "
+                "decay over the new steps so the learning rate goes on from where it is (default: redo the decay at the "
+                "new end from the last state before it)")
 ap.add_argument("--rewarm", type=int, default=0, help="on resume, ramp the learning rate up over this many steps: needed "
                 "when resuming weights without optimizer state, or a decayed state")
 ap.add_argument("--decay-frac", type=float, default=0.25)
@@ -69,7 +75,7 @@ args = ap.parse_args()
 given = {a.dest for a in ap._actions for o in a.option_strings for x in sys.argv[1:] if x == o or x.startswith(o + "=")}
 saved = saved_args(args.out)
 if saved:  # resuming: the run's own settings. Only bookkeeping and the extension's own knobs may change.
-    extendable = {"tokens", "steps", "rewarm", "max_steps", "eval_every", "eval_batches", "save_every", "keep",
+    extendable = {"tokens", "steps", "keep_decay", "rewarm", "max_steps", "eval_every", "eval_batches", "save_every", "keep",
                   "log_every", "no_compile", "data", "out"}
     changed = {k: (saved[k], getattr(args, k)) for k in given & saved.keys() - extendable if saved[k] != getattr(args, k)}
     if changed:
@@ -77,7 +83,7 @@ if saved:  # resuming: the run's own settings. Only bookkeeping and the extensio
                          f"may change.")
     budget = {"tokens", "steps"} & given  # a new budget replaces the old one, however it was given
     for k, v in saved.items():
-        if k not in given and k not in {"max_steps", "rewarm", "out"} and not (budget and k in {"tokens", "steps"}):
+        if k not in given and k not in {"max_steps", "rewarm", "keep_decay", "out"} and not (budget and k in {"tokens", "steps"}):
             setattr(args, k, v)
 
 torch.manual_seed(args.seed)
@@ -98,25 +104,36 @@ if not args.no_fp8:
 
 parse = lambda m: {k: float(v) for k, v in (kv.split("=") for kv in m.split(",") if kv)}
 mix, decay_mix = parse(args.mix), parse(args.decay_mix) or parse(args.mix)
-decay_start = int(steps * (1 - args.decay_frac))
-loader = Loader(args.data, mix, args.seq_len, rows, "train", args.seed, switch=(decay_start * accum, decay_mix))
-val = {n: Loader(args.data, {n: 1}, args.seq_len, rows, "val").fixed_batches(args.eval_batches) for n in loader.names}
+decay_start = steps * (1 - args.decay_frac)  # where the learning rate starts to decay (a float when stretched)
 ckpt = Checkpointer(args.out, keep=args.keep)
-ema = copy.deepcopy(model) if args.ema else None
-start_step, tokens_seen = 0, 0
 latest = ckpt.latest()
-if latest:
+if latest:  # how this session continues the run: the same schedule, a longer one, or a longer one from before the decay
     m = json.load(open(os.path.join(latest, "meta.json")))
     old = m.get("steps") or int((saved or {}).get("tokens") or 20 * non_embed) // args.batch_tokens  # the budget so far
+    old_start = m.get("decay_start", int(old * (1 - args.decay_frac)))
     if steps < m["step"]:
         raise SystemExit(f"resume: the run is at step {m['step']}, past the {steps} steps asked for")
-    if steps > old and m["step"] > int(old * (1 - args.decay_frac)) and not args.rewarm:  # extending past its decay
+    if steps == old:  # resume: the run's own schedule, exactly
+        decay_start = old_start
+    elif m["step"] > old_start and args.keep_decay:  # extend, keeping the decay: stretch the rest of it
+        p = (m["step"] - old_start) / (old - old_start)
+        if p >= 1:
+            raise SystemExit("--keep-decay: this run's decay already ended, at a learning rate of zero, so there is "
+                             "nothing left to stretch. Extend without it to redo the decay from the last state before it")
+        decay_start = (m["step"] - p * steps) / (1 - p)  # the same point of the decay now: no jump in the learning rate
+    elif m["step"] > old_start and not args.rewarm:  # extend a run in its decay: from the last state before it
         if not os.path.isdir(os.path.join(ckpt.root, "pre_decay")):
             raise SystemExit("extend: this run has no ckpt/pre_decay (it predates them), so it can't continue cleanly "
-                             "from before its decay. Point ckpt/LATEST at a scored copy from before the decay and pass "
-                             "--rewarm N, or resume the decayed state with --rewarm N (that costs most of the decay's gain)")
+                             "from before its decay. Use --keep-decay to stretch its decay instead, point ckpt/LATEST at "
+                             "a scored copy from before the decay and pass --rewarm N, or resume the decayed state with "
+                             "--rewarm N (that costs most of the decay's gain)")
         branch(args.out, str(old))
         latest = ckpt.latest()
+decay_step = int(decay_start)  # the data mix switches at this step (the learning rate turns down from decay_start)
+loader = Loader(args.data, mix, args.seq_len, rows, "train", args.seed, switch=(decay_step * accum, decay_mix))
+val = {n: Loader(args.data, {n: 1}, args.seq_len, rows, "val").fixed_batches(args.eval_batches) for n in loader.names}
+ema = copy.deepcopy(model) if args.ema else None
+start_step, tokens_seen = 0, 0
 if latest:  # resume: weights, optimizer moments, loader position, RNG states
     meta = ckpt.load(latest, model, muon, adamw, ema)
     if meta.get("fresh_optimizer") and not args.rewarm:
@@ -161,20 +178,20 @@ def evaluate(m):
 
 def save(step, blocking=False, pin=None):
     ckpt.save(step, model, muon, adamw, dict(tokens_seen=tokens_seen, loader=train.state(), config=vars(cfg), args=vars(args),
-                                             steps=steps), ema=ema, blocking=blocking, pin=pin)
+                                             steps=steps, decay_start=decay_start), ema=ema, blocking=blocking, pin=pin)
 
 
 emit(event="resume" if start_step else "start", step=start_step, rung=args.rung, arch=args.arch,
      params=sum(p.numel() for p in model.parameters()), active_non_embed=non_embed, tokens=tokens, steps=steps,
-     accum=accum, flops_per_token=fpt, config=vars(cfg), args=vars(args))
+     accum=accum, flops_per_token=fpt, decay_start=decay_start, config=vars(cfg), args=vars(args))
 t0, tok_window, skipped = time.time(), 0, 0
 step = start_step
 for step in range(start_step, steps):
-    frac = wsd(step, steps, args.warmup, args.decay_frac)
+    frac = wsd(step, steps, args.warmup, args.decay_frac, decay_start)
     if args.rewarm and start_step:
         frac *= min(1.0, (step - start_step + 1) / args.rewarm)
     set_lr(opts, frac)
-    if step == decay_start:  # the loader switches to the curriculum mix at this step's first batch
+    if step == decay_step:  # the loader switches to the curriculum mix at this step's first batch
         if step > start_step:  # the last state before the decay, kept for good: extending the run branches from it
             save(step, pin="pre_decay")
         emit(event="decay_mix", step=step, mix=decay_mix)
@@ -196,9 +213,9 @@ for step in range(start_step, steps):
         emit(event="skip", step=step, reason="non-finite gradient norm")
     model.zero_grad(set_to_none=True)
     moe_imbalance = torch.stack([m.balance() for m in moes] or [torch.ones((), device="cuda")]).max()
-    if ema is not None and step >= decay_start:  # the EMA starts from the weights at the start of the decay phase
+    if ema is not None and step >= decay_step:  # the EMA starts from the weights at the start of the decay phase
         with torch.no_grad():
-            if step == decay_start:
+            if step == decay_step:
                 torch._foreach_copy_(list(ema.parameters()), list(model.parameters()))
             else:
                 torch._foreach_lerp_(list(ema.parameters()), list(model.parameters()), 1 - args.ema)

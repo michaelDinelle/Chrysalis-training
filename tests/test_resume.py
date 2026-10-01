@@ -7,6 +7,8 @@
 - Settings: resuming with no flags trains with the run's own settings; a conflicting flag is refused.
 - Extension: a finished 20-step run extended to 30 steps is archived whole and continues from the last state before
   its decay; its first new step reproduces, bitwise, a run planned for 30 steps from the start.
+- Keeping the decay: a run extended in the middle of its decay with --keep-decay goes on along the same decay curve
+  stretched to the new end, without a jump in the learning rate, and a plain resume keeps that schedule.
 - Preemption: SIGTERM checkpoints synchronously and exits cleanly.
 """
 import json
@@ -37,6 +39,7 @@ def main():
         exact_resume()
         settings()
         extension()
+        keep_decay()
         preemption()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)  # even tiny runs' checkpoints take gigabytes
@@ -98,6 +101,24 @@ def extension():
     assert drift < 2e-3, (losses_e[11], losses_f[11])
     print(f"ok  extend a finished run 20 -> 30 steps: archived whole, continued from step 10 (before its decay); "
           f"step-10 loss bitwise equal to a run planned for 30 steps ({losses_f[10]:.6f})")
+
+
+def keep_decay():
+    """--keep-decay: stretch the rest of the decay over the new steps; refused once the decay has ended."""
+    g = f"{TMP}/g"
+    run(g, "--decay-frac", "0.5", "--save-every", "4", "--steps", "20", "--max-steps", "14")  # decays from 10, stops at 14
+    run(g, "--steps", "30", "--keep-decay", "--max-steps", "6", common=False)  # steps 14-19 on the stretched decay
+    run(g, common=False)  # a plain resume at 20 keeps the stretched schedule, to the end at 30
+    lr = {r["step"]: r["lr"] for r in map(json.loads, open(f"{g}/log.jsonl")) if "lr" in r}
+    peak, p = 0.008, (14 - 10) / (20 - 10)
+    d = (14 - p * 30) / (1 - p)  # the stretched decay's start: step 14 sits at the same point of the decay
+    assert abs(lr[14] - peak * (1 - p ** 0.5)) < 1e-12, (lr[14], peak * (1 - p ** 0.5))
+    assert all(abs(lr[s] - peak * (1 - ((s - d) / (30 - d)) ** 0.5)) < 1e-12 for s in range(14, 30)), lr
+    assert lr[13] > lr[14] > lr[20] > lr[29], lr
+    r = run(g, "--steps", "40", "--keep-decay", common=False, ok=False)
+    assert r.returncode != 0 and "nothing left to stretch" in r.stderr, r.stderr[-500:]
+    print(f"ok  --keep-decay: from step 14 the decay goes on to the new end at 30 without a jump (learning rate "
+          f"{lr[13]:.2e}, {lr[14]:.2e}, {lr[15]:.2e}), a plain resume keeps it, and a finished decay is refused")
 
 
 def preemption():

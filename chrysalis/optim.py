@@ -102,11 +102,12 @@ def set_lr(opts, frac):
             g["lr"] = g["lr_max"] * frac
 
 
-def wsd(step, total, warmup, decay_frac):
-    """Warmup-stable-decay with a 1 - sqrt decay over the last decay_frac of training (Laguna, Nemotron)."""
+def wsd(step, total, warmup, decay_frac, start=None):
+    """Warmup-stable-decay with a 1 - sqrt decay over the last decay_frac of training (Laguna, Nemotron). start: where
+    the decay begins, when not decay_frac's (a decay stretched to extend a run keeps its own)."""
     if step < warmup:
         return (step + 1) / warmup
-    start = total * (1 - decay_frac)
+    start = total * (1 - decay_frac) if start is None else start
     if step < start:
         return 1.0
     return max(0.0, 1 - ((step - start) / (total - start)) ** 0.5)
