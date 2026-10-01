@@ -126,12 +126,17 @@ export class Run {
     return this.sessions().at(-1)?.r ?? {};
   }
 
+  /** The model's size now: the latest start, resume or depth-growth record. */
+  private size(): Rec {
+    return this.records.findLast((r) => r.event === "start" || r.event === "resume" || r.event === "grow") ?? {};
+  }
+
   /** "Chrysalis 635M (95M active)": architecture and size, never the directory name. */
   title(): string {
-    const h = this.head(), name = ARCH[h.arch] ?? "Model";
-    if (!h.params) return name;
+    const h = this.head(), n = this.size().params, name = ARCH[h.arch] ?? "Model";
+    if (!n) return name;
     return (h.config?.moe_experts ?? 0) > 0 && h.active_non_embed
-      ? `${name} ${params(h.params)} (${params(h.active_non_embed)} active)` : `${name} ${params(h.params)}`;
+      ? `${name} ${params(n)} (${params(h.active_non_embed)} active)` : `${name} ${params(n)}`;
   }
 
   train(): TrainPoint[] {
@@ -201,6 +206,8 @@ export class Run {
           budget = r.steps ?? budget;
           break;
         case "decay_mix": add(t, "info", `step ${r.step.toLocaleString()}: learning-rate decay began and the data mix switched to the decay phase`); break;
+        case "grow": add(t, "info", `step ${r.step.toLocaleString()}: depth grew to ${r.layers} layers (${params(r.params ?? 0)} parameters)`); break;
+        case "tst_end": add(t, "info", `step ${r.step.toLocaleString()}: token superposition ended; plain next-token training from here`); break;
         case "skip": add(t, "alert", `step ${r.step.toLocaleString()}: update skipped (${r.reason})`); break;
         case "preempted": add(t, "warn", `step ${r.step.toLocaleString()}: stopped by signal ${r.signal}, checkpoint saved`); break;
         case "done": add(t, "info", `training finished at step ${r.step.toLocaleString()}, ${((r.tokens_seen ?? 0) / 1e9).toFixed(2)}B tokens`); break;
@@ -316,7 +323,7 @@ export class Run {
       name: this.name, title: this.title(), status, step, steps,
       tokens, target, tokS, eta: running && rate && target > tokens ? (target - tokens) / rate + overhead : null,
       started: this.t(0), last, gpuHours: busy / 3600, cost: (busy / 3600) * price,
-      params: h.params ?? null, active: h.active_non_embed ?? null, flopsPerToken: h.flops_per_token ?? null,
+      params: this.size().params ?? null, active: h.active_non_embed ?? null, flopsPerToken: this.size().flops_per_token ?? null,
       train: tr, val: va, evals: this.evals(tr), evaluating: this.evaluating(now), mix: this.mix(tr, va), config: h.config ?? {},
       args: h.args ?? {},
     };

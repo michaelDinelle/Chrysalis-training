@@ -16,6 +16,7 @@ if pgrep -f "train.py --out runs/$run( |\$)" > /dev/null; then
   exit 1
 fi
 rm -f "runs/$run.DONE"
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True  # the scorer shares the card: no stranded fragments
 setsid nohup bash -c "
   .venv/bin/python eval/core.py runs/$run --watch 1000 --max-per-task 500 >> runs/$run-evals.log 2>&1 &
   scorer=\$!

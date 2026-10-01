@@ -31,6 +31,14 @@ test("a run is named by its architecture and size, never its directory", () => {
   expect(run.title()).toBe("Chrysalis 635M (95M active)");
 });
 
+test("a run that grows its depth is named by its size after the growth, with a notice", () => {
+  const run = new Run(runDir([{ ...start, params: 452_936_304 }, window(0, 11), { event: "grow", step: 50, layers: 12,
+    params: 646_188_840, flops_per_token: 920_935_152 }, window(50, 4)]), "r");
+  run.refresh();
+  expect(run.title()).toBe("Chrysalis 646M (95M active)");
+  expect(run.notices().some((n) => n.text.includes("depth grew to 12 layers (646M parameters)"))).toBe(true);
+});
+
 test("only top-level runs are main runs; grouped experiments stay off the page", () => {
   const root = runDir([start]);
   mkdirSync(join(root, "speedrun", "a"), { recursive: true });
