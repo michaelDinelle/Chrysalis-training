@@ -113,16 +113,24 @@ context:
 
   | | first token | prompt | decoding |
   |---|---|---|---|
-  | 7-token prompt | 27 ms | | 300 tokens/s |
-  | 1,710-token prompt | 414 ms | 4,100 tokens/s | 300 tokens/s |
+  | 7-token prompt | 27 ms | | 495 tokens/s |
+  | 1,710-token prompt | 415 ms | 4,100 tokens/s | 491 tokens/s |
 
   A Mac is dispatch-bound: eager PyTorch launches ~9,000 GPU operations per token. So every step is compiled with
   fixed shapes:
-  - a decoding step and the sampler together, as one graph of ~570 kernels;
+  - a decoding step and the sampler together, as one graph;
   - prompts in chunks of 256 tokens, then 64 for the tail, the last one padded.
 
   Sampling runs on the GPU, so the GPU queues each step before the CPU reads the token before it. The CPU never
-  stalls the GPU: 6.9 ms per token when each token was read before the next step, 3.3 ms now.
+  stalls the GPU: 6.9 ms per token when each token was read before the next step, 3.3 ms after.
+
+  Metal kernels ([kernels/metal.py](kernels/metal.py)) then replace the parts with the most dispatches per token:
+  - the MoE, reading only the chosen experts' weights, in place;
+  - full attention over only the keys so far, split across threadgroups;
+  - the Gated DeltaNet step.
+
+  That takes decoding from 300 to 495 tokens/s. Each is checked against the PyTorch path it replaces
+  ([tests/test_metal.py](tests/test_metal.py)).
 - **Sampling** runs on the GPU as one chain: presence/frequency and DRY penalties, top-nσ, temperature, top-k, top-p,
   min-p and η, then a Gumbel-max draw, with a loop stop. Two presets, chosen by measurement
   ([research/09](research/09-sampling.md), [results](results/2026-09-30_sampling/report.txt)):
@@ -169,6 +177,7 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python torch==2
 | 2026-09-30 | Chrysalis is ready to scale: it reaches a tuned plain transformer's loss with 1.79× / 1.58× / 1.73× less compute at 384×6 / 512×8 / 640×10, and its lead on benchmark answer loss grows with size (+0.08 / +0.20 / +0.57) | [results/2026-09-30_speedrun15](results/2026-09-30_speedrun15/report.txt), pre-registered rule in experiments/speedrun15_report.py |
 | 2026-09-30 | Learning rate calibrated once at rung A (0.008), then transferred via Muon's RMS-matched updates. No per-rung sweeps | [experiments/a_lr_sweep.sh](experiments/a_lr_sweep.sh) |
 | 2026-09-30 | Inference and the playground run on the Mac (MPS) from the same model code, with PyTorch paths for every CUDA kernel. The training box's GPU stays with training | The user's call; the Mac path matches the box's CORE scores (Inference, above) |
+| 2026-09-30 | Hand-written Metal kernels for decoding on a Mac (the kernel policy's one extension, RECIPE.md §Kernels) | Decoding there is bound by GPU dispatches, which Triton can't help with on Apple GPUs: 300 -> 495 tokens/s |
 | 2026-09-30 | Sampling defaults: temperature 1 with top-p 0.95 (faithful); temperature 1.5, top-nσ 2 and DRY (creative). Not η 0.002 or min-p | Closest to human text on model NLL, repetition and diversity over 64 held-out passages ([research/09](research/09-sampling.md)); MAUVE still to run |
 
 ## Layout
@@ -176,6 +185,6 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python torch==2
 - [ROADMAP.md](ROADMAP.md): build order and status. [RECIPE.md](RECIPE.md): the size ladder and plan.
 - [chrysalis/](chrysalis/): model, optimizer, data loader, checkpoints, [generate.py](chrysalis/generate.py) (decoding and sampling).
 - [serve.py](serve.py) (inference server), [playground/](playground/) (its web front end), [monitor/](monitor/) (training dashboard).
-- [kernels/](kernels/), [tests/](tests/), [bench/](bench/), [eval/core.py](eval/core.py) (CORE, validated against GPT-2's reference scores), [eval/sampling.py](eval/sampling.py) (sampler quality), [prep/data.py](prep/data.py).
+- [kernels/](kernels/) (Triton for CUDA, [metal.py](kernels/metal.py) for decoding on a Mac), [tests/](tests/), [bench/](bench/), [eval/core.py](eval/core.py) (CORE, validated against GPT-2's reference scores), [eval/sampling.py](eval/sampling.py) (sampler quality), [prep/data.py](prep/data.py).
 - [research/](research/): dated research notes with sources. [rental/](rental/): Vast.ai scripts.
 - [CLAUDE.md](CLAUDE.md): context for Claude Code sessions in this repo.

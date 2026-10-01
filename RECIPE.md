@@ -165,6 +165,13 @@ On one 32 GB card, spend spare memory on the n-gram table rather than on experts
   3. Fused n-gram hash + gather + gate, plus sparse Adam.
   4. Fused linear + cross-entropy, or take Liger's or QuACK's.
   5. Fused GatedNorm + QK-norm + RoPE + FP8 quantize.
+- **Metal kernels, for decoding on a Mac only** (approved by the user 2026-09-30): Triton can't target Apple GPUs, and a
+  compiled PyTorch decoding step there is bound by its ~570 GPU dispatches per token, not by memory. Hand-written Metal
+  ([kernels/metal.py](kernels/metal.py), via `torch.mps.compile_shader`), each op opaque to torch.compile, each with the
+  model's PyTorch path as its reference and a numerics test ([tests/test_metal.py](tests/test_metal.py)). Measured on
+  the M4 Max, 635M model: the MoE (router, chosen and shared experts, weights read in place) and full attention over
+  only the cached keys (split over threadgroups) and the Gated DeltaNet step took decoding from 300 to 495 tokens/s.
+  A Metal GatedNorm was slower than Inductor's fused version (one threadgroup, a dependent chain) and was dropped.
 - **Why not hand-write everything:**
   - Libraries already reach 90–100% of the 5090's peak. cuBLAS BF16 measured 233–240 TFLOPS against a 209.5 spec, and cuDNN SDPA's forward pass reached 97% of theoretical.
   - The three GPU generations use incompatible tensor-core instructions: `mma.sync` on sm_120, `wgmma` on sm_90, `tcgen05` with TMEM on sm_100.

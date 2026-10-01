@@ -12,6 +12,7 @@ import torch.nn.functional as F
 import torch.utils.checkpoint
 
 from kernels.reference import linear_softcap_ce as softcap_ce_reference, quantile_balance as quantile_balance_reference
+from kernels import metal
 
 try:  # the Triton kernels (CUDA machines). Without Triton (a Mac) the model still runs, on the PyTorch paths below:
     # inference and evaluation, with the same outputs (tests/test_generate.py, eval/core.py cross-checks).
@@ -22,6 +23,8 @@ try:  # the Triton kernels (CUDA machines). Without Triton (a Mac) the model sti
     from kernels.linear_ce import linear_softcap_ce
 except ImportError:
     from kernels.reference import depth_attn, merge
+
+METAL = metal.available()  # decode one token with the Metal kernels (kernels/metal.py) on a Mac
 
 
 @dataclass
@@ -178,6 +181,10 @@ class Attention(nn.Module):
                 cache["kpos"] = torch.arange(cache["cap"], device=k.device)
             cache["k"].index_copy_(0, seq.pos, k)
             cache["v"].index_copy_(0, seq.pos, v)
+            if n == 1 and METAL and q.is_mps and not torch.is_grad_enabled() and self.hd == 128 and q.dtype == torch.bfloat16:
+                sink = self.sink if self.sink is not None else q.new_zeros(self.h, dtype=torch.float32)
+                y = metal.attend_decode(q, cache["k"], cache["v"], seq.pos, sink, self.sink is not None)
+                return self.o((y * torch.sigmoid(self.gate(x)).view_as(y) if self.gate is not None else y).reshape(n, -1))
             nk = seq.max_len  # keys that can exist: the sequence so far (eager), or the whole buffer (compiled steps)
             y, lse = self._attend(q, cache["k"][:nk], cache["v"][:nk], seq.pos, cache["kpos"][:nk])
         else:  # no flash attention here (a Mac): one document at a time
@@ -192,14 +199,16 @@ class Attention(nn.Module):
         return self.o(y.reshape(n, -1))
 
     def _attend(self, q, k, v, qpos, kpos):
-        """Causal GQA attention in PyTorch, scores in fp32: q [T, H, D] at positions qpos over k, v [S, KVH, D] at kpos.
+        """Causal GQA attention in PyTorch, as flash attention computes it: scores and softmax in fp32, then the
+        probabilities times v in bf16 (fp32 accumulation). q [T, H, D] at positions qpos over k, v [S, KVH, D] at kpos.
         Returns (y [T, H, D], lse [H, T]) as varlen_attn does."""
         rep = self.h // self.kvh
-        k, v = k.repeat_interleave(rep, 1).float(), v.repeat_interleave(rep, 1).float()
-        s = torch.einsum("thd,shd->hts", q.float(), k) / math.sqrt(self.hd)
-        s = s.masked_fill(kpos[None, None, :] > qpos[None, :, None], float("-inf"))
+        k, v = k.repeat_interleave(rep, 1), v.repeat_interleave(rep, 1)
+        with torch.autocast(q.device.type, enabled=False):  # autocast would round the scores to bf16. (Only the scores:
+            s = torch.einsum("thd,shd->hts", q.float(), k.float()) / math.sqrt(self.hd)  # torch.compile mis-types
+        s = s.masked_fill(kpos[None, None, :] > qpos[None, :, None], float("-inf"))  # the rest after a longer block.)
         lse = s.logsumexp(-1)
-        return torch.einsum("hts,shd->thd", (s - lse[..., None]).exp(), v).to(q.dtype), lse
+        return torch.einsum("hts,shd->thd", (s - lse[..., None]).exp().to(v.dtype), v).to(q.dtype), lse
 
 
 @torch.library.custom_op("chrysalis::unit_lower_inverse", mutates_args=())
@@ -325,6 +334,14 @@ class LinearAttention(nn.Module):
         n, K = x.shape[0], self.conv.weight.shape[-1]
         u = self.qkv(x)
         bf = torch.bfloat16
+        if (n == 1 and cache is not None and seq.valid is None and METAL and x.is_mps and not torch.is_grad_enabled()
+                and self.kind == "gdn" and self.hd == 128 and K == 4 and x.dtype == torch.float32
+                and u.dtype == self.b.weight.dtype == self.a.weight.dtype == bf):  # decoding on a Mac
+            conv = cache.get("conv", u.new_zeros(K - 1, u.shape[1]))
+            state = cache.get("state", x.new_zeros(self.h, self.hd, self.hd))
+            o, cache["conv"], cache["state"] = metal.gdn_decode(x, u, self.b.weight, self.a.weight, self.conv.weight,
+                                                                conv, state, self.A_log, self.dt_bias, self.onorm.w)
+            return self.o((o * torch.sigmoid(self.gate(x)).view(1, self.h, self.hd)).reshape(1, -1))
         beta = torch.sigmoid(self.b(x).float()).to(bf).float()
         if self.kind == "gdn":
             decay = (-self.A_log.exp() * F.softplus(self.a(x).float() + self.dt_bias)).to(bf).float()[:, :, None]  # [n, H, 1]
@@ -538,6 +555,11 @@ class MoE(nn.Module):
         if not torch.compiler.is_compiling():
             self.sync()
         n, d = x.shape
+        if (n == 1 and METAL and x.is_mps and not torch.is_grad_enabled() and x.dtype == torch.float32  # decoding on a Mac
+                and self.router.weight.dtype == self.shared.gate.weight.dtype == torch.bfloat16
+                and metal.moe_fits(self.E, self.k, d, self.f)):
+            return metal.moe_decode(x, self.router.weight, self.bias, self.wb_gu, self.wb_down, self.shared.gate.weight,
+                                    self.shared.up.weight, self.shared.down.weight, self.k, self.clamp)
         scores = torch.sqrt(F.softplus(self.router(x).float()))  # DeepSeek V4: unbounded, so no ties at saturation
         idx = (scores + self.bias).topk(self.k, dim=-1).indices
         w = scores.gather(1, idx)

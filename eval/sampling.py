@@ -138,6 +138,7 @@ SETTINGS = [  # (label, Sampling fields), on top of NEUTRAL: temperature 1 and e
     ("temperature 0.8, top-p 0.95, top-k 50", dict(temperature=0.8, top_p=0.95, top_k=50)),
     ("top-p 0.9", dict(top_p=0.9)),
     ("faithful: top-p 0.95", PRESETS["faithful"]),
+    ("top-p 0.97", dict(top_p=0.97)),
     ("top-p 0.98", dict(top_p=0.98)),
     ("min-p 0.1", dict(min_p=0.1)),
     ("eta 0.0003", dict(eta=0.0003)),
