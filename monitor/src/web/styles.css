@@ -82,11 +82,15 @@ button.more:hover { color: var(--text); }
 /* one chart */
 .chart { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px 2px; min-width: 0; }
 .chead { display: flex; align-items: baseline; gap: 12px; height: 19px; white-space: nowrap; }
-.ctitle { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-family: var(--mono); font-size: 12px; }
+/* crowded headers stay on one line: the chart's name never shrinks; its subtitle and the legend's run names shorten */
+.ctitle { flex: 1 1 auto; min-width: 0; display: flex; align-items: baseline; font-family: var(--mono); font-size: 12px; }
+.ctitle > b, .ctitle > .muted { flex: none; }
 .ctitle b { font-weight: 600; }
-.csub { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin-left: 8px; font-size: 11px; }
-.clegend { flex: 0 0 auto; display: flex; gap: 12px; font-size: 11.5px; }
-.lentry { white-space: nowrap; }
+.csub { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin-left: 8px; font-size: 11px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.clegend { flex: 0 1 auto; min-width: 0; display: flex; gap: 12px; font-size: 11.5px; }
+.lentry { white-space: nowrap; display: inline-flex; align-items: baseline; min-width: 0; }
+.lentry > * { flex: none; }
+.clegend .lname { flex: 0 1 auto; min-width: 5ch; overflow: hidden; text-overflow: ellipsis; }
 .ldot { width: 7px; height: 7px; margin-right: 5px; vertical-align: 1px; }
 .lname { color: var(--muted); margin-right: 6px; }
 .lval { font-family: var(--mono); font-variant-numeric: tabular-nums; display: inline-block; min-width: 7.5ch; text-align: right; }
