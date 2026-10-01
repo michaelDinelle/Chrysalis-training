@@ -39,6 +39,8 @@ ap.add_argument("--micro-tokens", type=int, default=16384)
 ap.add_argument("--lr", type=float, default=0.008, help="calibrated at rung A (experiments/a_lr_sweep.sh)")
 ap.add_argument("--wd", type=float, default=0.1)
 ap.add_argument("--warmup", type=int, default=100)
+ap.add_argument("--rewarm", type=int, default=0, help="on resume, ramp the learning rate back up over this many steps "
+                "(a run extended past its decay restarts from a learning rate near zero)")
 ap.add_argument("--decay-frac", type=float, default=0.25)
 ap.add_argument("--clip", type=float, default=0.5)
 ap.add_argument("--ema", type=float, default=0.0, help="weight EMA over the decay phase (ablation; at rung A it scored worse than raw)")
@@ -132,6 +134,8 @@ t0, tok_window, skipped = time.time(), 0, 0
 step = start_step
 for step in range(start_step, steps):
     frac = wsd(step, steps, args.warmup, args.decay_frac)
+    if args.rewarm and start_step:
+        frac *= min(1.0, (step - start_step + 1) / args.rewarm)
     set_lr(opts, frac)
     if step == decay_start:  # the loader switches to the curriculum mix at this step's first batch
         emit(event="decay_mix", step=step, mix=decay_mix)

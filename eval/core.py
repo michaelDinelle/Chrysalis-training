@@ -247,8 +247,10 @@ def watch(run, every, tok, bundle, args):
     seen = {r["step"] for r in map(json.loads, open(evals)) if r["examples_per_task"] == args.max_per_task} \
         if os.path.exists(evals) else set()
     model = None
+    dones = lambda: sum('"event": "done"' in line for line in open(log))  # noqa: E731
+    before = dones()  # a resumed run's log already holds the earlier session's "done"
     while True:
-        done = any('"event": "done"' in line for line in open(log))
+        done = dones() > before
         for path in sorted(glob.glob(os.path.join(run, "ckpt", "step_*"))):
             step = int(path.rsplit("_", 1)[1])
             if step % every or step in seen:

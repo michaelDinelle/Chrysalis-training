@@ -5,7 +5,9 @@ A state-of-the-art LLM pretraining stack built from the open labs' September 202
 **Status (2026-09-30):**
 - The architecture, kernels and training harness are built and tested on the 5090.
 - 9.5B tokens are prepared.
-- The first real runs are waiting for approval.
+- First full run: Chrysalis 635M (95M active), 7,238 steps (1.9B tokens) in 5.9 hours on one RTX 5090, for $5.19 of
+  GPU time. CORE 0.130 on 500 examples per task (GPT-2 Small: 0.114), validation loss 2.141. Now extended to 10,000
+  steps.
 
 ## Goal
 
@@ -40,6 +42,8 @@ Every piece has a precedent in a September 2026 frontier model.
 - **Harness** ([chrysalis/ckpt.py](chrysalis/ckpt.py), [train.py](train.py)):
   - Checkpoints in safetensors, written asynchronously and atomically.
   - Exact resume: the first resumed step's loss is bitwise equal to the uninterrupted run.
+  - A finished run can be extended: resume with a larger `--tokens` and `--rewarm N`, which ramps the learning rate
+    back up from its decayed value over N steps.
   - Saves on SIGTERM for preemption.
   - A prefetching loader whose checkpointed position is exact.
   - Non-finite gradient steps are skipped.
