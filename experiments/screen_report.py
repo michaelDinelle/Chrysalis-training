@@ -111,6 +111,10 @@ if sys.argv[1] == "survivors":  # only the list goes to stdout
 seeds = [runs[n] for n in ("384-base", "384-base-seed1", "384-base-seed2") if n in runs]
 METRICS = ("final", "core", "answer", *SLICES, *(s + " answer" for s in SLICES))
 noise = {k: 2 * statistics.stdev(r[k] for r in seeds) for k in METRICS if len(seeds) == 3 and all(k in r for r in seeds)}
+if "384-base-rerun" in runs and "384-base" in runs:  # what pairing leaves: two runs with the same seed and data order
+    print("paired noise at 384x6 (the baseline run twice, seed 0): "
+          + ", ".join(f"{k} {abs(runs['384-base-rerun'][k] - runs['384-base'][k]):.4f}" for k in METRICS
+                      if k in runs["384-base"] and k in runs["384-base-rerun"]))
 print("noise floor (2 sd of 3 baseline seeds at 384x6): "
       + (", ".join(f"{k} {v:.4f}" for k, v in noise.items()) if noise else "not yet (needs 3 seeds)"))
 

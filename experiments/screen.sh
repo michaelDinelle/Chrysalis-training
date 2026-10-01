@@ -6,9 +6,10 @@
 # - the card stays full: 3 runs at once at 384, 2 at 512 and 640 (small models use a fraction of a 5090).
 # - ~5 tokens per parameter at 384 and 512, ~2.5 at 640 (the 15-minute speed run's multipliers held at 1.6).
 # Re-runnable: finished runs and scores are skipped. Report: python experiments/screen_report.py runs/screens
-#   bash experiments/screen.sh            # GPU box, repo root
+#   bash experiments/screen.sh            # GPU box, repo root (stage by stage)
+#   python experiments/screen.py          # the same jobs, one queue across sizes: faster (see its docstring)
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export PATH=$PWD/.venv/bin:$PATH PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 R=runs/screens
 B=262144
@@ -55,7 +56,7 @@ EOF
 job() {  # WIDTH ARM: train one arm (paired with the baseline: same seed and data order) and score it
   local w=$1 a=$2 name=$1-$2 l=${LAYERS[$1]} set="" args=()
   case $a in
-    base) ;;
+    base|base-rerun) ;;  # the rerun: same seed and data order, so the gap to the baseline is the paired noise
     base-seed1) args=(--seed 1) ;;
     base-seed2) args=(--seed 2) ;;
     tst*) args=(--tst-frac 0.3 --tst-bag ${a#tst}) ;;
@@ -114,6 +115,7 @@ stage() {  # WIDTH ARM...: the baseline first (the decay arms branch from it), t
   python experiments/screen_report.py $R | tee $R/report-$w.txt
 }
 
+[ "${1:-}" = --functions ] && return 0  # sourced by experiments/screen.py for job()
 stage 384 $ALL
 for w in 512 640; do
   prev=$([ $w = 512 ] && echo 384 || echo 512)
