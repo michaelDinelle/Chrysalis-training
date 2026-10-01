@@ -107,6 +107,9 @@ mix, decay_mix = parse(args.mix), parse(args.decay_mix) or parse(args.mix)
 decay_start = steps * (1 - args.decay_frac)  # where the learning rate starts to decay (a float when stretched)
 ckpt = Checkpointer(args.out, keep=args.keep)
 latest = ckpt.latest()
+if not latest and os.path.exists(f"{args.out}/log.jsonl") and os.path.getsize(f"{args.out}/log.jsonl"):
+    raise SystemExit(f"{args.out} already has a training log but no checkpoint to resume (a finished or archived run whose "
+                     f"checkpoints are elsewhere): start a new run in a new --out, or put its checkpoint back in ckpt/")
 if latest:  # how this session continues the run: the same schedule, a longer one, or a longer one from before the decay
     m = json.load(open(os.path.join(latest, "meta.json")))
     old = m.get("steps") or int((saved or {}).get("tokens") or 20 * non_embed) // args.batch_tokens  # the budget so far

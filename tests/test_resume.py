@@ -80,7 +80,10 @@ def settings():
     assert resume["args"]["lr"] == 0.004 and resume["args"]["rung"] == "A", resume["args"]
     r = run(d, "--max-steps", "4", "--lr", "0.006", common=False, ok=False)
     assert r.returncode != 0 and "differ from the run's" in r.stderr, r.stderr[-500:]
-    print("ok  resume with no flags keeps the run's settings; a conflicting flag is refused")
+    shutil.rmtree(f"{d}/ckpt")  # a run whose checkpoints are elsewhere: no new run may start on top of its log
+    r = run(d, "--max-steps", "4", ok=False)
+    assert r.returncode != 0 and "no checkpoint to resume" in r.stderr, r.stderr[-500:]
+    print("ok  resume with no flags keeps the run's settings; a conflicting flag is refused; no new run starts on an old log")
 
 
 def extension():
