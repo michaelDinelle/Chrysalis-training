@@ -52,6 +52,8 @@ def checkpoints(root):
     out = {}
     for path in sorted(glob.glob(os.path.join(root, "*", "step_*", "meta.json"))):
         d = os.path.dirname(path)
+        if not os.path.exists(os.path.join(d, "model.safetensors")):  # still being copied (rsync renames it in last)
+            continue
         run, name = os.path.basename(os.path.dirname(d)), os.path.basename(d)
         meta = json.load(open(path))
         core = {}
