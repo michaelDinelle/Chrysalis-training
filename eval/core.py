@@ -247,13 +247,15 @@ def watch(run, every, tok, bundle, args):
     seen = {r["step"] for r in map(json.loads, open(evals)) if r["examples_per_task"] == args.max_per_task} \
         if os.path.exists(evals) else set()
     model = None
-    dones = lambda: sum('"event": "done"' in line for line in open(log))  # noqa: E731
+    dones = lambda: sum('"event": "done"' in line for line in open(log)) if os.path.exists(log) else 0  # noqa: E731
     before = dones()  # a resumed run's log already holds the earlier session's "done"
     while True:
         done = dones() > before
-        for path in sorted(glob.glob(os.path.join(run, "ckpt", "step_*"))):
+        paths = sorted(glob.glob(os.path.join(run, "ckpt", "step_*")))
+        for path in paths:
             step = int(path.rsplit("_", 1)[1])
-            if step % every or step in seen:
+            final = done and path == paths[-1]  # the run's last checkpoint is scored whatever its step
+            if (step % every and not final) or step in seen:
                 continue
             seen.add(step)
             started = time.time()
@@ -265,8 +267,11 @@ def watch(run, every, tok, bundle, args):
                     kept = os.path.join(run, "scored", os.path.basename(path))  # for evaluations added later
                     os.makedirs(kept, exist_ok=True)
                     for f in ["model.safetensors", "meta.json"] + (["ema.safetensors"] if args.ema else []):
-                        if not os.path.exists(os.path.join(kept, f)):
-                            os.link(os.path.join(path, f), os.path.join(kept, f))
+                        src, dst = os.path.join(path, f), os.path.join(kept, f)
+                        if os.path.exists(dst) and not os.path.samefile(src, dst):  # a copy from another branch
+                            os.remove(dst)
+                        if not os.path.exists(dst):
+                            os.link(src, dst)
                     model, meta = load(model, kept, args.ema)
                 except Exception as e:  # rotated away before we got to it
                     print(f"step {step}: checkpoint gone before it was read ({e})", flush=True)
@@ -275,7 +280,7 @@ def watch(run, every, tok, bundle, args):
                 record(run, meta, core(model, tok, MAX_LEN, bundle, args.max_per_task, args.budget), args.max_per_task, started)
             finally:
                 os.remove(marker)
-        if done:  # the final checkpoint is scored by whatever launched the run (eval/core.py RUN)
+        if done:
             return
         time.sleep(60)
 

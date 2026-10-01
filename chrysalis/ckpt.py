@@ -7,6 +7,9 @@ the RNG states, so it continues exactly where it stopped (tests/test_resume.py).
                        /ema.safetensors     decay-phase EMA weights, when enabled
                        /meta.json           step, tokens seen, loader state, config, args, git commit
   OUT/ckpt/LATEST                           name of the newest complete checkpoint
+  OUT/ckpt/pre_decay/                       the last full state before the learning-rate decay, never rotated out
+
+saved_args() and branch() make resuming and extending a run one command (train.py, rental/launch.sh).
 """
 import json
 import os
@@ -142,3 +145,60 @@ class Checkpointer:
         torch.set_rng_state(opt["rng.cpu"].cpu())
         torch.cuda.set_rng_state(opt["rng.cuda"].cpu())
         return meta
+
+
+def saved_args(out):
+    """The arguments the run in `out` trains with (its newest checkpoint's meta.json), or None for a new run."""
+    path = os.path.join(out, "ckpt", "LATEST")
+    if not os.path.exists(path):
+        return None
+    meta = os.path.join(out, "ckpt", open(path).read().strip(), "meta.json")
+    return json.load(open(meta)).get("args") if os.path.exists(meta) else None
+
+
+def branch(out, label):
+    """Extend a run that already began its decay: archive it whole as runs/archive/<name>-<label> (weights as hard
+    links, files that change as copies), then roll it back to ckpt/pre_decay, the last state before the decay: its
+    log and scores end there, later checkpoints and scored copies leave (they stay in the archive), and LATEST points
+    at pre_decay. The run then continues as if the longer schedule had been planned from the start."""
+    out = out.rstrip("/")
+    pre = os.path.join(out, "ckpt", "pre_decay")
+    step = json.load(open(os.path.join(pre, "meta.json")))["step"]
+    archive = os.path.join(os.path.dirname(out), "archive", f"{os.path.basename(out)}-{label}")
+    if os.path.exists(archive):
+        raise SystemExit(f"branch: {archive} already exists")
+    for d, _, files in os.walk(out):  # safetensors are written once, never in place: hard links are safe for those
+        for f in files:
+            if f == "evaluating.json":
+                continue
+            src = os.path.join(d, f)
+            dst = os.path.join(archive, os.path.relpath(src, out))
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            (os.link if f.endswith(".safetensors") else shutil.copy2)(src, dst)
+    for f in (f"{out}.out", f"{out}-evals.log"):  # the launcher's logs, as they stand
+        if os.path.exists(f):
+            shutil.copy2(f, os.path.join(archive, os.path.basename(f)))
+
+    def rewrite(path, keep):  # a new file renamed over the old: the archive's copy is a different file anyway
+        if not os.path.exists(path):
+            return
+        lines = [line for line in open(path) if line.strip()]
+        cut = next((i for i, line in enumerate(lines) if not keep(json.loads(line))), len(lines))
+        with open(path + ".tmp", "w") as f:
+            f.writelines(lines[:cut] if path.endswith("log.jsonl") else [line for line in lines if keep(json.loads(line))])
+        os.replace(path + ".tmp", path)
+
+    rewrite(os.path.join(out, "log.jsonl"), lambda r: r.get("step", -1) < step)  # the steps from here on are redone
+    rewrite(os.path.join(out, "evals.jsonl"), lambda r: r["step"] <= step)
+    for d in os.listdir(os.path.join(out, "scored")) if os.path.isdir(os.path.join(out, "scored")) else []:
+        if int(d.rsplit("_", 1)[1]) > step:
+            shutil.rmtree(os.path.join(out, "scored", d))
+    for d in os.listdir(os.path.join(out, "ckpt")):
+        if d.startswith("step_"):
+            shutil.rmtree(os.path.join(out, "ckpt", d))
+    with open(os.path.join(out, "ckpt", "LATEST"), "w") as f:
+        f.write("pre_decay")
+    for f in (os.path.join(out, "evaluating.json"), f"{out}.DONE"):
+        if os.path.exists(f):
+            os.remove(f)
+    print(f"branch: {out} archived as {archive}; continuing from step {step}, before the decay", flush=True)

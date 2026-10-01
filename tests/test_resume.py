@@ -1,9 +1,13 @@
-"""Exact-resume test for the training harness. GPU box: python tests/test_resume.py
+"""Resume and extension tests for the training harness. GPU box: python tests/test_resume.py
 
-Run A trains 8 steps straight, checkpointing at step 4. Run B starts from A's step-4 checkpoint and trains steps
-4-7. The first resumed step must reproduce A's loss bitwise (same weights, optimizer state, data and RNG); later
-steps must track within a tolerance that covers non-deterministic backward kernels (atomics in flash attention's
-backward). Also checks the checkpoint layout, safetensors contents and pruning.
+- Exact resume: run A trains 8 steps straight, checkpointing at step 4. Run B starts from A's step-4 checkpoint and
+  trains steps 4-7. The first resumed step must reproduce A's loss bitwise (same weights, optimizer state, data and
+  RNG); later steps must track within a tolerance that covers non-deterministic backward kernels (atomics in flash
+  attention's backward). Also checks the checkpoint layout, safetensors contents, pruning and the pre-decay copy.
+- Settings: resuming with no flags trains with the run's own settings; a conflicting flag is refused.
+- Extension: a finished 20-step run extended to 30 steps is archived whole and continues from the last state before
+  its decay; its first new step reproduces, bitwise, a run planned for 30 steps from the start.
+- Preemption: SIGTERM checkpoints synchronously and exits cleanly.
 """
 import json
 import os
@@ -18,14 +22,27 @@ COMMON = ["--rung", "A", "--tokens", "4e6", "--batch-tokens", "65536", "--micro-
           "--eval-every", "1000", "--eval-batches", "1", "--save-every", "4", "--log-every", "1", "--keep", "2"]
 
 
-def run(out, *extra):
-    r = subprocess.run([sys.executable, "train.py", "--out", out, *COMMON, *extra], cwd=REPO, capture_output=True, text=True)
+def run(out, *extra, common=True, ok=True):
+    r = subprocess.run([sys.executable, "train.py", "--out", out, *(COMMON if common else []), *extra], cwd=REPO,
+                       capture_output=True, text=True)
+    if not ok:
+        return r
     assert r.returncode == 0, r.stderr[-3000:]
     return {rec["step"]: rec["loss"] for rec in map(json.loads, open(f"{out}/log.jsonl")) if "loss" in rec}
 
 
 def main():
     shutil.rmtree(TMP, ignore_errors=True)
+    try:
+        exact_resume()
+        settings()
+        extension()
+        preemption()
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)  # even tiny runs' checkpoints take gigabytes
+
+
+def exact_resume():
     a, b = f"{TMP}/a", f"{TMP}/b"
     losses_a = run(a, "--max-steps", "8")
     steps = sorted(d for d in os.listdir(f"{a}/ckpt") if d.startswith("step_"))
@@ -50,7 +67,41 @@ def main():
     print(f"ok  exact resume: step-4 loss bitwise equal ({losses_a[4]:.6f}); steps 5-7 (across the decay-mix switch "
           f"at step 6) within {drift:.1e}; safetensors layout, pruning and the pre-decay checkpoint ok")
 
-    # Preemption: SIGTERM mid-run must checkpoint synchronously and exit 0.
+
+def settings():
+    """Resuming with only --out trains with the run's own settings (here a non-default learning rate)."""
+    d = f"{TMP}/d"
+    run(d, "--max-steps", "4", "--lr", "0.004")
+    run(d, "--max-steps", "4", common=False)
+    resume = [json.loads(line) for line in open(f"{d}/log.jsonl") if '"event": "resume"' in line][-1]
+    assert resume["args"]["lr"] == 0.004 and resume["args"]["rung"] == "A", resume["args"]
+    r = run(d, "--max-steps", "4", "--lr", "0.006", common=False, ok=False)
+    assert r.returncode != 0 and "differ from the run's" in r.stderr, r.stderr[-500:]
+    print("ok  resume with no flags keeps the run's settings; a conflicting flag is refused")
+
+
+def extension():
+    """A finished 20-step run (decay from step 10) extended to 30 steps continues exactly as a 30-step run would."""
+    e, f = f"{TMP}/e", f"{TMP}/f"
+    plan = ["--decay-frac", "0.5", "--save-every", "4"]
+    run(e, *plan, "--steps", "20")
+    assert json.load(open(f"{e}/ckpt/pre_decay/meta.json"))["step"] == 10
+    losses_e = run(e, "--steps", "30", common=False)
+    archived = [json.loads(line) for line in open(f"{TMP}/archive/e-20/log.jsonl")]
+    assert archived[-1]["event"] == "done" and archived[-1]["step"] == 20, archived[-1]
+    assert os.path.exists(f"{TMP}/archive/e-20/ckpt/step_0000020/model.safetensors")
+    events = [(x["event"], x["step"]) for x in map(json.loads, open(f"{e}/log.jsonl")) if "event" in x]
+    assert events == [("start", 0), ("resume", 10), ("decay_mix", 15), ("done", 30)], events
+    losses_f = run(f, *plan, "--steps", "30", "--max-steps", "12")
+    assert losses_e[10] == losses_f[10], (losses_e[10], losses_f[10])
+    drift = max(abs(losses_e[s] - losses_f[s]) / losses_f[s] for s in (11,))
+    assert drift < 2e-3, (losses_e[11], losses_f[11])
+    print(f"ok  extend a finished run 20 -> 30 steps: archived whole, continued from step 10 (before its decay); "
+          f"step-10 loss bitwise equal to a run planned for 30 steps ({losses_f[10]:.6f})")
+
+
+def preemption():
+    """SIGTERM mid-run must checkpoint synchronously and exit 0."""
     import signal
     import time
     c = f"{TMP}/c"

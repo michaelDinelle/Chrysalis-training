@@ -42,13 +42,13 @@ Every piece has a precedent in a September 2026 frontier model.
 - **FP8 GEMMs** via torchao, compiled blocks, and document-masked varlen attention everywhere.
 - **Harness** ([chrysalis/ckpt.py](chrysalis/ckpt.py), [train.py](train.py)):
   - Checkpoints in safetensors, written asynchronously and atomically.
-  - Exact resume: the first resumed step's loss is bitwise equal to the uninterrupted run.
-  - A finished run can be extended without a loss spike: the trainer keeps the last full state before the decay in
-    `ckpt/pre_decay`. Point `ckpt/LATEST` at it and resume with a larger `--tokens`, so the decay happens once, at
-    the end. (Resuming the decayed final checkpoint instead means re-warming the learning rate, which costs most of
-    the decay's gain: +0.18 validation loss, measured.) A scored copy (weights and data position, no optimizer state)
-    also works with `--rewarm N`. A resume refuses to start if any other training argument differs from the
-    checkpoint's.
+  - Exact resume: the first resumed step's loss is bitwise equal to the uninterrupted run. A resume trains with the
+    run's own saved settings; a conflicting flag is refused.
+  - Extending a run is one flag, `--steps N`. A run that already began its learning-rate decay is archived whole in
+    `runs/archive/<name>-<old steps>` and continues from the last full state before its decay (`ckpt/pre_decay`,
+    kept for good), so the decay happens once, at the end: the first new step is bitwise equal to a run planned that
+    long from the start. (Resuming the decayed state instead would mean re-warming the learning rate, which cost most
+    of the decay's gain here: +0.18 validation loss, measured.)
   - Saves on SIGTERM for preemption.
   - A prefetching loader whose checkpointed position is exact.
   - Non-finite gradient steps are skipped.
@@ -84,6 +84,15 @@ by an evaluator started next to `train.py`. It caps its own memory (5.3 GiB meas
 
 ```bash
 python eval/core.py runs/<run> --watch 1000 --max-per-task 500   # every 1000 steps; ~5-7 min each at ~70% training speed
+```
+
+On the box, one command starts, resumes or extends a run, with the scorer alongside (it also scores the final
+checkpoint, whatever its step):
+
+```bash
+rental/launch.sh b-chrysalis --rung B          # start
+rental/launch.sh b-chrysalis                   # resume, with the run's own settings
+rental/launch.sh b-chrysalis --steps 12000     # extend to 12,000 steps
 ```
 
 [monitor/](monitor/) is a Bun + React + TypeScript app:

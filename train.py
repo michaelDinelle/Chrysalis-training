@@ -4,8 +4,15 @@
   python train.py --rung A --arch plain --out runs/a-plain                # a strong standard transformer
   python train.py --rung C --set moe_experts=0,residual=prenorm --out runs/c-ablation
 
-Resumes automatically from OUT/ckpt/LATEST. Checkpoints (safetensors, async, atomic, last 3 kept) every
+  python train.py --out runs/a-chrysalis                                  # resume: the run's own settings
+  python train.py --out runs/a-chrysalis --steps 12000                    # extend it to 12,000 steps
+
+Resumes automatically from OUT/ckpt/LATEST, with the arguments the run was trained with (flags given now override
+only the bookkeeping and the extension's own: --steps/--tokens, --max-steps, cadences). Extending a run that already
+began its decay archives it as runs/archive/<name>-<old steps> and continues from the last state before the decay
+(ckpt/pre_decay), as if the longer run had been planned. Checkpoints (safetensors, async, atomic, last 3 kept) every
 --save-every steps, at the end, and on SIGTERM/SIGINT/SIGUSR1 (preemption). Logs JSON lines to OUT/log.jsonl.
+On the GPU box, rental/launch.sh runs this in the background with the CORE scorer alongside.
 """
 import argparse
 import copy
@@ -13,18 +20,19 @@ import json
 import math
 import os
 import signal
+import sys
 import time
 
 import torch
 
-from chrysalis.ckpt import Checkpointer
+from chrysalis.ckpt import Checkpointer, branch, saved_args
 from chrysalis.data import Loader, Prefetcher
 from chrysalis.model import RUNGS, Model, MoE, compile_blocks, flops_per_token, make_config, matmul_params, to_fp8
 from chrysalis.optim import build, set_lr, wsd
 
 PEAK_BF16 = 209.5e12  # RTX 5090 dense BF16 spec
 
-ap = argparse.ArgumentParser()
+ap = argparse.ArgumentParser(allow_abbrev=False)  # exact flags: what was given explicitly is known
 ap.add_argument("--rung", default="A", choices=list(RUNGS))
 ap.add_argument("--out", required=True)
 ap.add_argument("--data", default=os.environ.get("CHRYSALIS_DATA", "/root/data"))
@@ -33,14 +41,15 @@ ap.add_argument("--mix", default="ew_hq=0.25,dclm=0.2,finephrase=0.1,ufw_style=0
 ap.add_argument("--decay-mix", default="ew_hq=0.2,dclm=0.1,finephrase=0.1,ufw_style=0.1,ufw_qa=0.05,finepdfs=0.2,math=0.1,code=0.1,nemo_spec=0.05",
                 help="mix for the decay phase: up-weights curated PDFs, math, code and knowledge Q&A (Nemotron, Index-1.9B)")
 ap.add_argument("--tokens", type=float, default=0, help="training tokens; 0 = 20 x active non-embedding params")
+ap.add_argument("--steps", type=int, default=0, help="training steps (instead of --tokens); to extend a run, its new total")
 ap.add_argument("--seq-len", type=int, default=4096)
 ap.add_argument("--batch-tokens", type=int, default=262144)
 ap.add_argument("--micro-tokens", type=int, default=16384)
 ap.add_argument("--lr", type=float, default=0.008, help="calibrated at rung A (experiments/a_lr_sweep.sh)")
 ap.add_argument("--wd", type=float, default=0.1)
 ap.add_argument("--warmup", type=int, default=100)
-ap.add_argument("--rewarm", type=int, default=0, help="on resume, ramp the learning rate back up over this many steps "
-                "(a run extended past its decay restarts from a learning rate near zero); with --tokens, extends a run")
+ap.add_argument("--rewarm", type=int, default=0, help="on resume, ramp the learning rate up over this many steps: needed "
+                "when resuming weights without optimizer state, or a decayed state")
 ap.add_argument("--decay-frac", type=float, default=0.25)
 ap.add_argument("--clip", type=float, default=0.5)
 ap.add_argument("--ema", type=float, default=0.0, help="weight EMA over the decay phase (ablation; at rung A it scored worse than raw)")
@@ -57,6 +66,19 @@ ap.add_argument("--log-every", type=int, default=10)
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--max-steps", type=int, default=0, help="stop after this many steps this session (schedule still spans --tokens)")
 args = ap.parse_args()
+given = {a.dest for a in ap._actions for o in a.option_strings for x in sys.argv[1:] if x == o or x.startswith(o + "=")}
+saved = saved_args(args.out)
+if saved:  # resuming: the run's own settings. Only bookkeeping and the extension's own knobs may change.
+    extendable = {"tokens", "steps", "rewarm", "max_steps", "eval_every", "eval_batches", "save_every", "keep",
+                  "log_every", "no_compile", "data", "out"}
+    changed = {k: (saved[k], getattr(args, k)) for k in given & saved.keys() - extendable if saved[k] != getattr(args, k)}
+    if changed:
+        raise SystemExit(f"resume: these arguments differ from the run's (run, now): {changed}. Only {sorted(extendable)} "
+                         f"may change.")
+    budget = {"tokens", "steps"} & given  # a new budget replaces the old one, however it was given
+    for k, v in saved.items():
+        if k not in given and k not in {"max_steps", "rewarm", "out"} and not (budget and k in {"tokens", "steps"}):
+            setattr(args, k, v)
 
 torch.manual_seed(args.seed)
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -64,10 +86,10 @@ os.makedirs(args.out, exist_ok=True)
 cfg = make_config(args.rung, args.arch, args.set)
 model = Model(cfg).cuda()
 non_embed = matmul_params(model, blocks_only=True)  # active: routed experts count for their top-k share
-tokens = int(args.tokens or 20 * non_embed)
+steps = args.steps or int(args.tokens or 20 * non_embed) // args.batch_tokens
+tokens = steps * args.batch_tokens
 rows = args.micro_tokens // args.seq_len
 accum = args.batch_tokens // args.micro_tokens
-steps = tokens // args.batch_tokens
 fpt = flops_per_token(model, args.seq_len)
 muon, adamw = build(model, args.lr, args.wd)  # before to_fp8, which keeps the same Parameters
 opts = (muon, adamw)
@@ -83,17 +105,20 @@ ckpt = Checkpointer(args.out, keep=args.keep)
 ema = copy.deepcopy(model) if args.ema else None
 start_step, tokens_seen = 0, 0
 latest = ckpt.latest()
+if latest:
+    m = json.load(open(os.path.join(latest, "meta.json")))
+    old = m.get("steps") or int((saved or {}).get("tokens") or 20 * non_embed) // args.batch_tokens  # the budget so far
+    if steps < m["step"]:
+        raise SystemExit(f"resume: the run is at step {m['step']}, past the {steps} steps asked for")
+    if steps > old and m["step"] > int(old * (1 - args.decay_frac)) and not args.rewarm:  # extending past its decay
+        if not os.path.isdir(os.path.join(ckpt.root, "pre_decay")):
+            raise SystemExit("extend: this run has no ckpt/pre_decay (it predates them), so it can't continue cleanly "
+                             "from before its decay. Point ckpt/LATEST at a scored copy from before the decay and pass "
+                             "--rewarm N, or resume the decayed state with --rewarm N (that costs most of the decay's gain)")
+        branch(args.out, str(old))
+        latest = ckpt.latest()
 if latest:  # resume: weights, optimizer moments, loader position, RNG states
     meta = ckpt.load(latest, model, muon, adamw, ema)
-    # Arguments come from this command line, not the checkpoint: a forgotten flag would silently change the run.
-    # Only bookkeeping and the extension's own knobs may differ.
-    extendable = {"tokens", "rewarm", "max_steps", "eval_every", "eval_batches", "save_every", "keep", "log_every",
-                  "no_compile", "data", "out"}
-    changed = {k: (v, vars(args).get(k)) for k, v in meta.get("args", {}).items()
-               if k not in extendable and vars(args).get(k) != v}
-    if changed:
-        raise SystemExit(f"resume: these arguments differ from the checkpoint's (checkpoint, now): {changed}. Pass the "
-                         f"run's own values; only {sorted(extendable)} may change.")
     if meta.get("fresh_optimizer") and not args.rewarm:
         raise SystemExit("resume: this checkpoint has weights but no optimizer state; pass --rewarm N so the learning "
                          "rate ramps up while the moments rebuild")
@@ -135,8 +160,8 @@ def evaluate(m):
 
 
 def save(step, blocking=False, pin=None):
-    ckpt.save(step, model, muon, adamw, dict(tokens_seen=tokens_seen, loader=train.state(), config=vars(cfg), args=vars(args)),
-              ema=ema, blocking=blocking, pin=pin)
+    ckpt.save(step, model, muon, adamw, dict(tokens_seen=tokens_seen, loader=train.state(), config=vars(cfg), args=vars(args),
+                                             steps=steps), ema=ema, blocking=blocking, pin=pin)
 
 
 emit(event="resume" if start_step else "start", step=start_step, rung=args.rung, arch=args.arch,
