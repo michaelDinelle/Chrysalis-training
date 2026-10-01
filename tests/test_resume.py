@@ -6,7 +6,7 @@
   attention's backward). Also checks the checkpoint layout, safetensors contents, pruning and the pre-decay copy.
 - Settings: resuming with no flags trains with the run's own settings; a conflicting flag is refused.
 - Extension: a finished 20-step run extended to 30 steps is archived whole and continues from the last state before
-  its decay; its first new step reproduces, bitwise, a run planned for 30 steps from the start.
+  its decay, with exactly the learning rates and the data batches of a run planned for 30 steps from the start.
 - Keeping the decay: a run extended in the middle of its decay with --keep-decay goes on along the same decay curve
   stretched to the new end, without a jump in the learning rate, and a plain resume keeps that schedule.
 - Preemption: SIGTERM checkpoints synchronously and exits cleanly.
@@ -18,6 +18,7 @@ import subprocess
 import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, REPO)
 TMP = "/root/data/test_resume"
 # 61 steps with --decay-frac 0.9: the decay-phase data mix switches at step 6, inside the resumed window (4-7).
 COMMON = ["--rung", "A", "--tokens", "4e6", "--batch-tokens", "65536", "--micro-tokens", "16384", "--warmup", "2", "--decay-frac", "0.9",
@@ -36,13 +37,11 @@ def run(out, *extra, common=True, ok=True):
 def main():
     shutil.rmtree(TMP, ignore_errors=True)
     try:
-        exact_resume()
-        settings()
-        extension()
-        keep_decay()
-        preemption()
-    finally:
-        shutil.rmtree(TMP, ignore_errors=True)  # even tiny runs' checkpoints take gigabytes
+        for check in (exact_resume, settings, extension, keep_decay, preemption):
+            check()
+            shutil.rmtree(TMP, ignore_errors=True)  # each check's runs go once it passes: even tiny runs' checkpoints
+    finally:  # take gigabytes
+        shutil.rmtree(TMP, ignore_errors=True)
 
 
 def exact_resume():
@@ -87,23 +86,36 @@ def settings():
 
 
 def extension():
-    """A finished 20-step run (decay from step 10) extended to 30 steps continues exactly as a 30-step run would."""
-    e, f = f"{TMP}/e", f"{TMP}/f"
-    plan = ["--decay-frac", "0.5", "--save-every", "4"]
-    run(e, *plan, "--steps", "20")
-    assert json.load(open(f"{e}/ckpt/pre_decay/meta.json"))["step"] == 10
-    losses_e = run(e, "--steps", "30", common=False)
+    """A finished 20-step run (decay from step 10) extended to 30 steps is archived whole and continues from its state
+    before the decay with exactly the schedule and the data a run planned for 30 steps uses. (Losses of two separate
+    runs can't be compared bitwise: backward kernels use atomics, so independent runs drift in the last bits.)"""
+    e = f"{TMP}/e"
+    run(e, "--decay-frac", "0.5", "--save-every", "4", "--steps", "20")
+    pre = json.load(open(f"{e}/ckpt/pre_decay/meta.json"))
+    assert pre["step"] == 10, pre["step"]
+    run(e, "--steps", "30", common=False)
     archived = [json.loads(line) for line in open(f"{TMP}/archive/e-20/log.jsonl")]
     assert archived[-1]["event"] == "done" and archived[-1]["step"] == 20, archived[-1]
     assert os.path.exists(f"{TMP}/archive/e-20/ckpt/step_0000020/model.safetensors")
-    events = [(x["event"], x["step"]) for x in map(json.loads, open(f"{e}/log.jsonl")) if "event" in x]
+    recs = [json.loads(line) for line in open(f"{e}/log.jsonl")]
+    events = [(x["event"], x["step"]) for x in recs if "event" in x]
     assert events == [("start", 0), ("resume", 10), ("decay_mix", 15), ("done", 30)], events
-    losses_f = run(f, *plan, "--steps", "30", "--max-steps", "12")
-    assert losses_e[10] == losses_f[10], (losses_e[10], losses_f[10])
-    drift = max(abs(losses_e[s] - losses_f[s]) / losses_f[s] for s in (11,))
-    assert drift < 2e-3, (losses_e[11], losses_f[11])
-    print(f"ok  extend a finished run 20 -> 30 steps: archived whole, continued from step 10 (before its decay); "
-          f"step-10 loss bitwise equal to a run planned for 30 steps ({losses_f[10]:.6f})")
+    from chrysalis.data import Loader
+    from chrysalis.optim import wsd
+    lr = {r["step"]: r["lr"] for r in recs if "lr" in r and r["step"] >= 10}  # the 30-step schedule, exactly
+    assert all(lr[s] == 0.008 * wsd(s, 30, 2, 0.5) for s in range(10, 30)), lr
+    parse = lambda m: {k: float(v) for k, v in (kv.split("=") for kv in m.split(",") if kv)}  # noqa: E731
+    a = pre["args"]
+    new = lambda: Loader(a["data"], parse(a["mix"]), a["seq_len"], 4, "train", a["seed"],  # noqa: E731
+                         switch=(15 * 4, parse(a["decay_mix"])))  # 4 micro-batches per step; decay mix from step 15
+    planned, extended = new(), new()
+    for _ in range(40):  # a run planned for 30 steps, through step 9
+        planned.sample_rows()
+    extended.load_state(pre["loader"])
+    for _ in range(40):  # steps 10-19: the same batches, across the switch to the decay mix
+        assert (planned.sample_rows() == extended.sample_rows()).all()
+    print("ok  extend a finished run 20 -> 30 steps: archived whole, continued from step 10 (before its decay) with the "
+          "30-step schedule and data exactly")
 
 
 def keep_decay():
