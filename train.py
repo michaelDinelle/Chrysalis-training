@@ -40,7 +40,7 @@ ap.add_argument("--lr", type=float, default=0.008, help="calibrated at rung A (e
 ap.add_argument("--wd", type=float, default=0.1)
 ap.add_argument("--warmup", type=int, default=100)
 ap.add_argument("--rewarm", type=int, default=0, help="on resume, ramp the learning rate back up over this many steps "
-                "(a run extended past its decay restarts from a learning rate near zero)")
+                "(a run extended past its decay restarts from a learning rate near zero); with --tokens, extends a run")
 ap.add_argument("--decay-frac", type=float, default=0.25)
 ap.add_argument("--clip", type=float, default=0.5)
 ap.add_argument("--ema", type=float, default=0.0, help="weight EMA over the decay phase (ablation; at rung A it scored worse than raw)")
@@ -85,6 +85,15 @@ start_step, tokens_seen = 0, 0
 latest = ckpt.latest()
 if latest:  # resume: weights, optimizer moments, loader position, RNG states
     meta = ckpt.load(latest, model, muon, adamw, ema)
+    # Arguments come from this command line, not the checkpoint: a forgotten flag would silently change the run.
+    # Only bookkeeping and the extension's own knobs may differ.
+    extendable = {"tokens", "rewarm", "max_steps", "eval_every", "eval_batches", "save_every", "keep", "log_every",
+                  "no_compile", "data", "out"}
+    changed = {k: (v, vars(args).get(k)) for k, v in meta.get("args", {}).items()
+               if k not in extendable and vars(args).get(k) != v}
+    if changed:
+        raise SystemExit(f"resume: these arguments differ from the checkpoint's (checkpoint, now): {changed}. Pass the "
+                         f"run's own values; only {sorted(extendable)} may change.")
     loader.load_state(meta["loader"])
     start_step, tokens_seen = meta["step"], meta["tokens_seen"]
 train = Prefetcher(loader)

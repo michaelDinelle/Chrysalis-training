@@ -43,7 +43,8 @@ Every piece has a precedent in a September 2026 frontier model.
   - Checkpoints in safetensors, written asynchronously and atomically.
   - Exact resume: the first resumed step's loss is bitwise equal to the uninterrupted run.
   - A finished run can be extended: resume with a larger `--tokens` and `--rewarm N`, which ramps the learning rate
-    back up from its decayed value over N steps.
+    back up from its decayed value over N steps. A resume refuses to start if any other training argument differs
+    from the checkpoint's.
   - Saves on SIGTERM for preemption.
   - A prefetching loader whose checkpointed position is exact.
   - Non-finite gradient steps are skipped.
