@@ -69,9 +69,13 @@ def prefill(chunk, ids, cache):
 
 
 def warm(model, tok=None):
-    """Compile every step now (a prompt of a 256- and two 64-token chunks, then two tokens), so no request waits."""
-    for _ in generate(model, tok or tokenizer(), "".join(map(str, range(150))), Sampling(max_tokens=2, stop_loops=False)):
-        pass
+    """Compile every step now, so no request waits. A prompt chunk compiles once per size and per cache state (a fresh
+    cache has fewer entries): a 581-token prompt runs chunks of 256 (fresh), 256, 64 and 64; a short one, 64 (fresh).
+    Then decoding."""
+    tok = tok or tokenizer()
+    for prompt in ("".join(map(str, range(230))), "Hi"):  # one token per digit
+        for _ in generate(model, tok, prompt, Sampling(max_tokens=2, stop_loops=False)):
+            pass
 
 
 def tokenizer():
