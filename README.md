@@ -6,8 +6,9 @@ A state-of-the-art LLM pretraining stack built from the open labs' September 202
 - The architecture, kernels and training harness are built and tested on the 5090.
 - 9.5B tokens are prepared.
 - First full run: Chrysalis 635M (95M active), 7,238 steps (1.9B tokens) in 5.9 hours on one RTX 5090, for $5.19 of
-  GPU time. CORE 0.130 on 500 examples per task (GPT-2 Small: 0.114), validation loss 2.141. Now extended to 10,000
-  steps.
+  GPU time. CORE 0.130 on 500 examples per task (GPT-2 Small: 0.114), validation loss 2.141 (kept in
+  `runs/archive/b-chrysalis-7238`). Now running to 10,000 steps, branched from its step-5,000 checkpoint, before the
+  decay, so the decay happens once, as in a run planned for 10,000 steps.
 
 ## Goal
 
@@ -42,9 +43,12 @@ Every piece has a precedent in a September 2026 frontier model.
 - **Harness** ([chrysalis/ckpt.py](chrysalis/ckpt.py), [train.py](train.py)):
   - Checkpoints in safetensors, written asynchronously and atomically.
   - Exact resume: the first resumed step's loss is bitwise equal to the uninterrupted run.
-  - A finished run can be extended: resume with a larger `--tokens` and `--rewarm N`, which ramps the learning rate
-    back up from its decayed value over N steps. A resume refuses to start if any other training argument differs
-    from the checkpoint's.
+  - A finished run can be extended without a loss spike: the trainer keeps the last full state before the decay in
+    `ckpt/pre_decay`. Point `ckpt/LATEST` at it and resume with a larger `--tokens`, so the decay happens once, at
+    the end. (Resuming the decayed final checkpoint instead means re-warming the learning rate, which costs most of
+    the decay's gain: +0.18 validation loss, measured.) A scored copy (weights and data position, no optimizer state)
+    also works with `--rewarm N`. A resume refuses to start if any other training argument differs from the
+    checkpoint's.
   - Saves on SIGTERM for preemption.
   - A prefetching loader whose checkpointed position is exact.
   - Non-finite gradient steps are skipped.

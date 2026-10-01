@@ -36,6 +36,8 @@ def main():
     with safe_open(f"{a}/ckpt/step_0000004/optim.safetensors", "pt") as f:
         keys = list(f.keys())
     assert any(k.startswith("muon.") for k in keys) and any(k.endswith(".exp_avg") for k in keys) and "rng.cuda" in keys
+    # the last state before the decay (step 6), kept whole and apart from LATEST and rotation, to branch extensions from
+    assert sorted(os.listdir(f"{a}/ckpt/pre_decay")) == files and json.load(open(f"{a}/ckpt/pre_decay/meta.json"))["step"] == 6
 
     os.makedirs(f"{b}/ckpt")
     shutil.copytree(f"{a}/ckpt/step_0000004", f"{b}/ckpt/step_0000004")
@@ -46,7 +48,7 @@ def main():
     drift = max(abs(losses_b[s] - losses_a[s]) / losses_a[s] for s in (5, 6, 7))
     assert drift < 2e-3, {s: (losses_a[s], losses_b[s]) for s in (4, 5, 6, 7)}
     print(f"ok  exact resume: step-4 loss bitwise equal ({losses_a[4]:.6f}); steps 5-7 (across the decay-mix switch "
-          f"at step 6) within {drift:.1e}; safetensors layout and pruning ok")
+          f"at step 6) within {drift:.1e}; safetensors layout, pruning and the pre-decay checkpoint ok")
 
     # Preemption: SIGTERM mid-run must checkpoint synchronously and exit 0.
     import signal

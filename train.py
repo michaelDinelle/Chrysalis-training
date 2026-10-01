@@ -94,6 +94,9 @@ if latest:  # resume: weights, optimizer moments, loader position, RNG states
     if changed:
         raise SystemExit(f"resume: these arguments differ from the checkpoint's (checkpoint, now): {changed}. Pass the "
                          f"run's own values; only {sorted(extendable)} may change.")
+    if meta.get("fresh_optimizer") and not args.rewarm:
+        raise SystemExit("resume: this checkpoint has weights but no optimizer state; pass --rewarm N so the learning "
+                         "rate ramps up while the moments rebuild")
     loader.load_state(meta["loader"])
     start_step, tokens_seen = meta["step"], meta["tokens_seen"]
 train = Prefetcher(loader)
@@ -131,9 +134,9 @@ def evaluate(m):
     return out
 
 
-def save(step, blocking=False):
+def save(step, blocking=False, pin=None):
     ckpt.save(step, model, muon, adamw, dict(tokens_seen=tokens_seen, loader=train.state(), config=vars(cfg), args=vars(args)),
-              ema=ema, blocking=blocking)
+              ema=ema, blocking=blocking, pin=pin)
 
 
 emit(event="resume" if start_step else "start", step=start_step, rung=args.rung, arch=args.arch,
@@ -147,6 +150,8 @@ for step in range(start_step, steps):
         frac *= min(1.0, (step - start_step + 1) / args.rewarm)
     set_lr(opts, frac)
     if step == decay_start:  # the loader switches to the curriculum mix at this step's first batch
+        if step > start_step:  # the last state before the decay, kept for good: extending the run branches from it
+            save(step, pin="pre_decay")
         emit(event="decay_mix", step=step, mix=decay_mix)
     total = torch.zeros((), device="cuda")
     for _ in range(accum):

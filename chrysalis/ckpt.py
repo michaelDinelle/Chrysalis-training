@@ -79,8 +79,9 @@ class Checkpointer:
             out[k] = buf
         return out
 
-    def save(self, step, model, muon, adamw, meta, ema=None, blocking=False):
-        """Stage everything to CPU now (the GPU pauses for ~a PCIe copy), then write in the background."""
+    def save(self, step, model, muon, adamw, meta, ema=None, blocking=False, pin=None):
+        """Stage everything to CPU now (the GPU pauses for ~a PCIe copy), then write in the background. pin: write it
+        as ckpt/<pin> instead, a side copy that is neither LATEST nor ever rotated out."""
         self.wait()  # one write in flight; its staging buffers are about to be reused
         files = {"model": self._stage("model.", {_plain(k): v for k, v in model.state_dict().items()}),
                  "optim": self._stage("optim.", _optim_tensors(model, muon, adamw))}
@@ -88,7 +89,7 @@ class Checkpointer:
             files["ema"] = self._stage("ema.", {_plain(k): v for k, v in ema.state_dict().items()})
         torch.cuda.synchronize()
         meta = dict(meta, step=step, saved_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), git=git_commit())
-        name = f"step_{step:07d}"
+        name = pin or f"step_{step:07d}"
 
         def write():
             tmp = os.path.join(self.root, f".{name}.tmp")
@@ -101,6 +102,8 @@ class Checkpointer:
             final = os.path.join(self.root, name)
             shutil.rmtree(final, ignore_errors=True)
             os.replace(tmp, final)  # atomic: a crash mid-write never leaves a half checkpoint under a real name
+            if pin:
+                return
             with open(os.path.join(self.root, "LATEST.tmp"), "w") as f:
                 f.write(name)
             os.replace(os.path.join(self.root, "LATEST.tmp"), os.path.join(self.root, "LATEST"))
@@ -115,10 +118,15 @@ class Checkpointer:
             self.thread.start()
 
     def load(self, path, model, muon, adamw, ema=None):
-        """Restore into an uncompiled model and freshly built optimizers; returns meta.json."""
+        """Restore into an uncompiled model and freshly built optimizers; returns meta.json. A checkpoint without
+        optim.safetensors (a scored copy keeps only the weights and meta.json) leaves the optimizers' moments at zero
+        and marks meta["fresh_optimizer"]."""
         model.load_state_dict(load_file(os.path.join(path, "model.safetensors"), device="cuda"))
         if ema is not None and os.path.exists(os.path.join(path, "ema.safetensors")):
             ema.load_state_dict(load_file(os.path.join(path, "ema.safetensors"), device="cuda"))
+        meta = json.load(open(os.path.join(path, "meta.json")))
+        if not os.path.exists(os.path.join(path, "optim.safetensors")):
+            return dict(meta, fresh_optimizer=True)
         opt = load_file(os.path.join(path, "optim.safetensors"), device="cuda")
         by_name = {_plain(n): p for n, p in model.named_parameters()}
         for key, v in opt.items():
@@ -133,4 +141,4 @@ class Checkpointer:
                 adamw.state[p][field] = v
         torch.set_rng_state(opt["rng.cpu"].cpu())
         torch.cuda.set_rng_state(opt["rng.cuda"].cpu())
-        return json.load(open(os.path.join(path, "meta.json")))
+        return meta
