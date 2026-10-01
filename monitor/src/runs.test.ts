@@ -129,6 +129,34 @@ test("status follows the trainer process and the done event", () => {
   expect(run.data(new Set(), 1, now).status).toBe("stopped");
 });
 
+test("a run extended after it finished: running again, toward its new budget, the extension in the resume notice", () => {
+  const now = 1_000_000;
+  const resume = { ...start, event: "resume", step: 100, steps: 200, tokens: 200 * BATCH };
+  const root = runDir([{ ...start, time: now - 900 }, { ...window(99, 3), time: now - 800 },
+    { event: "done", step: 100, tokens_seen: 100 * BATCH, time: now - 790 }, { ...resume, time: now - 100 }, { ...window(120, 3.2), time: now - 10 }]);
+  const run = new Run(root, "r");
+  run.refresh();
+  const d = run.data(new Set(["r"]), 1, now);
+  expect([d.status, d.steps, d.target]).toEqual(["running", 200, 200 * BATCH]);
+  expect(run.notices().map((n) => n.text)).toContain("run resumed from the checkpoint at step 100, now to 200 steps (0.05B tokens)");
+});
+
+test("steps redone after a resume replace the earlier session's", () => {
+  const run = new Run(runDir([start, window(10, 5), window(20, 4.5), { ...start, event: "resume", step: 15 }, window(20, 4.4)]), "r");
+  run.refresh();
+  expect(run.train().map((p) => [p.step, p.loss])).toEqual([[10, 5], [20, 4.4]]);
+});
+
+test("data mix of an extended run: each session switches to the decay mix at its own decay start", () => {
+  const resume = { ...start, event: "resume", step: 100, steps: 200, tokens: 200 * BATCH };
+  const root = runDir([start, window(99, 3), { event: "done", step: 100 }, resume, window(169, 3)]);
+  const run = new Run(root, "r");
+  run.refresh();
+  const rows = Object.fromEntries(run.mix()!.sources.map((r) => [r.key, r]));
+  // session 1: steps 0-74 stable, 75-99 decay; session 2 (decay from 150): 100-149 stable, 150-169 decay
+  expect(rows.ew_hq!.drawn).toBeCloseTo(((75 + 50) * 0.75 + (25 + 20) * 0.5) * BATCH, 0);
+});
+
 test("data mix: tokens drawn per source across the stable and decay phases, epochs of each pool, plain names", () => {
   const root = runDir([start, window(89, 3)]);
   for (const [src, pool] of [["ew_hq", 100 * BATCH], ["dclm", 10 * BATCH]] as const) {

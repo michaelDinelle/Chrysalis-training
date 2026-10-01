@@ -107,8 +107,14 @@ export class Run {
     return this.records[i]?.time ?? this.stamped.get(i) ?? null;
   }
 
+  /** The start record and each resume, in order: one per training session. */
+  private sessions(): { i: number; r: Rec }[] {
+    return this.records.flatMap((r, i) => (r.event === "start" || r.event === "resume" ? [{ i, r }] : []));
+  }
+
+  /** The current session's record: its step budget and settings are the run's now (a resume can extend a run). */
   private head(): Rec {
-    return this.records.find((r) => r.event === "start" || r.event === "resume") ?? {};
+    return this.sessions().at(-1)?.r ?? {};
   }
 
   /** "Chrysalis 635M (95M active)": architecture and size, never the directory name. */
@@ -120,8 +126,9 @@ export class Run {
   }
 
   train(): TrainPoint[] {
-    const out: TrainPoint[] = [];
+    let out: TrainPoint[] = [];
     this.records.forEach((r, i) => {
+      if (r.event === "resume") out = out.filter((p) => p.step < r.step); // steps past the checkpoint were redone
       if ("loss" in r && "tok_s" in r)
         out.push({ step: r.step, t: this.t(i), tokens: r.tokens_seen ?? null, loss: r.loss, lr: r.lr ?? null,
           gnorm: r.gnorm ?? null, tokS: r.tok_s ?? null, mfu: r.mfu ?? null, mem: r.mem_gb ?? null, moe: r.moe_max_load ?? null });
@@ -130,8 +137,12 @@ export class Run {
   }
 
   val(): ValPoint[] {
-    const batch = this.head().args?.batch_tokens ?? 0, out: ValPoint[] = [];
-    this.records.forEach((r, i) => { if (r.val) out.push({ step: r.step, t: this.t(i), tokens: (r.step + 1) * batch, ...r.val }); });
+    const batch = this.head().args?.batch_tokens ?? 0;
+    let out: ValPoint[] = [];
+    this.records.forEach((r, i) => {
+      if (r.event === "resume") out = out.filter((p) => p.step < r.step);
+      if (r.val) out.push({ step: r.step, t: this.t(i), tokens: (r.step + 1) * batch, ...r.val });
+    });
     return out;
   }
 
@@ -167,13 +178,19 @@ export class Run {
   notices(title = this.title(), now = Date.now() / 1000): Notice[] {
     const out: Notice[] = [];
     const add = (time: number | null, level: Level, text: string) => out.push({ time: time ?? 0, level, text, run: title });
+    let budget = 0; // the step budget so far: a resume that changes it extends (or shortens) the run
     this.records.forEach((r, i) => {
       const t = this.t(i);
       switch (r.event) {
         case "start":
           add(t, "info", `run started: ${(r.steps ?? 0).toLocaleString()} steps, ${((r.tokens ?? 0) / 1e9).toFixed(2)}B tokens`);
+          budget = r.steps ?? 0;
           break;
-        case "resume": add(t, "warn", `run resumed from the checkpoint at step ${r.step.toLocaleString()}`); break;
+        case "resume":
+          add(t, "warn", `run resumed from the checkpoint at step ${r.step.toLocaleString()}` + (budget && r.steps && r.steps !== budget
+            ? `, now to ${r.steps.toLocaleString()} steps (${((r.tokens ?? 0) / 1e9).toFixed(2)}B tokens)` : ""));
+          budget = r.steps ?? budget;
+          break;
         case "decay_mix": add(t, "info", `step ${r.step.toLocaleString()}: learning-rate decay began and the data mix switched to the decay phase`); break;
         case "skip": add(t, "alert", `step ${r.step.toLocaleString()}: update skipped (${r.reason})`); break;
         case "preempted": add(t, "warn", `step ${r.step.toLocaleString()}: stopped by signal ${r.signal}, checkpoint saved`); break;
@@ -237,7 +254,16 @@ export class Run {
     const stable = norm(parse(a.mix)), decayRaw = parse(a.decay_mix), decay = norm(Object.keys(decayRaw).length ? decayRaw : parse(a.mix));
     const steps = h.steps ?? 0, batch = a.batch_tokens ?? 0, decayStart = Math.floor(steps * (1 - (a.decay_frac ?? 0.25)));
     const step = tr.length ? tr.at(-1)!.step + 1 : 0;
-    const stableTok = Math.min(step, decayStart) * batch, decayTok = Math.max(0, step - decayStart) * batch;
+    // Each session draws the stable mix before its own decay start and the decay mix after: a run extended past its
+    // decay switched once at its first budget and switches again at its new one.
+    let stableTok = 0, decayTok = 0;
+    const ss = this.sessions();
+    ss.forEach(({ r }, k) => {
+      const from = r.step ?? 0, to = k + 1 < ss.length ? ss[k + 1]!.r.step ?? 0 : step;
+      const d = Math.floor((r.steps ?? 0) * (1 - (r.args?.decay_frac ?? 0.25)));
+      stableTok += Math.max(0, Math.min(to, d) - from) * batch;
+      decayTok += Math.max(0, to - Math.max(from, d)) * batch;
+    });
     const sources = [...new Set([...Object.keys(stable), ...Object.keys(decay)])].map((key) => {
       let pool: number | null = null;
       try {
@@ -253,7 +279,8 @@ export class Run {
 
   data(alive: Set<string>, price: number, now = Date.now() / 1000): RunData {
     const h = this.head(), tr = this.train(), va = this.val();
-    const done = this.records.some((r) => r.event === "done");
+    const current = this.sessions().at(-1)?.i ?? -1; // a "done" before the latest resume ended an earlier session
+    const done = this.records.some((r, i) => r.event === "done" && i > current);
     const last = Math.max(0, ...this.records.map((_, i) => this.t(i) ?? 0));
     const running = alive.has(this.name) && !done;
     const status: Status = done ? "done" : running ? (now - last < 600 ? "running" : "stalled") : "stopped";
