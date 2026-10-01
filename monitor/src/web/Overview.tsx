@@ -28,14 +28,6 @@ const BENCH: Record<string, { sub: (examples: number) => string; hint: string; y
     hint: "DCLM's 22-task suite, scored as nanochat scores it; 0 = chance, 1 = perfect; higher is better" },
   "CORE answer loss": { sub: () => "lower is better", y: "nats per token",
     hint: "loss on the correct answers of the same 22 tasks; moves smoothly even while accuracy is near chance" },
-  ...Object.fromEntries(Object.entries({
-    knowledge: "jeopardy, wikidata QA, ARC easy and challenge, OpenBookQA",
-    reading: "SQuAD, CoQA, BoolQ",
-    reasoning: "CS algorithms, operators, Dyck languages, LSAT-AR, CommonsenseQA",
-  }).flatMap(([n, tasks]) => [
-    [n, { sub: () => tasks, y: "centered accuracy", hint: `mean centered accuracy of the ${n} tasks in CORE` }],
-    [`${n} answer loss`, { sub: () => "lower is better", y: "nats per token", hint: `loss on the correct answers of the ${n} tasks` }],
-  ])),
 };
 
 export function Overview({ state, colors, view, setView, theme }: {
@@ -127,7 +119,7 @@ const unscored = (evals: State["runs"][number]["evals"], key: string) => {
 
 function Benchmarks({ state, colors, view, theme }: { state: State; colors: string[]; view: View; theme: string }) {
   const evals = state.runs.flatMap((r) => r.evals);
-  const keys = [...new Set(evals.flatMap((e) => Object.keys(e.bench)))];
+  const keys = [...new Set(evals.flatMap((e) => Object.keys(e.bench)))].filter((k) => k in BENCH);
   const byCategory = evals.some((e) => Object.keys(e.tasks).length);
   const cores = evals.map((e) => e.bench.CORE).filter((x): x is number => x != null);
   const now = Math.max(...state.runs.map((r) => (view.x === "tokens" ? r.tokens : view.x === "step" ? r.step

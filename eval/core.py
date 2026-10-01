@@ -242,10 +242,7 @@ def record(run, meta, scores, per_task, started):
     `time` bracket the evaluation, so the dashboard can tell its GPU sharing apart from a real throughput problem."""
     rec = dict(step=meta["step"], tokens=meta["tokens_seen"], started=round(started, 2), time=round(time.time(), 2),
                examples_per_task=per_task,
-               bench={"CORE": scores["core"], "CORE answer loss": scores["answer_loss"],
-                      **{k: v for n, sl in scores["slices"].items() for k, v in ((n, sl["centered"]),
-                                                                                (f"{n} answer loss", sl["answer_loss"]))}},
-               tasks=scores["centered"], answers=scores["answer"])
+               bench={"CORE": scores["core"], "CORE answer loss": scores["answer_loss"]}, tasks=scores["centered"])
     with open(os.path.join(run, "evals.jsonl"), "a") as f:
         f.write(json.dumps(rec) + "\n")
 
