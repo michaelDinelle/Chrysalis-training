@@ -17,6 +17,7 @@ GPU wall-clock on one RTX 5090. Throughput is measured for rungs A (243k tok/s) 
 | 5 | Confirm at rung B: baseline vs the winners combined | ~6–8 h | Scale check at the second rung |
 | 6 | Confirm at rung C: baseline vs the full recipe | ~26 h | Third rung; a technique counts only if its gain holds across A, B and C |
 | 7 | Flagship: rung D compute-optimal (≈ nanochat's best compute) or the E shape at that compute, then full CORE | ~40 h | **The trained model**, scored against nanochat's best (0.2690) |
+| 8 | RLVR (§9) from the trained model and from three smaller shapes; the batched sampler and RL loop are built and tested first on the first full run's checkpoint | measured once the sampler runs | A reasoning model, and the base size at which RLVR starts to pay |
 
 In parallel with steps 2–4, without needing the GPU: the MoE block, the MTP head, FP8 for K1's head GEMMs, and measured D/E throughput.
 
@@ -147,7 +148,36 @@ All in Triton, with per-architecture configs (99 KB shared memory on sm_120, 227
   - Checkpoint averaging at the end.
 - ☐ Target: **CORE > 0.2690** (nanochat's best) at equal or lower compute.
 
-## 9. Scale-out
+## 9. Post-training: RLVR
+
+Why (2026-10-01):
+- 2026's capability gains came mostly from RL with verifiable rewards. GLM-5.3 and MiMo-V2.6 kept their base models (research/00, 05). MiMo-V2.6 took 30 large RL steps (~750k trajectories, under 6 days) for DeepSWE 48.8 → 65.7 (Flash) and 58.4 → 72.6 (Pro).
+- It works below 1B without a teacher: Qwen3.5-0.8B with a Wikipedia-search tool went from 0.092 to 0.352 exact match. Sparse exact-match rewards were the weak point at that size ([arXiv 2609.28765](https://arxiv.org/abs/2609.28765)).
+- Plain RLVR rather than on-policy distillation: standard on-policy distillation needs a teacher's probabilities over our vocabulary, and no open teacher uses our 65,536-token tokenizer.
+
+Built and tested on the first full run's checkpoint, before the flagship exists:
+- ☐ **Batched sampler on CUDA.** vLLM and SGLang don't support the architecture. Extend the single-sequence `Cache` and `Model.decode` ([chrysalis/model.py](chrysalis/model.py), used by [chrysalis/generate.py](chrysalis/generate.py)) to a batch of sequences of different lengths: attention keys/values, the GDN delta-rule state and convolution window, and Engram's recent tokens, per sequence. Test: each sequence's logits match a single-sequence decode.
+- ☐ **Chat format** on the reserved special tokens (user, assistant, think, tool call, tool result), plus a short format-only fine-tune on commercial-safe chat data.
+- ☐ **RL loop** in one file, data parallel over the 8 cards:
+  - on-policy, one gradient step per batch of fresh samples;
+  - advantage = reward − the mean of its group (several samples per prompt);
+  - token-level normalization, no KL penalty, no clipping.
+  - nanochat's `chat_rl.py` does exactly this on GSM8K; its score is the baseline.
+- ☐ **Tasks with automatic checkers that fit 4K context:**
+  - generated puzzles with adjustable difficulty, so even the first run's checkpoint gets a reward signal;
+  - grade-school math (GSM8K-style);
+  - small code problems with unit tests, run in a sandbox;
+  - QA with a Wikipedia-search tool.
+  - Partial-credit rewards, compared against exact match.
+- ☐ **Decontamination:** RL prompts checked against every eval set by 13-gram overlap, as for pretraining data.
+- ☐ **Readiness gate per task:** the base model's pass@64 must be clearly above zero. Otherwise the task drops to an easier difficulty or is skipped.
+
+The experiment: at what base size does RLVR start to pay?
+- ☐ RL from the base model at 384 × 6, 512 × 8, 640 × 10 and the flagship, with the same tasks and steps. Measure the pass@1 gain and the pass@64 ceiling against base size. A result counts only if it holds across the three smaller shapes.
+- ☐ The same at the three smaller shapes with and without reasoning data in pretraining: does it make RL work at a smaller size?
+- ☐ Evals: GSM8K, HumanEval and MBPP, CORE's knowledge and reading tasks, and nanochat's chat evals (ARC, MMLU, GSM8K, HumanEval, ChatCORE) against nanochat's fine-tuned and RL models.
+
+## 10. Scale-out
 
 - ☐ FSDP2 wrapping per block. Validate on a 2–4× 5090 box that sharded loss matches single-GPU loss.
 - ☐ Kernel portability runs on H100 (sm_90) and B200 (sm_100).
