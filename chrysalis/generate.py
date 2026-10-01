@@ -88,7 +88,7 @@ class Sampling:
     temperature -> top-k -> top-p -> min-p -> eta -> draw. Every filter keeps the most likely token; 0 (top-p: 1) turns
     a filter off. The defaults are PRESETS["faithful"]. Evidence and sources: research/09-sampling.md."""
     temperature: float = 1.0  # 0 = always the most likely token. Below ~0.9 base models loop (Holtzman et al. 2020)
-    top_p: float = 0.95
+    top_p: float = 0.98
     top_k: int = 0
     min_p: float = 0.0  # keep tokens with p >= min_p * p_max, after temperature (Nguyen et al. 2025)
     top_n_sigma: float = 0.0  # keep logits within n standard deviations of the top one, before temperature (Tang et al. 2025)
@@ -104,11 +104,12 @@ class Sampling:
     stop: list[str] = field(default_factory=list)
 
 
-# Measured on the step-3,250 checkpoint (eval/sampling.py, research/09-sampling.md). faithful: the model's own
-# distribution minus its least likely 5%, the closest to human text (perplexity, repetition, diversity), no loops.
+# Measured on the final checkpoint (eval/sampling.py, research/09-sampling.md). faithful: the model's own
+# distribution minus its least likely 2%, the closest to human text (perplexity, repetition, diversity), no loops.
+# (The right cut shrank as the model trained: 0.95 suited step 3,250.)
 # creative: flatter among the plausible tokens (temperature 1.5, cut by top-n-sigma 2, which temperature doesn't move)
 # and never a verbatim repeat (DRY): human-level perplexity, more diverse than human text, never stuck in a loop.
-PRESETS = {"faithful": dict(temperature=1.0, top_p=0.95),
+PRESETS = {"faithful": dict(temperature=1.0, top_p=0.98),
            "creative": dict(temperature=1.5, top_p=1.0, top_n_sigma=2.0, dry_multiplier=0.8)}
 
 

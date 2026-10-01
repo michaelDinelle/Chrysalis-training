@@ -22,7 +22,7 @@ const PRESETS: [string, string][] = [
   ["wiki", "Albert Einstein (14 March 1879 – 18 April 1955) was a"],
 ];
 // The server's defaults (its "faithful" preset) until /v1/models brings the real ones.
-const SAMPLER: Sampler = { temperature: 1, eta: 0, top_k: 0, top_p: 0.95, min_p: 0, top_n_sigma: 0, presence_penalty: 0,
+const SAMPLER: Sampler = { temperature: 1, eta: 0, top_k: 0, top_p: 0.98, min_p: 0, top_n_sigma: 0, presence_penalty: 0,
   frequency_penalty: 0, dry_multiplier: 0, dry_base: 1.75, dry_allowed_length: 2, stop_loops: true };
 const DEFAULTS: Params = { ...SAMPLER, max_tokens: 200, seed: 7, stop: "" };
 const SAMPLER_KEYS = Object.keys(SAMPLER) as (keyof Sampler)[];
@@ -161,7 +161,7 @@ export function App() {
           <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} rows={4} spellCheck={false}
             aria-label="prompt" placeholder="Text for the model to continue" />
           <div className="controls">
-            <span className="presets sampling" title="faithful: the model's own distribution minus its least likely 5% (top-p 0.95), the closest to human text. creative: flatter among the plausible tokens (temperature 1.5, top-n-sigma 2) and never a verbatim repeat (DRY)">
+            <span className="presets sampling" title="faithful: the model's own distribution minus its least likely 2% (top-p 0.98), the closest to human text. creative: flatter among the plausible tokens (temperature 1.5, top-n-sigma 2) and never a verbatim repeat (DRY)">
               {Object.keys(presets.presets).map((name) => (
                 <button key={name} className={name === active ? "on" : ""} onClick={() => setParams({ ...params, ...full(name) })}>{name}</button>
               ))}

@@ -135,13 +135,13 @@ context:
   min-p and η, then a Gumbel-max draw, with a loop stop. Two presets, chosen by measurement
   ([research/09](research/09-sampling.md), [results](results/2026-09-30_sampling/report.txt)):
 
-  | 64 held-out passages, step 3,250 | model NLL | repetition | diversity | stuck in a forced loop |
+  | 64 held-out passages, final checkpoint | model NLL | repetition | diversity | stuck in a forced loop |
   |---|---|---|---|---|
-  | human continuation | 3.48 | 0.007 | 0.90 | |
-  | **faithful**: top-p 0.95 | 3.37 | 0.006 | 0.92 | 31% |
-  | **creative**: temperature 1.5, top-nσ 2, DRY 0.8 | 3.33 | 0.005 | 0.94 | 0% |
-  | the old default: temperature 0.8, top-p 0.95, top-k 50 | 1.73 | 0.126 | 0.58 | 61% |
-  | η 0.002 (the published GPT-2 Small optimum) | 2.86 | 0.012 | 0.88 | 34% |
+  | human continuation | 3.20 | 0.007 | 0.90 | |
+  | **faithful**: top-p 0.98 | 3.23 | 0.006 | 0.92 | 31% |
+  | **creative**: temperature 1.5, top-nσ 2, DRY 0.8 | 3.23 | 0.001 | 0.95 | 2% |
+  | the old default: temperature 0.8, top-p 0.95, top-k 50 | 1.71 | 0.096 | 0.64 | 69% |
+  | η 0.002 (the published GPT-2 Small optimum) | 2.59 | 0.013 | 0.87 | 42% |
 - **Server:** `serve.py` serves every checkpoint under `checkpoints/<run>/step_N/`:
   - OpenAI-style `/v1/completions`, streamed as server-sent events with logprobs and the top alternatives; every
     sampler setting, or a preset
@@ -178,7 +178,7 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python torch==2
 | 2026-09-30 | Learning rate calibrated once at rung A (0.008), then transferred via Muon's RMS-matched updates. No per-rung sweeps | [experiments/a_lr_sweep.sh](experiments/a_lr_sweep.sh) |
 | 2026-09-30 | Inference and the playground run on the Mac (MPS) from the same model code, with PyTorch paths for every CUDA kernel. The training box's GPU stays with training | The user's call; the Mac path matches the box's CORE scores (Inference, above) |
 | 2026-09-30 | Hand-written Metal kernels for decoding on a Mac (the kernel policy's one extension, RECIPE.md §Kernels) | Decoding there is bound by GPU dispatches, which Triton can't help with on Apple GPUs: 300 -> 495 tokens/s |
-| 2026-09-30 | Sampling defaults: temperature 1 with top-p 0.95 (faithful); temperature 1.5, top-nσ 2 and DRY (creative). Not η 0.002 or min-p | Closest to human text on model NLL, repetition and diversity over 64 held-out passages ([research/09](research/09-sampling.md)); MAUVE still to run |
+| 2026-09-30 | Sampling defaults: temperature 1 with top-p 0.98 (faithful); temperature 1.5, top-nσ 2 and DRY (creative). Not η 0.002 or min-p | Closest to human text on model NLL, repetition and diversity over 64 held-out passages, on the final checkpoint ([research/09](research/09-sampling.md)); MAUVE still to run |
 
 ## Layout
 

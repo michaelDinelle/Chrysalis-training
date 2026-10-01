@@ -144,7 +144,7 @@ def test_packed_documents_stay_apart():
         print(f"ok  no leakage between packed documents ({name}): gradient into document A is exactly 0")
 
 
-OFF = dict(top_p=1.0)  # every filter off (the defaults have top-p 0.95)
+OFF = dict(top_p=1.0)  # every filter off (the defaults have top-p 0.98)
 
 
 def kept(logits, **kw):
