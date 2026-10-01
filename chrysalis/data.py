@@ -15,10 +15,12 @@ BOS = 0
 
 
 class Loader:
-    def __init__(self, root, weights, seq_len, rows, split="train", seed=0, device="cuda", switch=None):
+    def __init__(self, root, weights, seq_len, rows, split="train", seed=0, device="cuda", switch=None, bags=None):
         """weights: sampling weights by source. switch: (batch index, weights) to change the mix from that batch on
-        (the decay-phase curriculum). Tied to the batch count, not wall-clock, so prefetching and resume stay exact."""
-        self.switch = switch
+        (the decay-phase curriculum). bags: (batch index, s) for token superposition until that batch: each position
+        is a bag of s tokens, so a row reads s times as many. Both are tied to the batch count, not wall-clock, so
+        prefetching and resume stay exact."""
+        self.switch, self.bags = switch, bags
         self.names = list(dict.fromkeys([*weights, *(switch[1] if switch else {})]))
         self.p = self._probs(weights)
         self.p_after = self._probs(switch[1]) if switch else None
@@ -35,27 +37,49 @@ class Loader:
         return p / p.sum()
 
     def sample_rows(self):
-        out = np.empty((self.rows, self.seq_len + 1), dtype=np.int64)
+        bag = self.bags[1] if self.bags and self.count < self.bags[0] else 1
+        width = (self.seq_len + 1) * bag
+        out = np.empty((self.rows, width), dtype=np.int64)
         p = self.p_after if self.switch and self.count >= self.switch[0] else self.p
         self.count += 1
         for r, src in enumerate(self.rng.choice(len(self.names), size=self.rows, p=p)):
             shards = self.shards[self.names[src]]
             sizes = np.array([len(s) for s in shards], dtype=np.float64)
             s = shards[self.rng.choice(len(shards), p=sizes / sizes.sum())]
-            i = self.rng.integers(0, len(s) - self.seq_len - 1)
-            out[r] = s[i: i + self.seq_len + 1]
+            i = self.rng.integers(0, len(s) - width)
+            out[r] = s[i: i + width]
         return out
 
     def cpu_batch(self, rows=None):
         """Everything a step needs, as pinned CPU tensors (safe to build on a background thread)."""
         rows = self.sample_rows() if rows is None else rows
-        x, y = rows[:, :-1].reshape(-1), rows[:, 1:].reshape(-1)
-        n = x.size
-        starts = np.union1d(np.arange(0, n, self.seq_len), np.flatnonzero(x == BOS))
+        bag = rows.shape[1] // (self.seq_len + 1)
+        if bag > 1:
+            x, y, new_doc = self.bagged(rows, bag)
+        else:
+            x, y = rows[:, :-1].reshape(-1), rows[:, 1:].reshape(-1)
+            new_doc = x == BOS
+        n = x.shape[0]
+        starts = np.union1d(np.arange(0, n, self.seq_len), np.flatnonzero(new_doc))
         cu = np.append(starts, n)
         pos = np.arange(n) - np.repeat(starts, np.diff(cu))
         pin = lambda a: torch.from_numpy(np.ascontiguousarray(a)).pin_memory()
         return dict(x=pin(x), y=pin(y), cu32=pin(cu.astype(np.int32)), cu64=pin(cu), pos=pin(pos))
+
+    def bagged(self, rows, s):
+        """Token superposition (research/10): rows of (seq_len + 1) * s tokens as seq_len positions, each a bag of s
+        tokens that predicts the next bag. Bags stay inside documents: a bag holding a <|bos|> keeps only the tokens from
+        its last <|bos|> on (it starts a document), and a bag's targets stop at the next document's <|bos|>. -1 marks a
+        dropped slot. Returns (inputs [N, s], targets [N, s], positions that start a document [N])."""
+        b = rows.reshape(rows.shape[0], self.seq_len + 1, s)
+        bos = b == BOS
+        has = bos.any(2)
+        col = np.arange(s)
+        last = np.where(has, s - 1 - np.argmax(bos[..., ::-1], 2), 0)
+        first = np.where(has, np.argmax(bos, 2), s)
+        x = np.where(col >= last[..., None], b, -1)[:, :-1].reshape(-1, s)
+        y = np.where(col < first[..., None], b, -1)[:, 1:].reshape(-1, s)
+        return x, y, has[:, :-1].reshape(-1)
 
     def to_device(self, b):
         dev = self.device

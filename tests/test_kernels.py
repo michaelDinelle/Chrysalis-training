@@ -40,6 +40,29 @@ def test_linear_ce_numerics():
     print("ok  fused LM head + softcap + loss vs fp32 reference: " + ", ".join(f"{k} {v:.1e}" for k, v in errs.items()))
 
 
+def test_linear_ce_multilabel():
+    """[N, S] targets (token superposition): each row's loss is the mean CE of its labels, -1 empty, a row with none
+    zero; loss and both gradients match the fp32 reference."""
+    torch.manual_seed(0)
+    n, d, V, cap, S = 3000, 256, 65536, 15.0, 6
+    h = (torch.randn(n, d, device="cuda") * 2).bfloat16().requires_grad_()
+    w = (torch.randn(V, d, device="cuda") * 0.05).requires_grad_()
+    t = torch.randint(0, V, (n, S), device="cuda")
+    t[torch.rand(n, S, device="cuda") < 0.2] = -1  # empty slots
+    t[:7] = -1  # rows with no label at all
+    loss = linear_softcap_ce(h, w, t, cap, chunk=1024)
+    gh, gw = torch.autograd.grad(loss, (h, w))
+    h32, w32 = h.detach().float().requires_grad_(), w.detach().bfloat16().float().requires_grad_()
+    ref = reference(h32, w32, t, cap)
+    rh, rw = torch.autograd.grad(ref, (h32, w32))
+    errs = dict(loss=abs(loss.item() - ref.item()) / ref.item(), dh=rel(gh, rh), dw=rel(gw, rw))
+    assert all(e < 1e-2 for e in errs.values()), errs
+    assert gh[:7].abs().max() == 0, "rows without labels must get no gradient"
+    one = linear_softcap_ce(h.detach(), w.detach(), t[:, :1].clamp(min=0), cap)  # S = 1 equals the [N] path
+    assert abs(one.item() - linear_softcap_ce(h.detach(), w.detach(), t[:, 0].clamp(min=0), cap).item()) < 1e-6
+    print("ok  fused LM head + loss with 6 labels per row vs fp32 reference: " + ", ".join(f"{k} {v:.1e}" for k, v in errs.items()))
+
+
 def bench_linear_ce(n=16384, d=1024, V=65536, cap=15.0):
     h = torch.randn(n, d, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     w = torch.randn(V, d, device="cuda", requires_grad=True)
@@ -214,5 +237,6 @@ if __name__ == "__main__":
     test_grouped_gemm()
     bench_grouped_gemm()
     test_linear_ce_numerics()
+    test_linear_ce_multilabel()
     bench_linear_ce(d=512)
     bench_linear_ce(d=1024)

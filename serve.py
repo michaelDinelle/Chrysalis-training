@@ -40,7 +40,7 @@ def title(path, meta):
             continue
         n = math.prod(t["shape"])
         total += n
-        if name.startswith("blocks") and "engram.table" not in name:  # active non-embedding, as train.py counts it
+        if name.startswith("blocks") and not name.endswith(("engram.table", "mome.table")):  # active non-embedding, as train.py counts it
             active += n * (share if name.endswith(("w_gu", "w_down")) else 1)
     size = lambda n: f"{n / 1e9:.1f}B" if n >= 1e9 else f"{round(n / 1e6)}M"  # noqa: E731
     name = ARCH.get(meta.get("args", {}).get("arch"), "Model")

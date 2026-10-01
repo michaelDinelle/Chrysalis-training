@@ -33,9 +33,14 @@ def grouped_linear(x, w, offs):
 
 
 def linear_softcap_ce(h, weight, targets, cap):
-    """mean(cross_entropy(cap * tanh((h @ weight.T) / cap), targets)) in fp32."""
-    z = h.float() @ weight.float().T
-    return torch.nn.functional.cross_entropy(cap * torch.tanh(z / cap), targets.long())
+    """mean(cross_entropy(cap * tanh((h @ weight.T) / cap), targets)) in fp32. targets [N, S]: each row's loss is the mean
+    over its labels, -1 marks an empty slot, and a row with none counts as zero."""
+    z = cap * torch.tanh((h.float() @ weight.float().T) / cap)
+    if targets.dim() == 1:
+        return torch.nn.functional.cross_entropy(z, targets.long())
+    valid = targets >= 0
+    picked = (z.log_softmax(-1).gather(1, targets.long().clamp(min=0)) * valid).sum(1)
+    return (-picked / valid.sum(1).clamp(min=1)).mean()
 
 
 def quantile_balance(scores, bias, k, iters=4, stride=4):

@@ -5,12 +5,17 @@
 
 Shards are raw uint16 token ids; every document starts with <|bos|>, which is how the loader finds boundaries.
 Sources are commercial-safe only (research/07). Nemotron-CC v2.1 sources need HF access (gated, manual approval).
+Every document is decontaminated against the 22 CORE tasks first (dirty()), so benchmark gains can't be leaked answers.
 """
 import argparse
 import io
 import json
 import os
 import random
+import re
+import urllib.request
+import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -66,12 +71,82 @@ SOURCES = {
                   lambda r: r["content"]),
     "nemo_spec": ("nvidia/Nemotron-Pretraining-Specialized-v1.2", "Nemotron-Pretraining-", ".parquet", ["text"],
                   lambda r: r["text"]),  # CC-BY, ungated
+    # research/10: knowledge and reading data by format, and reasoning data (Apache or MIT generators only)
+    "finephrase_faq": ("HuggingFaceFW/finephrase", "faq/", ".parquet", ["rollout_results"], finephrase_text),
+    "finephrase_table": ("HuggingFaceFW/finephrase", "table/", ".parquet", ["rollout_results"], finephrase_text),
+    "finephrase_tutorial": ("HuggingFaceFW/finephrase", "tutorial/", ".parquet", ["rollout_results"], finephrase_text),
+    "nemo_fact": ("nvidia/Nemotron-Pretraining-Specialized-v1.2", "Nemotron-Pretraining-Fact-Seeking/", ".parquet",
+                  ["text"], lambda r: r["text"]),  # multiple-choice fact QA, CC-BY-4.0
+    "nemo_mc": ("nvidia/Nemotron-Pretraining-Specialized-v1.2", "Nemotron-Pretraining-Multiple-Choice/", ".parquet",
+                ["text"], lambda r: r["text"]),
+    "reason_math_qwen": ("IFM/Math-Reasoning", "math-thinking-qwen/", ".parquet", ["text"], lambda r: r["text"]),  # Apache-2.0
+    "reason_math_oss": ("IFM/Math-Reasoning", "math-thinking-oss/", ".parquet", ["text"], lambda r: r["text"]),
+    "reason_code": ("nvidia/OpenCodeReasoning", "split_0/", ".parquet", ["input", "output"],  # CC-BY-4.0, DeepSeek-R1
+                    lambda r: r["input"] + "\n\n" + r["output"]),
     # Nemotron-CC v2.1 (gated; NVIDIA Data Agreement: training OK, models ours, the data itself and our shards must
     # never be redistributed, so they stay on the training box). Needs `hf auth login` on the box.
     "nemo_hq": ("nvidia/Nemotron-CC-v2.1", "High-Quality/", ".parquet", ["text"], lambda r: r["text"]),
     "nemo_syn": ("nvidia/Nemotron-CC-v2.1", "High-Quality-Synthetic/", ".parquet", ["text"], lambda r: r["text"]),
     "nemo_dqa": ("nvidia/Nemotron-CC-v2.1", "High-Quality-DQA/", ".parquet", ["text"], lambda r: r["text"]),
 }
+
+
+BUNDLE_URL = "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip"  # as in eval/core.py
+WORD, N = re.compile(r"[a-z0-9]+"), 13  # decontamination: 13-grams of lowercased alphanumeric words
+
+
+def ngrams(text):
+    """64-bit hashes of every 13-word window of text (none if it has fewer than 13 words)."""
+    words = WORD.findall(text.lower())
+    n = len(words) - N + 1
+    if n <= 0:
+        return np.empty(0, np.uint64)
+    w = np.fromiter((zlib.crc32(x.encode()) for x in words), np.uint64, len(words))
+    h = np.zeros(n, np.uint64)
+    for j in range(N):  # polynomial hash; uint64 arithmetic wraps
+        h = h * np.uint64(1_000_003) + w[j:j + n]
+    return h
+
+
+def strings(x):
+    """Every string inside a JSON value."""
+    if isinstance(x, str):
+        yield x
+    elif isinstance(x, (list, dict)):
+        for v in x.values() if isinstance(x, dict) else x:
+            yield from strings(v)
+
+
+def eval_ngrams(max_rows=50):
+    """Sorted hashes of the 13-grams in every row of the 22 CORE tasks, all fields. A 13-gram found in more than
+    max_rows rows is prompt boilerplate (coqa's, dyck's and cs_algorithms' instructions), not content, and is left out
+    so it can't flag innocent documents. SQuAD and CoQA repeat a passage across at most ~20 questions."""
+    import yaml
+
+    bundle = f"{DATA}/eval_bundle"
+    if not os.path.exists(bundle):
+        urllib.request.urlretrieve(BUNDLE_URL, f"{DATA}/eval_bundle.zip")
+        with zipfile.ZipFile(f"{DATA}/eval_bundle.zip") as z:
+            z.extractall(DATA)
+    per_row = []
+    for uri in sorted({t["dataset_uri"] for t in yaml.safe_load(open(f"{bundle}/core.yaml"))["icl_tasks"]}):
+        for line in open(f"{bundle}/eval_data/{uri}"):
+            per_row.append(np.unique(np.concatenate([ngrams(t) for t in strings(json.loads(line))] or [np.empty(0, np.uint64)])))
+    h, rows = np.unique(np.concatenate(per_row), return_counts=True)
+    return h[rows <= max_rows]
+
+
+EVAL = None
+
+
+def dirty(text):
+    """True if text shares any 13-word sequence with a CORE task."""
+    global EVAL
+    if EVAL is None:
+        EVAL = eval_ngrams()
+    h = ngrams(text)
+    i = np.searchsorted(EVAL, h).clip(max=len(EVAL) - 1)
+    return bool((EVAL[i] == h).any())
 
 
 def files_of(name):
@@ -164,31 +239,42 @@ def tokenize(name, max_tokens, val_tokens=20_000_000):
     val_file, train_files = files_of(name)
     counts = {}
     for split, files, limit in (("val", [val_file], val_tokens), ("train", train_files, max_tokens)):
-        buf, n_buf, shard, total = [], 0, 0, 0
+        buf, n_buf, shard, total, removed = [], 0, 0, 0, 0
 
         def flush():
             nonlocal buf, n_buf, shard
             np.concatenate(buf).astype(np.uint16).tofile(f"{out}/{split}_{shard:03d}.bin")
             buf, n_buf, shard = [], 0, shard + 1
 
-        batch = []
-        for t in texts(name, files):
-            batch.append(t)
-            if len(batch) < 1024:
-                continue
+        def add(batch):
+            nonlocal n_buf, total
             ids = np.concatenate([np.asarray(e.ids, dtype=np.uint16) for e in tok.encode_batch_fast(batch)])  # <|bos|> doc
-            batch = []
             buf.append(ids)
             n_buf += len(ids)
             total += len(ids)
             if n_buf >= SHARD:
                 flush()
+
+        batch = []
+        for t in texts(name, files):
+            if dirty(t):
+                removed += 1
+                continue
+            batch.append(t)
+            if len(batch) < 1024:
+                continue
+            add(batch)
+            batch = []
             if total >= limit:
                 break
+        else:  # the source ran out: keep its last partial batch
+            if batch:
+                add(batch)
         if buf:
             flush()
-        counts[split] = total
-        print(f"{name} {split}: {total / 1e9:.3f}B tokens in {shard} shard(s)", flush=True)
+        counts[split], counts[f"{split}_decontaminated_docs"] = total, removed
+        print(f"{name} {split}: {total / 1e9:.3f}B tokens in {shard} shard(s), {removed} documents removed as CORE overlap",
+              flush=True)
     with open(f"{out}/meta.json", "w") as f:
         json.dump(counts, f)
 

@@ -59,6 +59,9 @@ class Config:
     moe_recompute: bool = False  # recompute the expert FFN in backward instead of storing it (memory for compute)
     moe_fp8: bool = True         # with --fp8, expert matmuls in FP8 too from 1024 wide (results/2026-09-30_moe_fp8)
     recompute: bool = False      # activation checkpointing per block: store block inputs, recompute the rest in backward
+    nitp: float = 0.0            # NITP auxiliary loss weight (arXiv 2605.24956, research/10); 0 = off
+    mome_rows: int = 0           # MoME memory rows per full-attention layer (arXiv 2609.15126); 0 = off
+    mome_slots: int = 6          # memory slots per row; the gate reads 2 per head
 
 
 RUNGS = {  # RECIPE.md size ladder: (d, layers, d_ff)
@@ -153,8 +156,33 @@ def rope(x, pos, frac, theta):
     return torch.cat([a * cos - b * sin, a * sin + b * cos, x[..., r:].float()], -1).to(x.dtype)
 
 
+class MoME(nn.Module):
+    """MoME (arXiv 2609.15126): a token-indexed memory, `slots` vectors per row (token id modulo the row count). A gate on
+    the hidden state picks 2 slots per head (sigmoid weights, normalized); their mix is added to that head's attention
+    values through a per-head gate 2*sigmoid(W h), which starts at 1."""
+
+    def __init__(self, c, heads, hd):
+        super().__init__()
+        self.rows, self.slots, self.heads = c.mome_rows, c.mome_slots, heads
+        self.table = nn.Parameter(torch.randn(self.rows, self.slots, hd) * 0.02)
+        self.gate = nn.Linear(c.d, heads * self.slots)
+        self.mix = nn.Linear(c.d, heads)
+        nn.init.zeros_(self.mix.weight)
+        nn.init.zeros_(self.mix.bias)
+
+    def forward(self, x, idx):
+        mem = self.table[idx.remainder(self.rows)]  # [N, slots, hd]
+        top, a = self.gate(x).view(-1, self.heads, self.slots).float().topk(2, dim=-1)  # [N, heads, 2]
+        w = torch.sigmoid(top)
+        w = w / w.sum(-1, keepdim=True)
+        picked = torch.gather(mem.unsqueeze(1).expand(-1, self.heads, -1, -1), 2,
+                              a.unsqueeze(-1).expand(-1, -1, -1, mem.shape[-1]))  # [N, heads, 2, hd]
+        return 2 * torch.sigmoid(self.mix(x).float()).unsqueeze(-1) * (w.unsqueeze(-1) * picked.float()).sum(2)
+
+
 class Attention(nn.Module):
-    """GQA over documents (varlen flash), QK-norm, partial RoPE, sigmoid output gate, softmax sink."""
+    """GQA over documents (varlen flash), QK-norm, partial RoPE, sigmoid output gate, softmax sink; MoME memory on the
+    values if configured."""
 
     def __init__(self, c):
         super().__init__()
@@ -164,10 +192,13 @@ class Attention(nn.Module):
         self.gate = nn.Linear(c.d, self.h * self.hd, bias=False) if c.attn_gate else None
         self.sink = nn.Parameter(torch.zeros(self.h)) if c.sink else None
         self.o = Proj(self.h * self.hd, c.d, zero=True)
+        self.mome = MoME(c, self.kvh, self.hd) if c.mome_rows else None
 
-    def forward(self, x, seq, cache=None):
+    def forward(self, x, seq, cache=None, idx=None):
         n = x.shape[0]
         q, k, v = self.qkv(x).view(n, -1, self.hd).split([self.h, self.kvh, self.kvh], dim=1)
+        if self.mome is not None and idx is not None and idx.dim() == 1:  # (bags of tokens skip the memory)
+            v = v + self.mome(x, idx).to(v.dtype)
         q = rope(self.qn(q), seq.pos, self.c.rope_frac, self.c.rope_theta)
         k = rope(self.kn(k), seq.pos, self.c.rope_frac, self.c.rope_theta)
         q, k = q.to(v.dtype), k.to(v.dtype)  # autocast leaves rms_norm outputs in fp32
@@ -303,7 +334,7 @@ class LinearAttention(nn.Module):
         self.gate = nn.Linear(c.d, self.h * self.hd, bias=False)
         self.o = Proj(self.h * self.hd, c.d, zero=True)
 
-    def forward(self, x, seq, cache=None):
+    def forward(self, x, seq, cache=None, idx=None):
         if cache is not None or not x.is_cuda:
             return self._recurrent(x, seq, cache)
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule
@@ -664,20 +695,21 @@ class Block(nn.Module):
         ec = mc = None
         if cache is not None:
             ec, mc = cache.setdefault("engram", {}), cache.setdefault("mix", {})
+        engram = self.engram is not None and idx.dim() == 1  # off for bags of tokens (token superposition)
         if not self.attnres:
-            if self.engram is not None:
+            if engram:
                 x = x + self.engram(x, idx, seq, ec)
-            x = x + self.mix(self.n1(x), seq, mc)
+            x = x + self.mix(self.n1(x), seq, mc, idx)
             return x + self.mlp(self.n2(x))
         # Both AttnRes calls attend over the completed sources: one K7 pass for the two queries, then each folds in
         # its own partial sum (the block's running sum before the mixer, and after it).
         qs = torch.stack([self.res1.q(), self.res2.q()])
         o, lse = depth_attn(sources, qs)
         h = o[0] if x is None else merge(o[0], lse[0], x, qs[0])
-        if self.engram is not None:
+        if engram:
             y = self.engram(h, idx, seq, ec)
             h, x = h + y, y if x is None else x + y
-        a = self.mix(self.n1(h), seq, mc)
+        a = self.mix(self.n1(h), seq, mc, idx)
         x = a if x is None else x + a
         return x + self.mlp(self.n2(merge(o[1], lse[1], x, qs[1])))
 
@@ -710,14 +742,27 @@ class Model(nn.Module):
         self.head = nn.Linear(c.d, c.vocab, bias=False)
         nn.init.zeros_(self.head.weight)
         self.moes = [b.mlp for b in self.blocks if isinstance(b.mlp, MoE)]
+        # NITP: from the final hidden state at t, predict the residual stream after the first ~20% of layers at t+1
+        # (the paper's best target depth), by cosine, against a stop-gradient target. Training only.
+        self.nitp_at = max(1, round(0.2 * c.layers)) if c.nitp else 0
+        self.nitp = nn.Sequential(nn.Linear(c.d, c.d, bias=False), nn.SiLU(), nn.Linear(c.d, c.d, bias=False)) if c.nitp else None
 
     def forward(self, idx, seq, targets=None):
+        """Loss if targets are given, else logits. idx [N] tokens, or [N, s] bags of tokens (token superposition: each
+        position's input is the mean embedding of its bag's tokens, -1 marking an empty slot). targets [N] or [N, s]."""
         h = self.trunk(idx, seq)
-        if targets is not None:  # fused LM head + loss: never materializes the [N, vocab] logits
-            if not h.is_cuda:
-                return softcap_ce_reference(h, self.head.weight, targets, self.c.softcap)
-            return linear_softcap_ce(h.to(torch.bfloat16), self.head.weight, targets, self.c.softcap)
-        return self.logits(h)
+        if targets is None:
+            return self.logits(h)
+        if not h.is_cuda:
+            loss = softcap_ce_reference(h, self.head.weight, targets, self.c.softcap)
+        else:  # fused LM head + loss: never materializes the [N, vocab] logits
+            loss = linear_softcap_ce(h.to(torch.bfloat16), self.head.weight, targets, self.c.softcap)
+        if self.nitp is not None and self.training:
+            z, self._nitp_target = self._nitp_target.float(), None
+            cos = F.cosine_similarity(self.nitp(h[:-1]).float(), z[1:], dim=-1)
+            same = seq.pos[1:] != 0  # the next position continues this document
+            loss = loss + self.c.nitp * ((1 - cos) * same).sum() / same.sum().clamp(min=1)
+        return loss
 
     @torch.no_grad()
     def step(self, idx, cache):
@@ -754,12 +799,19 @@ class Model(nn.Module):
         if not torch.compiler.is_compiling():  # eager, before the compiled blocks: refresh bf16 expert weights after an
             for m in self.moes:  # optimizer step. (A compiled decoding step skips it: the eager prompt pass synced them.)
                 m.sync()
-        x = self.embed(idx)
+        if idx.dim() == 2:  # bags of tokens: the mean of each bag's embeddings
+            m = (idx >= 0).unsqueeze(-1)
+            x = (self.embed(idx.clamp(min=0)) * m).sum(1) / m.sum(1).clamp(min=1)
+        else:
+            x = self.embed(idx)
+        nitp = self.nitp is not None and self.training
         ck = self.c.recompute and self.training and torch.is_grad_enabled()
         run = (lambda b, *a: torch.utils.checkpoint.checkpoint(b, *a, use_reentrant=False)) if ck else (lambda b, *a: b(*a))
         if self.final_res is None:
             for i, b in enumerate(self.blocks):
                 x = run(b, x, seq, idx, *(() if cache is None else (None, cache.blocks[i])))
+                if nitp and i + 1 == self.nitp_at:
+                    self._nitp_target = x.detach()
         else:  # Block AttnRes: sources = [embedding, completed block sums...], x = the current block's partial sum
             dt = torch.bfloat16 if self.c.attnres_bf16 else torch.float32  # one cast per source, not per use
             sources, x = [x.to(dt)], None
@@ -767,6 +819,8 @@ class Model(nn.Module):
                 if i > 0 and i % self.per_block == 0:
                     sources, x = sources + [x.to(dt)], None
                 x = run(b, x, seq, idx, sources, *(() if cache is None else (cache.blocks[i],)))
+                if nitp and i + 1 == self.nitp_at:  # the residual stream so far: embedding plus every layer's output
+                    self._nitp_target = (sum(t.float() for t in sources) + x.float()).detach()
             q = self.final_res.q()
             o, lse = depth_attn(sources, q[None])
             x = merge(o[0], lse[0], x, q)
@@ -778,7 +832,7 @@ def matmul_params(model, blocks_only=False):
     top-k share that each token actually runs. blocks_only drops the LM head (the ladder's non-embedding count)."""
     total = 0
     for n, p in model.named_parameters():
-        if n.startswith("embed") or "engram.table" in n or (blocks_only and not n.startswith("blocks")):
+        if n.startswith("embed") or n.endswith(("engram.table", "mome.table")) or (blocks_only and not n.startswith("blocks")):
             continue
         share = model.c.moe_topk / model.c.moe_experts if n.split(".")[-1] in ("w_gu", "w_down") else 1
         total += p.numel() * share

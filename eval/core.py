@@ -36,6 +36,11 @@ from chrysalis.model import Config, Model, Seq  # noqa: E402
 DEVICE = device()  # CUDA on the GPU box; on a Mac the model's PyTorch paths on MPS (same scores, slower)
 
 BUNDLE_URL = "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip"
+# Capability slices of CORE (research/10): what a change does to knowledge, reading and reasoning, not only the average
+SLICES = {"knowledge": ["jeopardy", "bigbench_qa_wikidata", "arc_easy", "arc_challenge", "openbook_qa"],
+          "reading": ["squad", "coqa", "boolq"],
+          "reasoning": ["bigbench_cs_algorithms", "bigbench_operators", "bigbench_dyck_languages", "agi_eval_lsat_ar",
+                        "commonsense_qa"]}
 MAX_LEN = 4096  # the training context; longer prompts keep their last MAX_LEN tokens (1024 for GPT-2)
 
 MC = """
@@ -208,7 +213,12 @@ def core(model, tok, max_len, bundle, max_per_task, budget, only=()):
         print(f"{t['label']:<35} acc {acc:.4f}  centered {centered[t['label']]:+.4f}  answer loss {answer[t['label']]:.4f}"
               f"  ({time.time() - t0:.0f}s)", flush=True)
     scores = dict(core=sum(centered.values()) / len(centered), answer_loss=sum(answer.values()) / len(answer),
-                  results=results, centered=centered, answer=answer)
+                  results=results, centered=centered, answer=answer, slices={})
+    for name, labels in SLICES.items():
+        if all(t in centered for t in labels):
+            c, a = (sum(d[t] for t in labels) / len(labels) for d in (centered, answer))
+            scores["slices"][name] = dict(centered=c, answer_loss=a)
+            print(f"SLICE {name} {c:.4f} answer loss {a:.4f}")
     print(f"CORE {scores['core']:.4f}")
     print(f"ANSWER_LOSS {scores['answer_loss']:.4f}", flush=True)
     return scores
@@ -232,7 +242,10 @@ def record(run, meta, scores, per_task, started):
     `time` bracket the evaluation, so the dashboard can tell its GPU sharing apart from a real throughput problem."""
     rec = dict(step=meta["step"], tokens=meta["tokens_seen"], started=round(started, 2), time=round(time.time(), 2),
                examples_per_task=per_task,
-               bench={"CORE": scores["core"], "CORE answer loss": scores["answer_loss"]}, tasks=scores["centered"])
+               bench={"CORE": scores["core"], "CORE answer loss": scores["answer_loss"],
+                      **{k: v for n, sl in scores["slices"].items() for k, v in ((n, sl["centered"]),
+                                                                                (f"{n} answer loss", sl["answer_loss"]))}},
+               tasks=scores["centered"], answers=scores["answer"])
     with open(os.path.join(run, "evals.jsonl"), "a") as f:
         f.write(json.dumps(rec) + "\n")
 

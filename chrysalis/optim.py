@@ -82,12 +82,12 @@ def build(model, lr, weight_decay=0.1, betas=(0.9, 0.95)):
     for name, p in model.named_parameters():
         if id(p) in muon_ids:
             continue
-        if name.endswith("engram.table"):
+        if name.endswith(("engram.table", "mome.table")):
             tables.append(p)
         else:
             (no_decay if p.ndim < 2 and not name.endswith(".w") else decay).append(p)
     groups = [dict(params=decay, weight_decay=weight_decay, lr_max=lr), dict(params=no_decay, weight_decay=0.0, lr_max=lr)]
-    if tables:  # Engram memory: Adam at 5x LR, no weight decay (DeepSeek V4.1; research/02)
+    if tables:  # Engram and MoME memory: Adam at 5x LR, no weight decay (DeepSeek V4.1; research/02)
         groups.append(dict(params=tables, weight_decay=0.0, lr_max=5 * lr))
     adamw = torch.optim.AdamW(groups, lr=lr, betas=betas, eps=1e-10, fused=True)
     for g in adamw.param_groups:

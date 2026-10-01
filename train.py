@@ -8,6 +8,10 @@
   python train.py --out runs/a-chrysalis --steps 12000                    # extend it to 12,000 steps
   python train.py --out runs/a-chrysalis --steps 12000 --keep-decay       # extend, keeping the decay done so far
 
+  python train.py ... --tst-frac 0.3 --tst-bag 6                         # token superposition for the first 30%
+  python train.py ... --grow-at 0.5                                       # depth growth: core doubled at 50%
+  python train.py --out runs/b-arm --init-from runs/b/ckpt/pre_decay ...  # a new run from another run's state
+
 Resumes automatically from OUT/ckpt/LATEST, with the arguments the run was trained with (flags given now override
 only the bookkeeping and the extension's own: --steps/--tokens, --keep-decay, --max-steps, cadences). Extending a run
 still in its stable phase moves its decay to the new end. Extending a run that already began its decay archives it as
@@ -19,6 +23,7 @@ On the GPU box, rental/launch.sh runs this in the background with the CORE score
 """
 import argparse
 import copy
+import dataclasses
 import json
 import math
 import os
@@ -71,6 +76,14 @@ ap.add_argument("--keep", type=int, default=3, help="checkpoints kept")
 ap.add_argument("--log-every", type=int, default=10)
 ap.add_argument("--seed", type=int, default=0)
 ap.add_argument("--max-steps", type=int, default=0, help="stop after this many steps this session (schedule still spans --tokens)")
+ap.add_argument("--tst-frac", type=float, default=0.0, help="token superposition (arXiv 2605.06546) for this share of the "
+                "steps: each position is the mean embedding of a bag of --tst-bag tokens and predicts the next bag")
+ap.add_argument("--tst-bag", type=int, default=6)
+ap.add_argument("--grow-at", type=float, default=0.0, help="depth growth (arXiv 2609.19107): train with the core (every layer "
+                "group after the first) at half length, then at this share of the steps append a copy of it, weights and "
+                "optimizer state. --rung/--set give the final model")
+ap.add_argument("--init-from", default="", help="start a new run from this checkpoint directory (weights, optimizer, data "
+                "position and step), with this run's own arguments: e.g. a decay-phase variant of another run")
 args = ap.parse_args()
 given = {a.dest for a in ap._actions for o in a.option_strings for x in sys.argv[1:] if x == o or x.startswith(o + "=")}
 saved = saved_args(args.out)
@@ -89,25 +102,44 @@ if saved:  # resuming: the run's own settings. Only bookkeeping and the extensio
 torch.manual_seed(args.seed)
 torch.backends.cuda.matmul.allow_tf32 = True
 os.makedirs(args.out, exist_ok=True)
-cfg = make_config(args.rung, args.arch, args.set)
-model = Model(cfg).cuda()
-non_embed = matmul_params(model, blocks_only=True)  # active: routed experts count for their top-k share
+final_cfg = cfg = make_config(args.rung, args.arch, args.set)
+if args.grow_at:  # before growth: the first layer group, then the core at half length
+    g, core = cfg.attn_every, cfg.layers - cfg.attn_every
+    if core <= 0 or core % (2 * g):
+        raise SystemExit(f"--grow-at: the core ({core} layers after the first group) must be a whole even number of "
+                         f"{g}-layer groups, so its copy keeps the layer pattern")
+    per_block = max(1, cfg.layers // cfg.attnres_blocks)  # AttnRes block size, kept across growth
+    cfg = dataclasses.replace(cfg, layers=g + core // 2, attnres_blocks=max(1, (g + core // 2) // per_block))
+with torch.device("meta"):  # the token budget follows the final model
+    non_embed = matmul_params(Model(final_cfg), blocks_only=True)  # active: routed experts count for their top-k share
 steps = args.steps or int(args.tokens or 20 * non_embed) // args.batch_tokens
 tokens = steps * args.batch_tokens
 rows = args.micro_tokens // args.seq_len
 accum = args.batch_tokens // args.micro_tokens
-fpt = flops_per_token(model, args.seq_len)
-muon, adamw = build(model, args.lr, args.wd)  # before to_fp8, which keeps the same Parameters
+tst_step, grow_step = int(args.tst_frac * steps), int(args.grow_at * steps) if args.grow_at else -1
+
+
+def make(c):
+    """The model at config c with its optimizers (built before to_fp8, which keeps the same Parameters)."""
+    m = Model(c).cuda()
+    mu, ad = build(m, args.lr, args.wd)
+    if not args.no_fp8:
+        to_fp8(m)
+    return m, mu, ad
+
+
+model, muon, adamw = make(cfg)
 opts = (muon, adamw)
-if not args.no_fp8:
-    to_fp8(model)
+fpt = flops_per_token(model, args.seq_len)
 
 parse = lambda m: {k: float(v) for k, v in (kv.split("=") for kv in m.split(",") if kv)}
 mix, decay_mix = parse(args.mix), parse(args.decay_mix) or parse(args.mix)
 decay_start = steps * (1 - args.decay_frac)  # where the learning rate starts to decay (a float when stretched)
 ckpt = Checkpointer(args.out, keep=args.keep)
 latest = ckpt.latest()
-if not latest and os.path.exists(f"{args.out}/log.jsonl") and os.path.getsize(f"{args.out}/log.jsonl"):
+if not latest and args.init_from:  # a new run from another run's state
+    latest = args.init_from
+elif not latest and os.path.exists(f"{args.out}/log.jsonl") and os.path.getsize(f"{args.out}/log.jsonl"):
     raise SystemExit(f"{args.out} already has a training log but no checkpoint to resume (a finished or archived run whose "
                      f"checkpoints are elsewhere): start a new run in a new --out, or put its checkpoint back in ckpt/")
 if latest:  # how this session continues the run: the same schedule, a longer one, or a longer one from before the decay
@@ -133,11 +165,17 @@ if latest:  # how this session continues the run: the same schedule, a longer on
         branch(args.out, str(old))
         latest = ckpt.latest()
 decay_step = int(decay_start)  # the data mix switches at this step (the learning rate turns down from decay_start)
-loader = Loader(args.data, mix, args.seq_len, rows, "train", args.seed, switch=(decay_step * accum, decay_mix))
+loader = Loader(args.data, mix, args.seq_len, rows, "train", args.seed, switch=(decay_step * accum, decay_mix),
+                bags=(tst_step * accum, args.tst_bag) if tst_step else None)
 val = {n: Loader(args.data, {n: 1}, args.seq_len, rows, "val").fixed_batches(args.eval_batches) for n in loader.names}
 ema = copy.deepcopy(model) if args.ema else None
 start_step, tokens_seen = 0, 0
 if latest:  # resume: weights, optimizer moments, loader position, RNG states
+    if json.load(open(os.path.join(latest, "meta.json")))["config"]["layers"] != cfg.layers:  # saved after growth
+        assert ema is None, "--ema with --grow-at is not supported"
+        cfg = final_cfg
+        model, muon, adamw = make(cfg)
+        opts, fpt = (muon, adamw), flops_per_token(model, args.seq_len)
     meta = ckpt.load(latest, model, muon, adamw, ema)
     if meta.get("fresh_optimizer") and not args.rewarm:
         raise SystemExit("resume: this checkpoint has weights but no optimizer state; pass --rewarm N so the learning "
@@ -151,6 +189,36 @@ if not args.no_compile:  # after loading: compiled wrappers prefix parameter nam
     if ema is not None:
         compile_blocks(ema)
 log = open(f"{args.out}/log.jsonl", "a")
+
+
+def grow():
+    """Depth growth: a model at the final depth whose core is the trained core followed by a copy of it (untied), the
+    first group kept, every weight, MoE balancing state and optimizer moment copied from its source layer."""
+    global cfg, model, muon, adamw, opts, moes, fpt
+    plain = lambda n: n.replace("._orig_mod", "")  # noqa: E731  (compiled blocks prefix their names)
+    core = cfg.layers - cfg.attn_every  # before growth
+
+    def source(name):  # the layer a parameter of the grown model copies
+        parts = name.split(".")
+        if parts[0] == "blocks" and int(parts[1]) >= cfg.attn_every + core:
+            parts[1] = str(int(parts[1]) - core)
+        return ".".join(parts)
+
+    old = {plain(k): v for k, v in model.state_dict().items()}
+    old_p = {plain(n): p for n, p in model.named_parameters()}
+    new, mu, ad = make(final_cfg)
+    new.load_state_dict({k: old[source(k)] for k in new.state_dict()})
+    for n, p in new.named_parameters():
+        q = old_p[source(n)]
+        for o_old, o_new in ((muon, mu), (adamw, ad)):
+            if q in o_old.state:
+                o_new.state[p] = {k: v.clone() if torch.is_tensor(v) else v for k, v in o_old.state[q].items()}
+    del model, old, old_p
+    torch.cuda.empty_cache()
+    cfg, model, muon, adamw = final_cfg, new, mu, ad
+    opts, moes, fpt = (muon, adamw), [m for m in model.modules() if isinstance(m, MoE)], flops_per_token(model, args.seq_len)
+    if not args.no_compile:
+        compile_blocks(model)
 
 stop = {"signal": None}
 for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGUSR1):
@@ -184,12 +252,18 @@ def save(step, blocking=False, pin=None):
                                              steps=steps, decay_start=decay_start), ema=ema, blocking=blocking, pin=pin)
 
 
-emit(event="resume" if start_step else "start", step=start_step, rung=args.rung, arch=args.arch,
+emit(event="resume" if start_step and not (args.init_from and not saved) else "start", step=start_step, rung=args.rung, arch=args.arch,
      params=sum(p.numel() for p in model.parameters()), active_non_embed=non_embed, tokens=tokens, steps=steps,
      accum=accum, flops_per_token=fpt, decay_start=decay_start, config=vars(cfg), args=vars(args))
-t0, tok_window, skipped = time.time(), 0, 0
+t0, tok_window, pos_window, skipped = time.time(), 0, 0, 0
 step = start_step
 for step in range(start_step, steps):
+    if step == grow_step and cfg.layers != final_cfg.layers:
+        assert ema is None, "--ema with --grow-at is not supported"
+        grow()
+        emit(event="grow", step=step, layers=cfg.layers, params=sum(p.numel() for p in model.parameters()), flops_per_token=fpt)
+    if step == tst_step and step > 0:  # the loader turns bags off at this step's first batch
+        emit(event="tst_end", step=step)
     frac = wsd(step, steps, args.warmup, args.decay_frac, decay_start)
     if args.rewarm and start_step:
         frac *= min(1.0, (step - start_step + 1) / args.rewarm)
@@ -222,21 +296,24 @@ for step in range(start_step, steps):
                 torch._foreach_copy_(list(ema.parameters()), list(model.parameters()))
             else:
                 torch._foreach_lerp_(list(ema.parameters()), list(model.parameters()), 1 - args.ema)
-    tokens_seen += args.batch_tokens
-    tok_window += args.batch_tokens
+    raw = args.batch_tokens * (args.tst_bag if step < tst_step else 1)  # a bag position reads tst_bag tokens
+    tokens_seen += raw
+    tok_window += raw
+    pos_window += args.batch_tokens
     last = step == steps - 1 or bool(args.max_steps and step + 1 - start_step >= args.max_steps)
     if step % args.log_every == 0 or last:
         torch.cuda.synchronize()
         dt = time.time() - t0
         tps = tok_window / dt
         loss_v = total.item()
-        emit(step=step, loss=loss_v, lr=frac * args.lr, gnorm=gnorm.item(), tok_s=round(tps), mfu=round(fpt * tps / PEAK_BF16, 3),
+        emit(step=step, loss=loss_v, lr=frac * args.lr, gnorm=gnorm.item(), tok_s=round(tps),
+             mfu=round(fpt * pos_window / dt / PEAK_BF16, 3),
              mem_gb=round(torch.cuda.max_memory_allocated() / 1e9, 1), moe_max_load=round(moe_imbalance.item(), 2),
              tokens_seen=tokens_seen, skipped=skipped)
         if not math.isfinite(loss_v):
             save(step + 1, blocking=True)
             raise SystemExit("non-finite loss")
-        t0, tok_window = time.time(), 0
+        t0, tok_window, pos_window = time.time(), 0, 0
     if step % args.eval_every == 0 or last:
         emit(step=step, val=evaluate(model), **({"val_ema": evaluate(ema)} if ema is not None else {}))
     if stop["signal"] is not None:  # preemption: save synchronously and exit cleanly

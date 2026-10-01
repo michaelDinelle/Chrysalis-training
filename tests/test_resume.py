@@ -10,8 +10,12 @@
 - Keeping the decay: a run extended in the middle of its decay with --keep-decay goes on along the same decay curve
   stretched to the new end, without a jump in the learning rate, and a plain resume keeps that schedule.
 - Preemption: SIGTERM checkpoints synchronously and exits cleanly.
+- Training procedures (research/10): a run with token superposition and depth growth logs both, grows 8 -> 12 layers,
+  and resumes bitwise from inside the bag phase and from just before the growth; --init-from starts a new run from
+  another run's state with its own decay mix.
 """
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -37,7 +41,7 @@ def run(out, *extra, common=True, ok=True):
 def main():
     shutil.rmtree(TMP, ignore_errors=True)
     try:
-        for check in (exact_resume, settings, extension, keep_decay, preemption):
+        for check in (exact_resume, settings, extension, keep_decay, preemption, procedures):
             check()
             shutil.rmtree(TMP, ignore_errors=True)  # each check's runs go once it passes: even tiny runs' checkpoints
     finally:  # take gigabytes
@@ -151,6 +155,32 @@ def preemption():
     pre = [e for e in events if e.get("event") == "preempted"]
     assert pre and open(f"{c}/ckpt/LATEST").read() == f"step_{pre[0]['step']:07d}", pre
     print(f"ok  preemption: SIGTERM -> checkpoint at step {pre[0]['step']} and clean exit")
+
+
+def procedures():
+    flags = ["--set", "layers=12", "--steps", "16", "--decay-frac", "0.25", "--tst-frac", "0.25", "--tst-bag", "4",
+             "--grow-at", "0.5", "--save-every", "2", "--keep", "20"]
+    a = f"{TMP}/p"
+    la = run(a, *flags)
+    events = [(e["event"], e["step"]) for e in map(json.loads, open(f"{a}/log.jsonl")) if "event" in e]
+    assert events == [("start", 0), ("tst_end", 4), ("grow", 8), ("decay_mix", 12), ("done", 16)], events
+    layers = {k: json.load(open(f"{a}/ckpt/step_{k:07d}/meta.json"))["config"]["layers"] for k in (8, 10)}
+    assert layers == {8: 8, 10: 12}, layers
+    assert all(math.isfinite(la[k]) for k in la), la
+    for k in (2, 8):  # inside the bag phase; the step that grows
+        b = f"{TMP}/q{k}"
+        os.makedirs(f"{b}/ckpt")
+        shutil.copytree(f"{a}/ckpt/step_{k:07d}", f"{b}/ckpt/step_{k:07d}")
+        open(f"{b}/ckpt/LATEST", "w").write(f"step_{k:07d}")
+        lb = run(b, *flags, "--max-steps", "2")
+        assert lb[k] == la[k], (k, la[k], lb[k])
+    c = f"{TMP}/r"  # a decay-phase variant of run a, from its state at the decay
+    lc = run(c, *flags, "--init-from", f"{a}/ckpt/step_0000012", "--decay-mix", "math=1")
+    ev = [e for e in map(json.loads, open(f"{c}/log.jsonl")) if "event" in e]
+    assert [(e["event"], e["step"]) for e in ev] == [("start", 12), ("decay_mix", 12), ("done", 16)], ev
+    assert ev[1]["mix"] == {"math": 1.0} and sorted(lc) == [12, 13, 14, 15], (ev, sorted(lc))
+    print(f"ok  token superposition and depth growth: events logged, 8 -> 12 layers (loss {la[7]:.3f} -> {la[8]:.3f} "
+          f"across the growth), bitwise resume inside the bag phase and at the growth step; --init-from ok")
 
 
 if __name__ == "__main__":

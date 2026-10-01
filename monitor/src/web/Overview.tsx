@@ -28,6 +28,14 @@ const BENCH: Record<string, { sub: (examples: number) => string; hint: string; y
     hint: "DCLM's 22-task suite, scored as nanochat scores it; 0 = chance, 1 = perfect; higher is better" },
   "CORE answer loss": { sub: () => "lower is better", y: "nats per token",
     hint: "loss on the correct answers of the same 22 tasks; moves smoothly even while accuracy is near chance" },
+  ...Object.fromEntries(Object.entries({
+    knowledge: "jeopardy, wikidata QA, ARC easy and challenge, OpenBookQA",
+    reading: "SQuAD, CoQA, BoolQ",
+    reasoning: "CS algorithms, operators, Dyck languages, LSAT-AR, CommonsenseQA",
+  }).flatMap(([n, tasks]) => [
+    [n, { sub: () => tasks, y: "centered accuracy", hint: `mean centered accuracy of the ${n} tasks in CORE` }],
+    [`${n} answer loss`, { sub: () => "lower is better", y: "nats per token", hint: `loss on the correct answers of the ${n} tasks` }],
+  ])),
 };
 
 export function Overview({ state, colors, view, setView, theme }: {

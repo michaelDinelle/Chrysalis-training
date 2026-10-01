@@ -130,7 +130,42 @@ def test_loader(root="/root/data"):
     print(f"ok  loader: {len(cu) - 1} segments in {x.numel()} tokens, max segment {seq.max_len}")
 
 
+def test_bags():
+    """Token superposition batches: bags of s tokens stay inside documents (inputs from a bag's last <|bos|> on, targets
+    up to the next bag's first <|bos|>), segments start at row starts and at bags that hold a <|bos|>."""
+    ld = Loader.__new__(Loader)
+    ld.seq_len = 4
+    s, row = 3, np.array([5, 6, 7, 0, 8, 9, 1, 2, 3, 4, 0, 11, 12, 13, 14])  # (seq_len + 1) * s tokens, <|bos|> = 0
+    x, y, new = ld.bagged(row[None], s)
+    assert (x == [[5, 6, 7], [0, 8, 9], [1, 2, 3], [-1, 0, 11]]).all(), x
+    assert (y == [[-1, -1, -1], [1, 2, 3], [4, -1, -1], [12, 13, 14]]).all(), y
+    assert new.tolist() == [False, True, False, True]
+    b = ld.cpu_batch(row[None])
+    assert b["cu64"].tolist() == [0, 1, 3, 4] and b["pos"].tolist() == [0, 0, 1, 0]
+    print("ok  token-superposition bags stay inside documents")
+
+
+def test_decontamination():
+    """prep.data.dirty: a SQuAD passage and a re-cased, re-punctuated copy of it are caught inside a longer document;
+    coqa's instruction (in every coqa row) and ordinary text are not."""
+    import json
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "prep"))
+    from data import DATA, dirty
+
+    rows = [json.loads(line) for line in open(f"{DATA}/eval_bundle/eval_data/reading_comprehension/squad.jsonl")]
+    passage = rows[0]["context"].split("Context:", 1)[-1].split("\nQuestion:", 1)[0].strip()
+    filler = "The weather in the valley was mild for most of the year, and the farmers planted early. " * 5
+    assert dirty(filler + passage + filler)
+    assert dirty(filler + passage.upper().replace(",", " ;") + filler)
+    coqa = json.loads(open(f"{DATA}/eval_bundle/eval_data/reading_comprehension/coqa.jsonl").readline())["context"]
+    assert not dirty(coqa.split("\n")[0] + " " + filler), coqa.split("\n")[0]
+    assert not dirty(filler)
+    print("ok  decontamination: a CORE passage is caught (re-cased too); coqa's instruction and plain text are not")
+
+
 if __name__ == "__main__":
+    test_bags()
+    test_decontamination()
     test_moe_matches_naive()
     test_quantile_balancing()
     test_orthogonalize()

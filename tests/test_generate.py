@@ -18,7 +18,7 @@ TOK = os.path.join(ROOT, "tokenizer/tokenizer.json")
 CONFIGS = {  # every mixer and residual the stack has, tiny
     "chrysalis (gdn, attention, AttnRes, Engram, MoE)": dict(residual="attnres", attnres_blocks=2, engram_rows=101,
                                                              engram_layers=(1, 2), moe_experts=4, moe_topk=2, d_ff=96),
-    "kda": dict(linear="kda"),
+    "kda, MoME memory": dict(linear="kda", mome_rows=97, mome_slots=4),
     "plain transformer": dict(attn_every=1, attn_gate=False, sink=False, gated_norm=False),
 }
 
