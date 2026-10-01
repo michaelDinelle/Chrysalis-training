@@ -73,7 +73,8 @@ function Header({ state, toggleTheme }: { state: State | null; toggleTheme: () =
     <header>
       <div className="brand">Chrysalis <span className="muted">pretraining</span></div>
       <div className="hstat">
-        <Stat label="gpu cost" value={state ? `$${state.runs.reduce((x, r) => x + r.cost, 0).toFixed(2)}` : "—"} />
+        {state?.box && <Stat label="this box so far" value={`$${state.box.cost.toFixed(2)}`} />}
+        <Stat label="training cost" value={state ? `$${state.runs.reduce((x, r) => x + r.cost, 0).toFixed(2)}` : "—"} />
         <Stat label={zone ?? "local"} value={now.toLocaleTimeString([], { hour12: false })} />
         <Stat label="utc" value={now.toISOString().slice(11, 19)} />
         <button className="theme" onClick={toggleTheme} aria-label="toggle light and dark theme">◐</button>

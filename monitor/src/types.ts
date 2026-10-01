@@ -99,6 +99,7 @@ export interface State {
   now: number;
   gpu: string;
   price: number;
+  box: { since: number; cost: number } | null; // the machine since it was rented (runs/box.json)
   runs: Run[];
   notices: Notice[];
   telemetry: GpuSample[];

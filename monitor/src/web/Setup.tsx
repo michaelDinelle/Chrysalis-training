@@ -83,7 +83,7 @@ export function HowItWorks({ price }: { price: number }) {
         <li>Notices: trainer events, benchmark results, loss spikes (above the median + 6 MADs of the previous 20 windows),
           slowdowns (two or more windows under 80% of the rate before, not counting benchmark scoring), and notes written
           to <code>runs/&lt;run&gt;/notices.jsonl</code>.</li>
-        <li>GPU telemetry from nvidia-smi every 10 seconds. Cost is GPU time × ${price} an hour. Times are in your time zone.</li>
+        <li>GPU telemetry from nvidia-smi every 10 seconds. Training cost is each run's GPU time at the hourly rate of the machine it trained on (this one: ${price}); "this box so far" is every hour since the machine was rented, idle or not. Times are in your time zone.</li>
         <li>Layout after Xiaomi's public MiMo-V2.6 RL dashboard (mimo.xiaomi.com/rl).</li>
       </ul>
     </details>

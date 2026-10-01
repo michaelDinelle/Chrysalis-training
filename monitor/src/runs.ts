@@ -295,8 +295,13 @@ export class Run {
     return { sources, step, steps, decayStart, batch };
   }
 
-  data(alive: Set<string>, price: number, now = Date.now() / 1000): RunData {
-    const h = this.head(), tr = this.train(), va = this.val();
+  /** The hourly rate of the machine this run trained on, if not this box's: runs/<name>/price (e.g. moved here). */
+  private rate(): number | null {
+    try { return Number(readFileSync(join(this.dir, "price"), "utf8")) || null; } catch { return null; }
+  }
+
+  data(alive: Set<string>, boxPrice: number, now = Date.now() / 1000): RunData {
+    const h = this.head(), tr = this.train(), va = this.val(), price = this.rate() ?? boxPrice;
     const current = this.sessions().at(-1)?.i ?? -1; // a "done" before the latest resume ended an earlier session
     const done = this.records.some((r, i) => r.event === "done" && i > current);
     const last = Math.max(0, ...this.records.map((_, i) => this.t(i) ?? 0));
@@ -368,7 +373,11 @@ export class Board {
     this.scan();
     const alive = aliveRuns(this.root), now = Date.now() / 1000;
     const active = (r: RunData) => (r.status === "running" || r.status === "stalled" ? 0 : 1);
-    const runs = [...this.runs.values()].filter((r) => r.records.length).map((r) => r.data(alive, this.price, now))
+    // runs/box.json describes the machine: {"price_per_hour": 0.497, "rented_at": "2026-10-01T15:30:00Z"}
+    let box: { price_per_hour?: number; rented_at?: string } = {};
+    try { box = JSON.parse(readFileSync(join(this.root, "box.json"), "utf8")); } catch { /* none: --price only */ }
+    const price = box.price_per_hour ?? this.price, since = box.rented_at ? Date.parse(box.rented_at) / 1000 : null;
+    const runs = [...this.runs.values()].filter((r) => r.records.length).map((r) => r.data(alive, price, now))
       .sort((a, b) => active(a) - active(b) || (b.started ?? 0) - (a.started ?? 0));
     const seen = new Map<string, number>(); // two runs of the same model: tell them apart by start date
     for (const r of runs) seen.set(r.title, (seen.get(r.title) ?? 0) + 1);
@@ -378,7 +387,7 @@ export class Board {
     const tel = this.telemetry.samples.filter((s) => s.time >= t0 - 60);
     const stride = Math.max(1, Math.floor(tel.length / 1500));
     return {
-      now, gpu: this.telemetry.gpu, price: this.price, runs,
+      now, gpu: this.telemetry.gpu, price, runs, box: since ? { since, cost: ((now - since) / 3600) * price } : null,
       notices: runs.flatMap((r) => this.runs.get(r.name)!.notices(r.title, now)).sort((a, b) => b.time - a.time).slice(0, 100),
       telemetry: tel.filter((_, i) => i % stride === 0).slice(-1500),
     };

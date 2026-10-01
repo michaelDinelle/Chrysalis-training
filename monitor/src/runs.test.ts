@@ -39,6 +39,16 @@ test("a run that grows its depth is named by its size after the growth, with a n
   expect(run.notices().some((n) => n.text.includes("depth grew to 12 layers (646M parameters)"))).toBe(true);
 });
 
+test("costs: each run at its own machine's rate (runs/<name>/price), the box since it was rented (runs/box.json)", () => {
+  const root = runDir([start, window(0, 11, 100_000, 1000), window(1, 10, 100_000, 1000 + 1800)]);
+  const board = new Board(root, 0.885, { samples: [], gpu: "test" } as unknown as Telemetry);
+  writeFileSync(join(root, "box.json"), JSON.stringify({ price_per_hour: 0.5, rented_at: new Date(Date.now() - 2 * 3600e3).toISOString() }));
+  expect(board.state().runs[0]!.cost).toBeCloseTo(0.25, 6);  // half an hour of training at this box's rate
+  expect(board.state().box!.cost).toBeCloseTo(1.0, 2);  // two hours rented
+  writeFileSync(join(root, "r", "price"), "0.885");  // a run moved here from another machine
+  expect(board.state().runs[0]!.cost).toBeCloseTo(0.4425, 6);
+});
+
 test("only top-level runs are main runs; grouped experiments stay off the page", () => {
   const root = runDir([start]);
   mkdirSync(join(root, "speedrun", "a"), { recursive: true });
