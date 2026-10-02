@@ -1,8 +1,9 @@
 // Batch composition, after MiMo's: what each step's batch is made of, by data category or by source, across the
-// whole schedule (the stable-phase mix, then the decay-phase mix), with the tokens drawn so far and how many times
-// each pool has been read.
+// whole schedule (the stable-phase mix, then the decay-phase mix; a token-superposition run's bag phase marked above),
+// with the tokens drawn so far and how many times each pool has been read.
 import { useEffect, useRef, useState } from "react";
-import type { Mix, Run, Source } from "../types.ts";
+import { bagAt, bagLabel, tokensRead, type Run, type Source } from "../types.ts";
+import { LANE } from "./Chart.tsx";
 import { fmt, int, pct, short } from "./format.ts";
 
 const CATEGORY: Record<string, string> = {
@@ -30,12 +31,12 @@ export function sourceColors(sources: Source[]): Record<string, string> {
 type Row = { key: string; name: string; color: string; sources: number; stable: number; decay: number; drawn: number;
   pool: number | null; val: number | null };
 
-function rows(m: Mix, by: string): Row[] {
-  const colors = sourceColors(m.sources);
+function rows(sources: Source[], by: string): Row[] {
+  const colors = sourceColors(sources);
   if (by === "source")
-    return [...m.sources].sort(byCategory).map((s) => ({ ...s, color: colors[s.key]!, sources: 1 }));
+    return [...sources].sort(byCategory).map((s) => ({ ...s, color: colors[s.key]!, sources: 1 }));
   const cats = new Map<string, Row>();
-  for (const s of m.sources) {
+  for (const s of sources) {
     const r = cats.get(s.category) ?? { key: s.category, name: s.category, color: CATEGORY[s.category] ?? CATEGORY.other!,
       sources: 0, stable: 0, decay: 0, drawn: 0, pool: 0, val: null };
     r.sources++;
@@ -52,12 +53,13 @@ export function Composition({ runs, colors }: { runs: Run[]; colors: string[] })
   const [by, setBy] = useState("category");
   const [mode, setMode] = useState("share");
   const [pick, setPick] = useState(0);
-  const i = Math.min(pick, runs.length - 1), m = runs[i]?.mix;
-  if (!m) return null;
-  const list = rows(m, by), phase = m.step >= m.decayStart ? "decay" : "stable";
+  const i = Math.min(pick, runs.length - 1), run = runs[i];
+  if (!run?.sources.length) return null;
+  const s = run.schedule, list = rows(run.sources, by), phase = run.step >= s.decayStart ? "decay" : "stable";
+  const bag = bagAt(s, run.step);
   const total = { stable: 1, decay: 1, drawn: list.reduce((x, r) => x + r.drawn, 0),
     pool: list.every((r) => r.pool != null) ? list.reduce((x, r) => x + r.pool!, 0) : null };
-  const sequences = runs[i]!.args.seq_len ? m.batch / runs[i]!.args.seq_len : null;
+  const sequences = run.args.seq_len ? s.batch / run.args.seq_len : null;
   return (
     <>
       <h2 className="section">batch composition <span className="muted">what each step's batch is made of</span></h2>
@@ -70,18 +72,19 @@ export function Composition({ runs, colors }: { runs: Run[]; colors: string[] })
       <div className="split">
         <div className="chart">
           <div className="chead">
-            <div className="ctitle"><b>{mode === "share" ? "share of each batch" : "tokens drawn"}</b>
-              <span className="csub">by {by}, over the whole schedule</span></div>
+            <div className="ctitle"><b>{mode === "share" ? "share of each batch" : "tokens drawn"}</b></div>
+            <span className="csub">by {by}, over the whole schedule</span>
             <div className="clegend">{list.map((r) => (
               <span key={r.key} className="lentry"><span className="ldot" style={{ background: r.color }} />{r.name}</span>
             ))}</div>
           </div>
-          <Bars m={m} list={list} mode={mode} />
+          <Bars run={run} color={colors[i]!} list={list} mode={mode} />
         </div>
         <div className="chart">
           <div className="chead">
-            <div className="ctitle"><b>step {int(m.step)}</b><span className="csub">{phase} phase</span></div>
-            <div className="clegend muted">{sequences ? `${sequences} sequences × ${int(runs[i]!.args.seq_len)} tokens` : `${int(m.batch)} tokens`} per step</div>
+            <div className="ctitle"><b>step {int(run.step)}</b></div><span className="csub">{phase} phase{bag > 1 && `, bags of ${bag}`}</span>
+            <div className="clegend muted">{sequences ? `${sequences} sequences × ${int(run.args.seq_len)}` : int(s.batch)}
+              {bag > 1 ? ` bags of ${bag} tokens` : " tokens"} per step</div>
           </div>
           <table className="mixtable">
             <thead>
@@ -105,15 +108,16 @@ export function Composition({ runs, colors }: { runs: Run[]; colors: string[] })
                 </tr>
               ))}
               <tr className="total">
-                <td className="l">total</td>{by === "category" && <td>{m.sources.length}</td>}
+                <td className="l">total</td>{by === "category" && <td>{run.sources.length}</td>}
                 <td>100%</td><td>100%</td><td>{fmt(total.drawn, 0)}</td>
                 <td>{total.pool ? (total.drawn / total.pool).toFixed(2) : "—"}</td>{by === "source" && <td />}
               </tr>
             </tbody>
           </table>
           <p className="foot">
-            The decay phase starts at step {int(m.decayStart)} and shifts the mix toward PDFs, math, code and specialized
-            data. Shares are sampling odds: each sequence in a batch comes from one source drawn at these odds, so a single
+            The decay phase starts at step {int(s.decayStart)} and shifts the mix toward PDFs, math, code and specialized
+            data.{s.bag > 1 && ` Until step ${int(s.bagEnd)} each position is a bag of ${s.bag} consecutive tokens (token
+            superposition), so a step reads ${s.bag}× the tokens at the same shares.`} Shares are sampling odds: each sequence in a batch comes from one source drawn at these odds, so a single
             step can differ by a few sequences. Epochs = tokens drawn ÷ the source's training pool.
           </p>
         </div>
@@ -144,8 +148,9 @@ function Seg({ label, options, value, onChange, colors }: {
   );
 }
 
-/** Stacked bars across the schedule: past steps solid, future steps faint, dashed lines at the decay start and now. */
-function Bars({ m, list, mode }: { m: Mix; list: Row[]; mode: string }) {
+/** Stacked bars across the schedule: past steps solid, future steps faint, dashed lines at the decay start and now, and
+ * the bag phase marked as on every chart: a labelled bar along the x-axis, a dashed line up from where it ends. */
+function Bars({ run, color, list, mode }: { run: Run; color: string; list: Row[]; mode: string }) {
   const box = useRef<HTMLDivElement>(null);
   const [w, setW] = useState(600);
   useEffect(() => {
@@ -155,12 +160,13 @@ function Bars({ m, list, mode }: { m: Mix; list: Row[]; mode: string }) {
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
-  const H = 244, L = 64, R = 10, T = 22, B = 38, N = Math.max(12, Math.min(60, Math.floor((w - L - R) / 9)));
-  const iw = Math.max(50, w - L - R), ih = H - T - B, bw = iw / N, total = m.steps * m.batch;
-  const x = (step: number) => L + (iw * step) / m.steps;
+  const s = run.schedule, now = run.step, bag = run.bagPhase, lane = bag ? LANE : 0;
+  const H = 244 + lane, L = 64, R = 10, T = 22, B = 38 + lane, N = Math.max(12, Math.min(60, Math.floor((w - L - R) / 9)));
+  const iw = Math.max(50, w - L - R), ih = H - T - B, bw = iw / N, total = tokensRead(s, 0, s.steps);
+  const x = (step: number) => L + (iw * step) / s.steps;
   const ticks = [0, 0.25, 0.5, 0.75, 1];
-  const every = [1, 2, 5].map((f) => f * 10 ** Math.floor(Math.log10(m.steps / 4))).find((s) => m.steps / s <= 5) ?? m.steps;
-  const steps = [...Array(Math.floor(m.steps / every) + 1)].map((_, k) => k * every);
+  const every = [1, 2, 5].map((f) => f * 10 ** Math.floor(Math.log10(s.steps / 4))).find((k) => s.steps / k <= 5) ?? s.steps;
+  const steps = [...Array(Math.floor(s.steps / every) + 1)].map((_, k) => k * every);
   return (
     <div ref={box} className="bars">
       <svg width={w} height={H} role="img" aria-label={`share of each batch by ${list.map((r) => r.name).join(", ")}`}>
@@ -170,19 +176,19 @@ function Bars({ m, list, mode }: { m: Mix; list: Row[]; mode: string }) {
             <text x={L - 6} y={T + ih * (1 - f) + 3.5} textAnchor="end" className="axis">{mode === "share" ? `${100 * f}%` : short(total * f)}</text>
           </g>
         ))}
-        {steps.map((s) => <text key={s} x={x(s)} y={T + ih + 15} textAnchor={s ? "middle" : "start"} className="axis">{short(s)}</text>)}
+        {steps.map((s) => <text key={s} x={x(s)} y={T + ih + 15 + lane} textAnchor={s ? "middle" : "start"} className="axis">{short(s)}</text>)}
         <text x={L + iw / 2} y={H - 4} textAnchor="middle" className="axislabel">step</text>
         <text transform={`translate(12 ${T + ih / 2}) rotate(-90)`} textAnchor="middle" className="axislabel">
           {mode === "share" ? "share of each batch" : "tokens drawn"}
         </text>
         {[...Array(N)].map((_, b) => {
-          const a = (b * m.steps) / N, e = ((b + 1) * m.steps) / N;
-          const inDecay = Math.min(1, Math.max(0, (e - m.decayStart) / (e - a)));
-          const drawnBy = (r: Row) => (r.stable * Math.min(e, m.decayStart) + r.decay * Math.max(0, e - m.decayStart)) * m.batch;
+          const a = (b * s.steps) / N, e = ((b + 1) * s.steps) / N;
+          const inDecay = Math.min(1, Math.max(0, (e - s.decayStart) / (e - a)));
+          const drawnBy = (r: Row) => r.stable * tokensRead(s, 0, Math.min(e, s.decayStart)) + r.decay * tokensRead(s, s.decayStart, e);
           const hs = list.map((r) => (mode === "share" ? (1 - inDecay) * r.stable + inDecay * r.decay : drawnBy(r) / total) * ih);
           let y = T + ih;
           return (
-            <g key={b} opacity={a < m.step ? 1 : 0.35}>
+            <g key={b} opacity={a < now ? 1 : 0.35}>
               {list.map((r, k) => {
                 y -= hs[k]!;
                 return <rect key={r.key} x={L + b * bw + 0.75} y={y} width={Math.max(1, bw - 1.5)} height={hs[k]!} fill={r.color} />;
@@ -190,12 +196,19 @@ function Bars({ m, list, mode }: { m: Mix; list: Row[]; mode: string }) {
             </g>
           );
         })}
-        <line x1={x(m.decayStart)} x2={x(m.decayStart)} y1={T - 12} y2={T + ih} className="marker" />
-        <text x={x(m.decayStart) + 4} y={T - 4} className="axis">decay phase</text>
-        {m.step > 0 && m.step < m.steps && (
+        {bag && (
           <>
-            <line x1={x(m.step)} x2={x(m.step)} y1={T - 12} y2={T + ih} className="marker now" />
-            <text x={x(m.step) + 4} y={T - 4} className="axis now">now</text>
+            <rect x={x(bag.from.step)} y={T + ih + 4} width={x(bag.to.step) - x(bag.from.step)} height={LANE - 4} fill={color} opacity={0.28} />
+            <line x1={x(bag.to.step)} x2={x(bag.to.step)} y1={T} y2={T + ih + LANE} className="marker" />
+            <text x={x(bag.from.step) + 4} y={T + ih + 4 + (LANE - 4) / 2} dominantBaseline="central" className="axis">{bagLabel(s)}</text>
+          </>
+        )}
+        <line x1={x(s.decayStart)} x2={x(s.decayStart)} y1={T - 12} y2={T + ih} className="marker" />
+        <text x={x(s.decayStart) + 4} y={T - 4} className="axis">decay phase</text>
+        {now > 0 && now < s.steps && (
+          <>
+            <line x1={x(now)} x2={x(now)} y1={T - 12} y2={T + ih} className="marker now" />
+            <text x={x(now) + 4} y={T - 4} className="axis now">now</text>
           </>
         )}
       </svg>

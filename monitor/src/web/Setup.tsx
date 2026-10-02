@@ -1,16 +1,17 @@
 // The setup section (each run's configuration in plain words) and the footer's note on where the numbers come from.
-import type { Run } from "../types.ts";
+import { flopsRead, type Run } from "../types.ts";
 import { fmt, int, pct } from "./format.ts";
 
 const sci = (x: number) => x.toExponential(2).replace("e+", "e");
 
 function describe(r: Run): [string, string][] {
-  const c = r.config, a = r.args, rows: [string, string][] = [];
+  const c = r.config, a = r.args, s = r.schedule, rows: [string, string][] = [];
   if (c.layers && c.d) {
     const mixer = c.linear === "gdn" ? "Gated DeltaNet" : c.linear;
+    const grow = s.growStep == null ? "" : `, ${r.step > s.growStep ? "grown" : "growing"} to ${s.grownLayers} at step ${int(s.growStep)}`;
     rows.push(["layers", mixer && c.attn_every > 1
-      ? `${c.layers} layers of width ${c.d}: ${mixer} in ${c.attn_every - 1} of every ${c.attn_every}, full attention in the rest`
-      : `${c.layers} layers of width ${c.d}, full attention`]);
+      ? `${c.layers} layers of width ${c.d}${grow}: ${mixer} in ${c.attn_every - 1} of every ${c.attn_every}, full attention in the rest`
+      : `${c.layers} layers of width ${c.d}${grow}, full attention`]);
   }
   if (c.head_dim)
     rows.push(["attention", [`${c.d / c.head_dim} query heads of ${c.head_dim}`, c.kv_heads && `${c.kv_heads} key-value heads`,
@@ -30,18 +31,24 @@ function describe(r: Run): [string, string][] {
   if (r.params)
     rows.push(["parameters", `${fmt(r.params)} stored` +
       (r.active ? `, ${fmt(r.active)} active per token (not counting the embedding and output layers)` : "")]);
-  if (r.flopsPerToken)
-    rows.push(["compute", `${(r.flopsPerToken / 1e9).toFixed(2)} GFLOPs per token, ${sci(r.flopsPerToken * r.target)} FLOPs in total`]);
+  if (s.fpt > 1) // 1: an old log without FLOP counts
+    rows.push(["compute", `${(s.fpt / 1e9).toFixed(2)} GFLOPs per ${s.bag > 1 ? "position" : "token"}` +
+      (s.growStep != null ? `, ${(s.fptGrown / 1e9).toFixed(2)} after the growth` : "") +
+      `; ${sci(flopsRead(s, 0, s.steps))} FLOPs in total`]);
   if (r.target)
     rows.push(["tokens", `${fmt(r.target)} over ${int(r.steps)} steps` + (r.active ? ` (${Math.round(r.target / r.active)} per active parameter)` : "")]);
   if (a.batch_tokens && a.seq_len)
-    rows.push(["batch", `${fmt(a.batch_tokens)} tokens per step: ${a.batch_tokens / a.seq_len} sequences of ${int(a.seq_len)} tokens`]);
+    rows.push(["batch", `${fmt(a.batch_tokens)} tokens per step: ${a.batch_tokens / a.seq_len} sequences of ${int(a.seq_len)} tokens` +
+      (s.bag > 1 ? ` (${s.bag}× that in the bag phase)` : "")]);
+  if (s.bag > 1)
+    rows.push(["bag phase", `token superposition for the first ${int(s.bagEnd)} steps (${pct(s.bagEnd / s.steps, 0)}): each ` +
+      `position is the mean embedding of ${s.bag} consecutive tokens and predicts the next ${s.bag}; plain next-token training after`]);
   if (a.lr != null)
     rows.push(["learning rate", `${a.lr}: ${a.warmup}-step warmup, constant, then a 1 − √ decay to zero over the last ${pct(a.decay_frac, 0)}`]);
   if (a.wd != null) rows.push(["optimizers", `Muon for the hidden-layer matrices, AdamW for the rest; weight decay ${a.wd}, gradient clipping at ${a.clip}`]);
   rows.push(["precision", a.no_fp8 ? "bf16" : "FP8 on the large matrix multiplies, bf16 elsewhere"]);
-  if (r.mix)
-    rows.push(["data", `${r.mix.sources.length} sources in ${new Set(r.mix.sources.map((s) => s.category)).size} categories; the mix ` +
+  if (r.sources.length)
+    rows.push(["data", `${r.sources.length} sources in ${new Set(r.sources.map((x) => x.category)).size} categories; the mix ` +
       "shifts when the learning rate starts to decay (see batch composition)"]);
   rows.push(["evaluation", `validation loss on held-out data from each source every ${a.eval_every ?? "?"} steps; CORE on checkpoints as the run trains`]);
   return rows;

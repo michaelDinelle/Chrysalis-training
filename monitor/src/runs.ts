@@ -2,7 +2,8 @@
 // written by eval/core.py, never touches training.
 import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
-import type { EvalPoint, Level, Mix, Notice, Run as RunData, State, Status, TrainPoint, ValPoint } from "./types.ts";
+import { flopsRead, tokensRead, type EvalPoint, type Level, type Notice, type Pt, type Run as RunData, type Schedule,
+  type Source, type State, type Status, type TrainPoint, type ValPoint } from "./types.ts";
 import type { Telemetry } from "./telemetry.ts";
 
 type Rec = Record<string, any>;
@@ -126,6 +127,28 @@ export class Run {
     return this.sessions().at(-1)?.r ?? {};
   }
 
+  /** A session's plan (the current one's by default), as train.py works it out from the same arguments: its bag phase
+   * (--tst-frac, --tst-bag), decay start and depth growth (--grow-at), and the FLOPs per position before and after. */
+  schedule(r: Rec = this.head()): Schedule {
+    const a = r.args ?? {}, c = r.config ?? {}, steps = r.steps ?? 0, batch = a.batch_tokens ?? 0;
+    const bagEnd = Math.floor((a.tst_frac ?? 0) * steps), growStep = a.grow_at ? Math.floor(a.grow_at * steps) : null;
+    const layers = c.layers ?? 0, g = c.attn_every ?? 4, grow = this.records.findLast((x) => x.event === "grow");
+    const grownLayers = growStep == null ? layers : grow?.layers ?? 2 * layers - g; // the core after the first group, doubled
+    const fpt = this.sessions()[0]?.r.flops_per_token || 1; // 1: an old log without it, so FLOPs count positions
+    const lm = 6 * (c.d ?? 0) * (c.vocab ?? 0); // the LM head's share, which growth leaves as it is
+    return { steps, batch, bag: bagEnd > 0 ? a.tst_bag ?? 1 : 1, bagEnd,
+      decayStart: Math.floor(r.decay_start ?? steps * (1 - (a.decay_frac ?? 0.25))), growStep, layers, grownLayers, fpt,
+      fptGrown: grow?.flops_per_token ?? fpt + ((fpt - lm) * (grownLayers - layers)) / (layers || 1) };
+  }
+
+  /** Where the run is at the start of `step`: tokens read before it (the training log's count, then the schedule's for
+   * steps it hasn't logged) and when it got there (null: not yet). */
+  at(step: number, tr = this.train(), s = this.schedule()): Pt {
+    const p = tr.findLast((q) => q.step < step && q.tokens != null);
+    return { step, tokens: p ? p.tokens! + tokensRead(s, p.step + 1, step) : tokensRead(s, 0, step),
+      t: step === 0 ? this.t(0) : tr.find((q) => q.step >= step - 1)?.t ?? null };
+  }
+
   /** The model's size now: the latest start, resume or depth-growth record. */
   private size(): Rec {
     return this.records.findLast((r) => r.event === "start" || r.event === "resume" || r.event === "grow") ?? {};
@@ -150,12 +173,13 @@ export class Run {
     return out;
   }
 
-  val(): ValPoint[] {
-    const batch = this.head().args?.batch_tokens ?? 0;
+  /** Validation losses, each at the tokens read through its step (it runs after that step's update). */
+  val(tr = this.train()): ValPoint[] {
+    const s = this.schedule();
     let out: ValPoint[] = [];
     this.records.forEach((r, i) => {
       if (r.event === "resume") out = out.filter((p) => p.step < r.step);
-      if (r.val) out.push({ step: r.step, t: this.t(i), tokens: (r.step + 1) * batch, ...r.val });
+      if (r.val) out.push({ step: r.step, t: this.t(i), tokens: this.at(r.step + 1, tr, s).tokens!, ...r.val });
     });
     return out;
   }
@@ -197,17 +221,17 @@ export class Run {
       const t = this.t(i);
       switch (r.event) {
         case "start":
-          add(t, "info", `run started: ${(r.steps ?? 0).toLocaleString()} steps, ${((r.tokens ?? 0) / 1e9).toFixed(2)}B tokens`);
+          add(t, "info", `run started: ${(r.steps ?? 0).toLocaleString()} steps, ${(tokensRead(this.schedule(r), 0, r.steps ?? 0) / 1e9).toFixed(2)}B tokens`);
           budget = r.steps ?? 0;
           break;
         case "resume":
           add(t, "warn", `run resumed from the checkpoint at step ${r.step.toLocaleString()}` + (budget && r.steps && r.steps !== budget
-            ? `, now to ${r.steps.toLocaleString()} steps (${((r.tokens ?? 0) / 1e9).toFixed(2)}B tokens)` : ""));
+            ? `, now to ${r.steps.toLocaleString()} steps (${(tokensRead(this.schedule(r), 0, r.steps) / 1e9).toFixed(2)}B tokens)` : ""));
           budget = r.steps ?? budget;
           break;
         case "decay_mix": add(t, "info", `step ${r.step.toLocaleString()}: learning-rate decay began and the data mix switched to the decay phase`); break;
         case "grow": add(t, "info", `step ${r.step.toLocaleString()}: depth grew to ${r.layers} layers (${params(r.params ?? 0)} parameters)`); break;
-        case "tst_end": add(t, "info", `step ${r.step.toLocaleString()}: token superposition ended; plain next-token training from here`); break;
+        case "tst_end": add(t, "info", `step ${r.step.toLocaleString()}: the bag phase ended; plain next-token training from here`); break;
         case "skip": add(t, "alert", `step ${r.step.toLocaleString()}: update skipped (${r.reason})`); break;
         case "preempted": add(t, "warn", `step ${r.step.toLocaleString()}: stopped by signal ${r.signal}, checkpoint saved`); break;
         case "done": add(t, "info", `training finished at step ${r.step.toLocaleString()}, ${((r.tokens_seen ?? 0) / 1e9).toFixed(2)}B tokens`); break;
@@ -265,9 +289,9 @@ export class Run {
 
   /** Per-source share of each batch in the stable and decay phases, tokens drawn so far, epochs of each pool and the
    * latest validation loss. The loader draws each sequence's source at these odds (chrysalis/data.py). */
-  mix(tr = this.train(), va = this.val()): Mix | null {
-    const h = this.head(), a = h.args ?? {};
-    if (!a.mix) return null;
+  sources(tr = this.train(), va = this.val(tr)): Source[] {
+    const a = this.head().args ?? {};
+    if (!a.mix) return [];
     const parse = (m?: string) => Object.fromEntries((m ?? "").split(",").filter(Boolean).map((kv) => {
       const [k, v] = kv.split("=");
       return [k!, Number(v)];
@@ -277,21 +301,17 @@ export class Run {
       return Object.fromEntries(Object.entries(m).map(([k, v]) => [k, s ? v / s : 0]));
     };
     const stable = norm(parse(a.mix)), decayRaw = parse(a.decay_mix), decay = norm(Object.keys(decayRaw).length ? decayRaw : parse(a.mix));
-    const steps = h.steps ?? 0, batch = a.batch_tokens ?? 0;
-    const start = (r: Rec) => Math.floor(r.decay_start ?? (r.steps ?? 0) * (1 - (r.args?.decay_frac ?? 0.25))); // a session's own
-    const decayStart = start(h);
     const step = tr.length ? tr.at(-1)!.step + 1 : 0;
     // Each session draws the stable mix before its own decay start and the decay mix after: a run extended past its
     // decay switched once at its first budget and switches again at its new one.
     let stableTok = 0, decayTok = 0;
     const ss = this.sessions();
     ss.forEach(({ r }, k) => {
-      const from = r.step ?? 0, to = k + 1 < ss.length ? ss[k + 1]!.r.step ?? 0 : step;
-      const d = start(r);
-      stableTok += Math.max(0, Math.min(to, d) - from) * batch;
-      decayTok += Math.max(0, to - Math.max(from, d)) * batch;
+      const from = r.step ?? 0, to = k + 1 < ss.length ? ss[k + 1]!.r.step ?? 0 : step, s = this.schedule(r);
+      stableTok += tokensRead(s, from, Math.min(to, s.decayStart));
+      decayTok += tokensRead(s, Math.max(from, s.decayStart), to);
     });
-    const sources = [...new Set([...Object.keys(stable), ...Object.keys(decay)])].map((key) => {
+    return [...new Set([...Object.keys(stable), ...Object.keys(decay)])].map((key) => {
       let pool: number | null = null;
       try {
         pool = JSON.parse(readFileSync(join(a.data ?? "/root/data", "tokens", key, "meta.json"), "utf8")).train ?? null;
@@ -301,7 +321,6 @@ export class Run {
       return { key, name, category, stable: stable[key] ?? 0, decay: decay[key] ?? 0, pool, drawn,
         epochs: pool ? drawn / pool : null, val: (va.at(-1)?.[key] as number | undefined) ?? null };
     });
-    return { sources, step, steps, decayStart, batch };
   }
 
   /** The hourly rate of the machine this run trained on, if not this box's: runs/<name>/price (e.g. moved here). */
@@ -310,30 +329,23 @@ export class Run {
   }
 
   data(alive: Set<string>, boxPrice: number, now = Date.now() / 1000): RunData {
-    const h = this.head(), tr = this.train(), va = this.val(), price = this.rate() ?? boxPrice;
+    const h = this.head(), tr = this.train(), va = this.val(tr), sch = this.schedule(), price = this.rate() ?? boxPrice;
     const current = this.sessions().at(-1)?.i ?? -1; // a "done" before the latest resume ended an earlier session
     const done = this.records.some((r, i) => r.event === "done" && i > current);
     const last = Math.max(0, ...this.records.map((_, i) => this.t(i) ?? 0));
     const running = alive.has(this.name) && !done;
     const status: Status = done ? "done" : running ? (now - last < 600 ? "running" : "stalled") : "stopped";
     const tokS = median(tr.slice(-12).filter((p) => p.step > 0 && p.tokS).map((p) => p.tokS!));
-    const tokens = tr.at(-1)?.tokens ?? 0, target = h.tokens ?? 0, steps = h.steps ?? 0;
+    const tokens = tr.at(-1)?.tokens ?? 0, steps = sch.steps;
     // ETA: the usual rate (windows with no benchmark on the GPU), plus what the benchmarks still to come will cost at
     // the rate the past ones did. Scoring the final checkpoint happens after training and isn't included.
     const evals = this.evalRecords().filter((e) => e.started != null), live = this.evaluating(now);
     const shared = (p: TrainPoint) => p.t != null &&
       (evals.some((e) => p.t! > e.started && p.t! <= e.time + 30) || (live != null && p.t > live.started));
-    // The ETA is in compute, not tokens: a token-superposition step reads tst_bag times the tokens for the same work,
-    // and after depth growth a step costs more. Remaining FLOPs ÷ the recent FLOP rate.
-    const a = h.args ?? {}, c = h.config ?? {}, batch = a.batch_tokens ?? 0;
-    const tstStep = Math.floor((a.tst_frac ?? 0) * steps), bag = a.tst_bag ?? 1;
-    const growStep = a.grow_at ? Math.floor(a.grow_at * steps) : -1;
-    const fptStart = this.sessions()[0]?.r.flops_per_token || 1, grow = this.records.findLast((r) => r.event === "grow"); // 1: an old log, count positions
-    const lm = 6 * (c.d ?? 0) * (c.vocab ?? 0); // the LM head's share, which growth leaves as it is
-    const fptGrown = grow?.flops_per_token ?? fptStart + ((fptStart - lm) * ((c.layers ?? 0) - (c.attn_every ?? 4))) / (c.layers || 1);
-    const fptAt = (s: number) => (growStep < 0 ? h.flops_per_token || 1 : s >= growStep ? fptGrown : fptStart);
+    // The ETA is in compute, not tokens: a bag-phase step reads a bag of tokens per position for the same work, and
+    // after depth growth a step costs more. Remaining FLOPs ÷ the recent FLOP rate (positions per second × FLOPs each).
     const flopRate = median(tr.slice(-60).filter((p) => p.step > 0 && p.tokS && !shared(p))
-      .map((p) => (p.tokS! / (p.step < tstStep ? bag : 1)) * fptAt(p.step)));
+      .map((p) => (flopsRead(sch, p.step, p.step + 1) * p.tokS!) / tokensRead(sch, p.step, p.step + 1)));
     const step = tr.length ? tr.at(-1)!.step + 1 : 0, every = evals.length > 1 ? evals[1]!.step - evals[0]!.step : 0;
     const lost = evals.map((e) => sharedCost(e, tr)).filter((c) => c.speed != null).map((c) => c.seconds * (1 - c.speed!));
     const ahead = every > 0 && lost.length ? Math.floor((steps - 1) / every) - Math.floor(step / every) : 0;
@@ -343,15 +355,18 @@ export class Run {
       const a = tr[k - 1]!.t, b = tr[k]!.t;
       if (a != null && b != null && b - a < 3600) busy += Math.max(0, b - a);
     }
+    // the bag phase's end: when the log reached it, or for a running run, when the FLOP rate gets it there
+    const bagEnd = this.at(sch.bagEnd, tr, sch);
+    if (bagEnd.t == null && running && flopRate) bagEnd.t = last + flopsRead(sch, step, sch.bagEnd) / flopRate;
     return {
       name: this.name, title: this.title(), status, step, steps,
-      tokens, target, tokS, eta: running && flopRate && step < steps
-        ? ((growStep < 0 ? (steps - step) * fptAt(step) : Math.max(0, growStep - step) * fptStart +
-          (steps - Math.max(step, growStep)) * fptGrown) * batch) / flopRate + overhead : null,
+      tokens, target: this.at(steps, tr, sch).tokens!, tokS,
+      eta: running && flopRate && step < steps ? flopsRead(sch, step, steps) / flopRate + overhead : null,
       started: this.t(0), last, gpuHours: busy / 3600, cost: (busy / 3600) * price,
-      params: this.size().params ?? null, active: h.active_non_embed ?? null, flopsPerToken: this.size().flops_per_token ?? null,
-      train: tr, val: va, evals: this.evals(tr), evaluating: this.evaluating(now), mix: this.mix(tr, va), config: h.config ?? {},
-      args: h.args ?? {},
+      params: this.size().params ?? null, active: h.active_non_embed ?? null, schedule: sch,
+      bagPhase: sch.bagEnd > 0 ? { from: this.at(0, tr, sch), to: bagEnd } : null,
+      train: tr, val: va, evals: this.evals(tr), evaluating: this.evaluating(now), sources: this.sources(tr, va),
+      config: h.config ?? {}, args: h.args ?? {},
     };
   }
 }

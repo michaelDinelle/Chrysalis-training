@@ -3,7 +3,7 @@
 import { useState } from "react";
 import type { Run, State } from "../types.ts";
 import { Chart, type Ref } from "./Chart.tsx";
-import { Controls, evalSeries, Grid, hardware, training, type View, xFmt, xLabel } from "./Charts.tsx";
+import { bands, Controls, evalSeries, Grid, hardware, training, type View, xFmt, xLabel } from "./Charts.tsx";
 import { Composition } from "./Composition.tsx";
 import { ago, dur, fmt, int, local } from "./format.ts";
 import { Setup } from "./Setup.tsx";
@@ -40,9 +40,9 @@ export function Overview({ state, colors, view, setView, theme }: {
       <Benchmarks state={state} colors={colors} view={view} theme={theme} />
       <h2 className="section">training</h2>
       <Controls view={view} setView={setView} runs={state.runs} colors={colors} />
-      <Grid list={training(state, colors, view)} view={view} theme={theme} />
+      <Grid list={training(state, colors, view)} state={state} colors={colors} view={view} theme={theme} />
       <h2 className="section">throughput and hardware</h2>
-      <Grid list={hardware(state, colors, view)} view={view} theme={theme} />
+      <Grid list={hardware(state, colors, view)} state={state} colors={colors} view={view} theme={theme} />
       <Composition runs={state.runs} colors={colors} />
       <Setup runs={state.runs} />
     </>
@@ -86,6 +86,7 @@ function RunCard({ r, color, now }: { r: Run; color: string | null; now: number 
         <span className="num">{dur(elapsed)}</span>
         <span className="muted">
           started {local(r.started)}
+          {running && r.step < r.schedule.bagEnd && ` · bag phase until step ${int(r.schedule.bagEnd)}`}
           {running && r.eta ? ` · training ends ~${local(now + r.eta)}` : r.status === "done" ? ` · finished ${local(r.last)}` : ""}
         </span>
       </div>
@@ -133,8 +134,8 @@ function Benchmarks({ state, colors, view, theme }: { state: State; colors: stri
         <div className="grid">
           {keys.map((k) => (
             <Chart key={k} title={k} sub={(BENCH[k]?.sub(evals.at(-1)?.examples ?? -1) ?? "") + unscored(evals, k)} hint={BENCH[k]?.hint}
-              series={evalSeries(state.runs, colors, k, view)} xName={view.x} xLabel={xLabel(view)} yLabel={BENCH[k]?.y ?? k}
-              xFmt={xFmt(view)} theme={theme} delta xMax={now} zero={BENCH[k]?.core}
+              series={evalSeries(state.runs, colors, k, view.x)} xName={view.x} xLabel={xLabel(view.x)} yLabel={BENCH[k]?.y ?? k}
+              xFmt={xFmt(view.x)} bands={bands(state, colors, view.x)} theme={theme} delta xMax={now} zero={BENCH[k]?.core}
               refs={BENCH[k]?.core ? refsFor(cores.length ? Math.max(...cores) : null) : []} />
           ))}
         </div>

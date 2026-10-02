@@ -14,7 +14,9 @@ const applyTheme = (t: string) => { document.documentElement.dataset.theme = t; 
 
 export function App() {
   const [theme, setTheme] = useState(() => applyTheme(stored("theme") ?? "dark"));
-  const [view, setView] = useState<View>({ x: "tokens", log: false, smooth: 0.6 });
+  // step by default: runs line up by training progress (a bag phase reads several tokens per step, so on the tokens
+  // axis a run in it runs ahead of where it is in training)
+  const [view, setView] = useState<View>({ x: "step", log: false, smooth: 0.6 });
   const [state, setState] = useState<State | null>(null);
   const [error, setError] = useState<string | null>(null);
 

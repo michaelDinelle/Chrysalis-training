@@ -10,10 +10,16 @@ import { short, val } from "./format.ts";
 export type Series = {
   label: string; x: number[]; y: (number | null)[]; color: string;
   dash?: number[]; width?: number; faint?: boolean; points?: boolean;
+  row?: string; col?: number; // its place in a table legend (see Chart's cols)
 };
+/** A table legend's column: one per run, shown by the run's color and the line style its series are drawn with. */
+export type Col = { label: string; color: string; dash?: number[] };
 export type Ref = { label: string; y: number };
+/** A run's phase, as a stretch of the x-axis (e.g. its bag phase): `to` is Infinity while it lasts past the data. */
+export type Band = { from: number; to: number; label: string; color: string };
 
 const HEIGHT = 190;
+export const LANE = 16; // room under the x-axis for the bands, between the ticks and their labels
 const cssVar = (v: string) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
 const lastIdx = (ys: ArrayLike<number | null | undefined>, before = ys.length) => {
   for (let i = before - 1; i >= 0; i--) if (ys[i] != null) return i;
@@ -21,13 +27,16 @@ const lastIdx = (ys: ArrayLike<number | null | undefined>, before = ys.length) =
 };
 
 /** xName keys the shared cursor and the hover readout; xLabel and yLabel title the axes; hint is the title's tooltip.
+ * cols: show the legend as a table, a row per series row (e.g. a data source) and a column per col (e.g. a run);
+ * hovering a row highlights its lines and fades the rest.
+ * bands: phases, each a labelled bar in its run's color along the x-axis and a dashed line up from where it ends.
  * tail: scale y to the last 90% of the x-range (a loss curve isn't flattened by its first steps). xMax: the axis runs
  * from 0 to at least here (sparse benchmark points still show where training is). zero: y starts at 0. */
 export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = short, log = false, theme, refs = [],
-  delta = false, tail = false, xMax, zero = false }: {
+  delta = false, tail = false, xMax, zero = false, cols, bands = [] }: {
   title: string; sub?: string; hint?: string; series: Series[]; xName: string; xLabel: string; yLabel: string;
   xFmt?: (v: number) => string; log?: boolean; theme: string; refs?: Ref[]; delta?: boolean; tail?: boolean;
-  xMax?: number; zero?: boolean;
+  xMax?: number; zero?: boolean; cols?: Col[]; bands?: Band[];
 }) {
   const box = useRef<HTMLDivElement>(null);
   const legend = useRef<HTMLDivElement>(null);
@@ -43,9 +52,12 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
     if (xMax != null) parts.push([[0, xMax], [null, null]]); // a hidden series that stretches the x-axis
     return uPlot.join(parts);
   }, [series, log, xMax]); // eslint-disable-line react-hooks/exhaustive-deps
+  const lane = bands.length ? LANE : 0;
   const shape = JSON.stringify([live.map((s) => [s.label, s.color, s.dash, s.faint, s.points, s.width]), log, theme, refs, xName,
-    xLabel, yLabel, tail, zero, xMax != null]);
-  const sig = live.map((s) => `${s.x.length},${s.x.at(-1)},${s.y.at(-1)}`).join("|") + `|${xMax}`;
+    xLabel, yLabel, tail, zero, xMax != null, lane]);
+  const sig = live.map((s) => `${s.x.length},${s.x.at(-1)},${s.y.at(-1)}`).join("|") + `|${xMax}|${JSON.stringify(bands)}`;
+  const bandsNow = useRef(bands); // read when drawing: a band that moves (a projected end) redraws without a rebuild
+  bandsNow.current = bands;
 
   useEffect(() => { // (re)build when the series set, scale or theme changes; new data alone updates in place below
     const el = box.current;
@@ -95,6 +107,39 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
       }
       ctx.restore();
     };
+    const phases = (u: uPlot) => { // under the lines: each band's bar along the x-axis, and a dashed line up from its end
+      const ctx = u.ctx, { left, top, width, height } = u.bbox, y = top + height + 4 * dpr, h = (LANE - 4) * dpr;
+      ctx.save();
+      ctx.font = font.replace("10.5px", `${10.5 * dpr}px`);
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.lineWidth = dpr;
+      ctx.strokeStyle = muted;
+      for (const b of bandsNow.current) {
+        const a = u.valToPos(b.from, "x", true), e = Number.isFinite(b.to) ? u.valToPos(b.to, "x", true) : Infinity;
+        const x0 = Math.max(left, a), x1 = Math.min(left + width, e);
+        if (!(x1 > x0)) continue;
+        ctx.globalAlpha = 0.28;
+        ctx.fillStyle = b.color;
+        ctx.fillRect(x0, y, x1 - x0, h);
+        ctx.globalAlpha = 1;
+        if (e <= left + width) {
+          ctx.setLineDash([3 * dpr, 3 * dpr]);
+          ctx.beginPath();
+          ctx.moveTo(x1, y + h);
+          ctx.lineTo(x1, top);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+        // the label inside the bar, else its first part ("bag phase") from the bar's start, or up to its end near the edge
+        const short = b.label.split(" · ")[0]!, pad = 4 * dpr;
+        const text = ctx.measureText(b.label).width + 2 * pad <= x1 - x0 ? b.label : short, w = ctx.measureText(text).width;
+        const tx = x0 + pad + w <= left + width ? x0 + pad : x1 - pad - w;
+        ctx.fillStyle = muted;
+        if (tx >= left) ctx.fillText(text, tx, y + h / 2);
+      }
+      ctx.restore();
+    };
     const yRange: uPlot.Range.Function = (u, lo, hi) => {
       if (tail) { // min and max over the last 90% of the x-range
         const xs = u.data[0], x0 = xs[0]!, cut = x0 + 0.1 * (xs[xs.length - 1]! - x0);
@@ -107,20 +152,20 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
       return uPlot.rangeNum(lo, hi, 0.1, true);
     };
     const u = new uPlot({
-      width: el.clientWidth, height: HEIGHT, padding: [8, ends ? 50 : 10, 0, 0], legend: { show: false },
+      width: el.clientWidth, height: HEIGHT + lane, padding: [8, ends ? 50 : 10, 0, 0], legend: { show: false },
       cursor: { drag: { x: true, y: false }, sync: { key: xName }, points: { size: 6 } },
       scales: { x: { time: false }, y: log ? { distr: 3 } : tail || zero || refs.length ? { range: yRange } : {} },
-      axes: [{ ...axis, label: xLabel, size: 22, space: 64, values: (_u, vs) => vs.map((v) => xFmt(v)) },
+      axes: [{ ...axis, label: xLabel, size: 22 + lane, gap: 5 + lane, space: 64, values: (_u, vs) => vs.map((v) => xFmt(v)) },
         { ...axis, label: yLabel, size: 44, values: (_u, vs) => vs.map((v) => short(v)) }],
       series: [{ label: xName },
         ...live.map((s) => ({ label: s.label, stroke: s.faint ? `${s.color}40` : s.color, width: s.width ?? 1.5, dash: s.dash,
           spanGaps: true, points: s.points ? { show: true, size: 5, fill: s.color, stroke: s.color } : { show: false } })),
         ...(xMax != null ? [{ label: "", show: false }] : [])],
-      hooks: { ready: [values], setData: [values], setCursor: [values], draw: [decorate], setSelect: [() => { zoomed.current = true; }] },
+      hooks: { ready: [values], setData: [values], setCursor: [values], drawAxes: [phases], draw: [decorate], setSelect: [() => { zoomed.current = true; }] },
     }, data, el);
     u.over.addEventListener("dblclick", () => { zoomed.current = false; });
     plot.current = u;
-    const ro = new ResizeObserver(() => u.setSize({ width: el.clientWidth, height: HEIGHT }));
+    const ro = new ResizeObserver(() => u.setSize({ width: el.clientWidth, height: HEIGHT + lane }));
     ro.observe(el);
     return () => { ro.disconnect(); u.destroy(); plot.current = null; };
   }, [shape]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -129,6 +174,43 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
   useLayoutEffect(() => { if (plot.current && data) plot.current.setData(data, !zoomed.current); }, [sig]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const [group, name] = title.includes(" / ") ? title.split(" / ") : ["", title];
+  const highlight = (row: string | null) => { // fade every line but the hovered row's
+    const u = plot.current;
+    if (!u) return;
+    live.forEach((s, k) => { u.series[k + 1]!.alpha = row == null || s.row === row ? 1 : 0.15; });
+    u.redraw(false, false);
+  };
+  const rows = [...new Set(mains.map(({ s }) => s.row ?? s.label))];
+  const at = new Map(mains.map(({ s, i }) => [`${s.row}|${s.col}`, { s, i }]));
+  const table = cols && side && (
+    <table className="ltable">
+      <thead>
+        <tr>
+          <th />
+          {cols.map((c, j) => (
+            <th key={j} title={c.label}>
+              <span className="ldot" style={{ background: c.color }} />
+              <svg width="16" height="6"><line x1="0" y1="3" x2="16" y2="3" stroke="currentColor" strokeWidth="1.5"
+                strokeDasharray={c.dash?.join(" ")} /></svg>
+            </th>
+          ))}
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row) => (
+          <tr key={row} onMouseEnter={() => highlight(row)} onMouseLeave={() => highlight(null)}>
+            <td className="lrow" title={row}>
+              <span className="ldot" style={{ background: mains.find(({ s }) => s.row === row)?.s.color }} />{row}
+            </td>
+            {cols.map((_, j) => {
+              const c = at.get(`${row}|${j}`);
+              return c ? <td key={j} className="lval" data-i={c.i} /> : <td key={j} className="lval">—</td>;
+            })}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
   const entries = mains.map(({ s, i }) => {
     const j = lastIdx(s.y), k = lastIdx(s.y, j);
     const d = delta && j >= 0 && k >= 0 ? s.y[j]! - s.y[k]! : null;
@@ -149,9 +231,9 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
         {!side && <div className="clegend" ref={legend}>{entries}</div>}
       </div>
       {live.length ? (
-        <div className={side ? "cbody side" : "cbody"}>
+        <div className={side ? (table ? "cbody side wide" : "cbody side") : "cbody"}>
           <div className="plot"><div ref={box} /><span className="xread" ref={xread} /></div>
-          {side && <div className="lside" ref={legend}>{entries}</div>}
+          {side && <div className="lside" ref={legend}>{table || entries}</div>}
         </div>
       ) : <div className="empty">no data yet</div>}
     </div>

@@ -41,13 +41,34 @@ export interface Source {
   val: number | null; // latest validation loss
 }
 
-export interface Mix {
-  sources: Source[];
-  step: number;
+/** A run's plan, worked out from its session's start record the way train.py works it out from its arguments. Every
+ * step count, token count and FLOP count the dashboard shows comes from here. */
+export interface Schedule {
   steps: number;
-  decayStart: number;
-  batch: number;
+  batch: number; // positions per step
+  bag: number; // tokens per position in the bag phase (token superposition); 1: no bag phase
+  bagEnd: number; // the bag phase is steps 0 to bagEnd - 1
+  decayStart: number; // the learning rate decays and the data mix switches from here
+  growStep: number | null; // depth growth, from layers to grownLayers
+  layers: number;
+  grownLayers: number;
+  fpt: number; // training FLOPs per position before growth
+  fptGrown: number; // and after
 }
+
+/** Where a run is at the start of a step: tokens read before it, and when it got there (null: not yet; for a running
+ * run's bag-phase end, when it should). */
+export type Pt = { step: number; tokens: number | null; t: number | null };
+
+export const bagAt = (s: Schedule, step: number) => (step < s.bagEnd ? s.bag : 1);
+/** Tokens read in steps from..to-1. */
+export const tokensRead = (s: Schedule, from: number, to: number) =>
+  (Math.max(0, to - from) + (s.bag - 1) * Math.max(0, Math.min(to, s.bagEnd) - from)) * s.batch;
+/** Training FLOPs of steps from..to-1: a position costs the same whether it holds one token or a bag. */
+export const flopsRead = (s: Schedule, from: number, to: number) => (Math.max(0, to - from) * s.fpt +
+  (s.growStep == null ? 0 : Math.max(0, to - Math.max(from, s.growStep)) * (s.fptGrown - s.fpt))) * s.batch;
+/** The bag phase's name wherever it is shown. */
+export const bagLabel = (s: Schedule) => `bag phase · bags of ${s.bag}`;
 
 export interface Run {
   name: string; // directory under runs/; an identifier, never shown
@@ -56,7 +77,7 @@ export interface Run {
   step: number;
   steps: number;
   tokens: number;
-  target: number;
+  target: number; // tokens read by the last step: so far, then by the schedule
   tokS: number;
   eta: number | null; // seconds of training left
   started: number | null;
@@ -65,12 +86,13 @@ export interface Run {
   cost: number;
   params: number | null;
   active: number | null;
-  flopsPerToken: number | null;
   train: TrainPoint[];
   val: ValPoint[];
   evals: EvalPoint[];
   evaluating: { step: number; started: number } | null; // a benchmark being scored right now
-  mix: Mix | null;
+  schedule: Schedule;
+  bagPhase: { from: Pt; to: Pt } | null;
+  sources: Source[]; // the data mix: none for a run started without --mix
   config: Record<string, any>;
   args: Record<string, any>;
 }

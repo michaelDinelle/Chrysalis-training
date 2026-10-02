@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Board, Run, parseLine } from "./runs.ts";
 import type { Telemetry } from "./telemetry.ts";
+import { flopsRead, tokensRead } from "./types.ts";
 
 const BATCH = 262144;
 const start = { event: "start", step: 0, arch: "chrysalis", steps: 100, tokens: 100 * BATCH, params: 634_765_566,
@@ -215,7 +216,7 @@ test("data mix of an extended run: each session switches to the decay mix at its
   const root = runDir([start, window(99, 3), { event: "done", step: 100 }, resume, window(169, 3)]);
   const run = new Run(root, "r");
   run.refresh();
-  const rows = Object.fromEntries(run.mix()!.sources.map((r) => [r.key, r]));
+  const rows = Object.fromEntries(run.sources().map((r) => [r.key, r]));
   // session 1: steps 0-74 stable, 75-99 decay; session 2 (decay from 150): 100-149 stable, 150-169 decay
   expect(rows.ew_hq!.drawn).toBeCloseTo(((75 + 50) * 0.75 + (25 + 20) * 0.5) * BATCH, 0);
 });
@@ -229,9 +230,47 @@ test("data mix: tokens drawn per source across the stable and decay phases, epoc
   const run = new Run(root, "r");
   run.refresh();
   run.records[0].args.data = join(root, "data");
-  const rows = Object.fromEntries(run.mix()!.sources.map((r) => [r.key, r]));
+  const rows = Object.fromEntries(run.sources().map((r) => [r.key, r]));
   // 90 steps: 75 in the stable phase (75% / 25%), 15 in the decay phase (50/50)
   expect(rows.ew_hq!.drawn).toBeCloseTo((75 * 0.75 + 15 * 0.5) * BATCH, 0);
   expect(rows.dclm!.epochs).toBeCloseTo((75 * 0.25 + 15 * 0.5) / 10, 6);
   expect([rows.ew_hq!.name, rows.ew_hq!.category]).toEqual(["Essential-Web HQ", "web"]);
+});
+
+test("a validation point sits at the tokens read so far, also while token superposition reads a bag per position", () => {
+  const bag = (step: number) => ({ ...window(step, 6), tokens_seen: (step + 1) * BATCH * 8 });
+  const run = new Run(runDir([start, bag(10), { step: 10, val: { mean: 5.4 } }, bag(20), window(30, 3),
+    { step: 40, val: { mean: 2.5 } }]), "r");
+  run.refresh();
+  expect(run.val().map((p) => p.tokens)).toEqual([11 * BATCH * 8, 41 * BATCH]);
+});
+
+test("a token-superposition run's planned tokens count the bag phase's extra tokens", () => {
+  const run = new Run(runDir([{ ...start, args: { ...start.args, tst_frac: 0.3, tst_bag: 8 } }, window(0, 11)]), "r");
+  run.refresh();
+  expect(run.notices().some((n) => n.text.includes(`${((100 + 7 * 30) * BATCH / 1e9).toFixed(2)}B tokens`))).toBe(true);
+});
+
+test("tokens drawn per source count the bag phase's bags", () => {
+  const run = new Run(runDir([{ ...start, args: { ...start.args, tst_frac: 0.3, tst_bag: 8 } }, window(49, 4)]), "r");
+  run.refresh();
+  const drawn = run.sources().reduce((x, s) => x + s.drawn, 0);
+  expect(drawn).toBeCloseTo((50 + 7 * 30) * BATCH, 0);
+});
+
+test("the schedule: a bag-phase position reads a bag but costs one position's FLOPs; growth costs the grown model's", () => {
+  const s = { steps: 100, batch: 10, bag: 8, bagEnd: 30, decayStart: 75, growStep: 50, layers: 8, grownLayers: 12, fpt: 2, fptGrown: 3 };
+  expect(tokensRead(s, 20, 40)).toBe((20 + 7 * 10) * 10);
+  expect(flopsRead(s, 0, 100)).toBe((100 * 2 + 50 * 1) * 10);
+});
+
+test("a bag-phase run's phase, planned total and validation sit on the same token counts", () => {
+  const bagged = (step: number) => ({ ...window(step, 6), tokens_seen: (step + 1) * BATCH * 8 });
+  const run = new Run(runDir([{ ...start, args: { ...start.args, tst_frac: 0.3, tst_bag: 8 } }, bagged(9),
+    { step: 9, val: { mean: 5.4 } }]), "r");
+  run.refresh();
+  const d = run.data(new Set(), 1);
+  expect([d.bagPhase!.from.tokens, d.bagPhase!.to.step, d.bagPhase!.to.tokens]).toEqual([0, 30, 30 * 8 * BATCH]);
+  expect(d.target).toBe((30 * 8 + 70) * BATCH);
+  expect(d.val[0]!.tokens).toBe(10 * 8 * BATCH);
 });
