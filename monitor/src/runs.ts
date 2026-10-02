@@ -154,12 +154,13 @@ export class Run {
     return this.records.findLast((r) => r.event === "start" || r.event === "resume" || r.event === "grow") ?? {};
   }
 
-  /** "Chrysalis 635M (95M active)": architecture and size, never the directory name. */
+  /** "Chrysalis 3 (646M, 94M active)": the run's name, as its numbered directory reads (chrysalis-3), else its
+   * architecture; then its size now. */
   title(): string {
-    const h = this.head(), n = this.size().params, name = ARCH[h.arch] ?? "Model";
+    const h = this.head(), n = this.size().params, m = /^([a-z]+)-(\d+)$/i.exec(this.name);
+    const name = m ? `${m[1]![0]!.toUpperCase()}${m[1]!.slice(1)} ${m[2]}` : ARCH[h.arch] ?? "Model";
     if (!n) return name;
-    return (h.config?.moe_experts ?? 0) > 0 && h.active_non_embed
-      ? `${name} ${params(n)} (${params(h.active_non_embed)} active)` : `${name} ${params(n)}`;
+    return `${name} (${params(n)}` + ((h.config?.moe_experts ?? 0) > 0 && h.active_non_embed ? `, ${params(h.active_non_embed)} active)` : ")");
   }
 
   train(): TrainPoint[] {

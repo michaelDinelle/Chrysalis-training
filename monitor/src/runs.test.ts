@@ -26,17 +26,20 @@ test("Python's NaN and Infinity parse as null", () => {
   expect(parseLine('{"step": 3, "loss": NaN, "gnorm": Infinity, "x": -Infinity}')).toEqual({ step: 3, loss: null, gnorm: null, x: null });
 });
 
-test("a run is named by its architecture and size, never its directory", () => {
-  const run = new Run(runDir([start]), "r");
+test("a run is named as its numbered directory reads (chrysalis-3: Chrysalis 3), else by its architecture; then its size", () => {
+  const run = new Run(runDir([start], undefined, "chrysalis-3"), "chrysalis-3");
   run.refresh();
-  expect(run.title()).toBe("Chrysalis 635M (95M active)");
+  expect(run.title()).toBe("Chrysalis 3 (635M, 95M active)");
+  const other = new Run(runDir([start]), "r");
+  other.refresh();
+  expect(other.title()).toBe("Chrysalis (635M, 95M active)");
 });
 
 test("a run that grows its depth is named by its size after the growth, with a notice", () => {
   const run = new Run(runDir([{ ...start, params: 452_936_304 }, window(0, 11), { event: "grow", step: 50, layers: 12,
     params: 646_188_840, flops_per_token: 920_935_152 }, window(50, 4)]), "r");
   run.refresh();
-  expect(run.title()).toBe("Chrysalis 646M (95M active)");
+  expect(run.title()).toBe("Chrysalis (646M, 95M active)");
   expect(run.notices().some((n) => n.text.includes("depth grew to 12 layers (646M parameters)"))).toBe(true);
 });
 
