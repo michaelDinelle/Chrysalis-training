@@ -2,7 +2,14 @@
 
 A state-of-the-art LLM pretraining stack built from the open labs' September 2026 techniques. Development runs on a single rented RTX 5090. The architecture and harness are built to scale out to H100/B200 clusters.
 
-**Status (2026-10-01):**
+**Status (2026-10-02):**
+- **Chrysalis 4 beats Chrysalis 2 at equal compute, and its architecture is locked for the next runs:** validation loss
+  2.026 against 2.102 (2.166 against 2.186 without the code source), CORE 0.154 (GPT-3 Small, est.: 0.148), answer loss
+  2.787 against 2.884. Same size, steps and compute as Chrysalis 2. It adds MoME at the MoME paper's settings and
+  token superposition done right: bags of 8 for 20% of steps, with the memory training through the bags. With the
+  scorer fix that followed, it runs at Chrysalis 2's speed. The diagnosis, research, screens and result are in
+  [research/11-chrysalis-4.md](research/11-chrysalis-4.md); logs in [results/2026-10-02_chrysalis-4](results/2026-10-02_chrysalis-4/);
+  weights on the Mac in `checkpoints/chrysalis-4`.
 - **Chrysalis 2 matches GPT-3 Small:** CORE 0.149 (GPT-3 Small, est.: 0.148; GPT-2 Small: 0.114), answer loss 2.884,
   validation loss 2.102. Same size and tokens as the first run (646M total, 94M active, 1.9B tokens) on 12% less compute
   (1.55e18 FLOPs, ~1/150 of GPT-3 Small's), about 5 hours on one RTX 5090. It adds three levers that won the screens

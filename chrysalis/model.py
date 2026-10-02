@@ -62,6 +62,8 @@ class Config:
     nitp: float = 0.0            # NITP auxiliary loss weight (arXiv 2605.24956, research/10); 0 = off
     mome_rows: int = 0           # MoME memory rows per full-attention layer (arXiv 2609.15126); 0 = off
     mome_slots: int = 6          # memory slots per row; the gate reads 2 per head
+    mome_bags: bool = True       # token superposition: bags read the mean of their tokens' rows (False: Chrysalis 3, off)
+    moe_global_balance: bool = False  # Quantile Balancing once per optimizer step over the whole batch (False: per micro-batch)
 
 
 RUNGS = {  # RECIPE.md size ladder: (d, layers, d_ff)
@@ -171,7 +173,11 @@ class MoME(nn.Module):
         nn.init.zeros_(self.mix.bias)
 
     def forward(self, x, idx):
-        mem = self.table[idx.remainder(self.rows)]  # [N, slots, hd]
+        if idx.dim() == 2:  # a bag of tokens (token superposition) reads the mean of its tokens' rows, as its input is the
+            ok = (idx >= 0)[..., None, None]  # mean of their embeddings: the memory trains through the bag phase too
+            mem = (self.table[idx.clamp(min=0).remainder(self.rows)] * ok).sum(1) / ok.sum(1).clamp(min=1)
+        else:
+            mem = self.table[idx.remainder(self.rows)]  # [N, slots, hd]
         top, a = self.gate(x).view(-1, self.heads, self.slots).float().topk(2, dim=-1)  # [N, heads, 2]
         w = torch.sigmoid(top)
         w = w / w.sum(-1, keepdim=True)
@@ -197,7 +203,7 @@ class Attention(nn.Module):
     def forward(self, x, seq, cache=None, idx=None):
         n = x.shape[0]
         q, k, v = self.qkv(x).view(n, -1, self.hd).split([self.h, self.kvh, self.kvh], dim=1)
-        if self.mome is not None and idx is not None and idx.dim() == 1:  # (bags of tokens skip the memory)
+        if self.mome is not None and idx is not None and (idx.dim() == 1 or self.c.mome_bags):
             v = v + self.mome(x, idx).to(v.dtype)
         q = rope(self.qn(q), seq.pos, self.c.rope_frac, self.c.rope_theta)
         k = rope(self.kn(k), seq.pos, self.c.rope_frac, self.c.rope_theta)
@@ -536,6 +542,7 @@ class MoE(nn.Module):
     def __init__(self, c):
         super().__init__()
         self.E, self.k, self.clamp, self.recompute = c.moe_experts, c.moe_topk, c.clamp, c.moe_recompute
+        self.global_balance, self._step_scores = c.moe_global_balance, []
         f = c.d_ff // (c.moe_topk + c.moe_shared)
         self.router = nn.Linear(c.d, self.E, bias=False)  # AdamW: Muon destabilized the router in Qwen's runs
         self.register_buffer("bias", torch.zeros(self.E))
@@ -560,6 +567,8 @@ class MoE(nn.Module):
         """Refresh the bf16 expert weights if the fp32 ones changed: an optimizer step or checkpoint load bumps their
         version, .cuda() moves their storage. Runs eagerly (Model.forward calls it before the compiled blocks), so
         compiled code sees buffers that never change identity. Writes through .data bypass the version counter."""
+        if self._synced == "lean":  # drop_masters(): the bf16 copies are all there is
+            return
         key = tuple((w._version, w.data_ptr()) for w in (self.w_gu, self.w_down))
         if key != self._synced:
             if self.fp8:
@@ -570,6 +579,15 @@ class MoE(nn.Module):
                 self.wb_gu.copy_(self.w_gu)
                 self.wb_down.copy_(self.w_down)
             self._synced = key
+
+    @torch.no_grad()
+    def drop_masters(self):
+        """Inference only: keep the bf16 copies the kernels compute from and free the fp32 weights, which only training
+        reads. A scorer sharing the GPU with a trainer needs ~1.7 GB less on Chrysalis 4; its scores are unchanged."""
+        self.sync()
+        for w in (self.w_gu, self.w_down):
+            w.data = torch.empty(0, dtype=w.dtype, device=w.device)
+        self._synced = "lean"
 
     def use_fp8(self):
         """Switch the expert matmuls to FP8: e4m3 weight caches (and their transposes) replace the bf16 ones."""
@@ -601,7 +619,7 @@ class MoE(nn.Module):
         order = torch.argsort(e, stable=True)
         counts = torch.zeros(self.E, dtype=e.dtype, device=e.device).scatter_add_(0, e, torch.ones_like(e))  # bincount syncs
         if self.training:  # no state changes here: a recomputed forward (activation checkpointing) must route identically
-            self._pending = (counts, self._rebalance(scores))
+            self._pending = (counts, scores[::4].clone() if self.global_balance else self._rebalance(scores))
         # K6 grouped GEMM over expert-sorted rows: no padding, no zero-fill, no host sync (kernels/grouped_gemm.py).
         offs = F.pad(counts.cumsum(0), (1, 0)).to(torch.int32)
         tiles = tile_map(counts, n * self.k)
@@ -661,12 +679,25 @@ class MoE(nn.Module):
 
     @torch.no_grad()
     def commit(self):
-        """After a micro-batch's backward: count its routing and apply the balancing bias for the next micro-batch."""
+        """After a micro-batch's backward: count its routing and apply the balancing bias for the next micro-batch (or,
+        with global balancing, keep its sampled scores for step_balance)."""
         if getattr(self, "_pending", None) is not None:
-            counts, bias = self._pending
+            counts, out = self._pending
             self.load += counts
-            self.bias.copy_(bias)  # the bias is not a trained parameter
+            if self.global_balance:
+                self._step_scores.append(out)
+            else:
+                self.bias.copy_(out)  # the bias is not a trained parameter
             self._pending = None
+
+    @torch.no_grad()
+    def step_balance(self, iters=4):
+        """Global-batch balancing (Kimi K3): one Quantile Balancing solve per optimizer step over every micro-batch's
+        sampled scores, applied from the next step. Balancing each 4-sequence micro-batch instead forces every few
+        sequences onto all experts, the worst setting in Qwen's study (arXiv 2501.11873)."""
+        if self._step_scores:
+            self.bias.copy_(self._rebalance(torch.cat(self._step_scores), iters, stride=1))
+            self._step_scores = []
 
     @torch.no_grad()
     def balance(self):

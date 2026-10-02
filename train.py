@@ -24,6 +24,7 @@ On the GPU box, rental/launch.sh runs this in the background with the CORE score
 import argparse
 import copy
 import dataclasses
+import gc
 import json
 import math
 import os
@@ -55,6 +56,8 @@ ap.add_argument("--batch-tokens", type=int, default=262144)
 ap.add_argument("--micro-tokens", type=int, default=16384)
 ap.add_argument("--lr", type=float, default=0.008, help="calibrated at rung A (experiments/a_lr_sweep.sh)")
 ap.add_argument("--wd", type=float, default=0.1)
+ap.add_argument("--embed-lr", type=float, default=None, help="input embedding's peak LR, no weight decay (default: --lr)")
+ap.add_argument("--table-lr", type=float, default=None, help="memory tables' peak LR (default: 5x --lr)")
 ap.add_argument("--warmup", type=int, default=100)
 ap.add_argument("--keep-decay", action="store_true", help="extending a run in its decay: keep it, stretching the rest of the "
                 "decay over the new steps so the learning rate goes on from where it is (default: redo the decay at the "
@@ -122,7 +125,7 @@ tst_step, grow_step = int(args.tst_frac * steps), int(args.grow_at * steps) if a
 def make(c):
     """The model at config c with its optimizers (built before to_fp8, which keeps the same Parameters)."""
     m = Model(c).cuda()
-    mu, ad = build(m, args.lr, args.wd)
+    mu, ad = build(m, args.lr, args.wd, embed_lr=args.embed_lr, table_lr=args.table_lr)
     if not args.no_fp8:
         to_fp8(m)
     return m, mu, ad
@@ -213,10 +216,13 @@ def grow():
         for o_old, o_new in ((muon, mu), (adamw, ad)):
             if q in o_old.state:
                 o_new.state[p] = {k: v.clone() if torch.is_tensor(v) else v for k, v in o_old.state[q].items()}
-    del model, old, old_p
-    torch.cuda.empty_cache()
-    cfg, model, muon, adamw = final_cfg, new, mu, ad
+    cfg, model, muon, adamw = final_cfg, new, mu, ad  # drops the old model, its optimizers' states and MoE list
     opts, moes, fpt = (muon, adamw), [m for m in model.modules() if isinstance(m, MoE)], flops_per_token(model, args.seq_len)
+    del new, mu, ad, old, old_p
+    torch._dynamo.reset()  # compiled graphs hold the old blocks; the grown model compiles anew anyway
+    gc.collect()
+    torch.cuda.empty_cache()  # only now is the old model's memory free to hand back (the scorer shares the card)
+    torch.cuda.reset_peak_memory_stats()  # the log's mem_gb is the grown model's own peak from here
     if not args.no_compile:
         compile_blocks(model)
 
@@ -289,6 +295,8 @@ for step in range(start_step, steps):
         skipped += 1
         emit(event="skip", step=step, reason="non-finite gradient norm")
     model.zero_grad(set_to_none=True)
+    for m in moes:
+        m.step_balance()
     moe_imbalance = torch.stack([m.balance() for m in moes] or [torch.ones((), device="cuda")]).max()
     if ema is not None and step >= decay_step:  # the EMA starts from the weights at the start of the decay phase
         with torch.no_grad():

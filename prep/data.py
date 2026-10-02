@@ -230,11 +230,12 @@ def train_tokenizer(sample_gb):
         assert tok.decode(tok.encode(sample_texts[0]).ids) == sample_texts[0], name
 
 
-def tokenize(name, max_tokens, val_tokens=20_000_000):
+def tokenize(name, max_tokens, val_tokens=20_000_000, out=None):
+    """out: the pool's folder under tokens/ (default: the source's name), e.g. a bigger pool built beside the live one."""
     from tokenizers import Tokenizer
 
     tok = Tokenizer.from_file(f"{DATA}/tokenizer.json")
-    out = f"{DATA}/tokens/{name}"
+    out = f"{DATA}/tokens/{out or name}"
     os.makedirs(out, exist_ok=True)
     val_file, train_files = files_of(name)
     counts = {}
@@ -287,8 +288,9 @@ if __name__ == "__main__":
     k = sub.add_parser("tokenize")
     k.add_argument("source", choices=list(SOURCES))
     k.add_argument("--tokens", type=float, required=True)
+    k.add_argument("--out", help="pool folder under tokens/ (default: the source's name)")
     a = ap.parse_args()
     if a.cmd == "tokenizer":
         train_tokenizer(a.sample_gb)
     else:
-        tokenize(a.source, int(a.tokens))
+        tokenize(a.source, int(a.tokens), out=a.out)

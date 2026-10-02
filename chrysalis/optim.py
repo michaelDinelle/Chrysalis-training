@@ -71,24 +71,30 @@ class Muon(torch.optim.Optimizer):
             p.add_(o + decay * p * ((o * p) > 0), alpha=-lr)
 
 
-def build(model, lr, weight_decay=0.1, betas=(0.9, 0.95)):
-    """(Muon over every Proj, AdamW over the rest). Scalars like A_log, dt_bias and sinks get no weight decay."""
+def build(model, lr, weight_decay=0.1, betas=(0.9, 0.95), embed_lr=None, table_lr=None):
+    """(Muon over every Proj, AdamW over the rest). Scalars like A_log, dt_bias and sinks get no weight decay.
+    embed_lr: the input embedding's own peak LR and no weight decay (a row only learns when its token appears); None: as
+    the rest. table_lr: Engram / MoME memory tables' peak LR (default 5x lr)."""
     projs = [(m.weight, (m.weight.shape[0] // m.heads, m.weight.shape[1])) for m in model.modules() if isinstance(m, Proj)]
     for m in model.modules():
         if isinstance(m, MoE):  # each expert's gate, up and down matrices separately
             projs += [(m.w_gu, (m.f, m.w_gu.shape[2])), (m.w_down, tuple(m.w_down.shape[1:]))]
     muon_ids = {id(p) for p, _ in projs}
-    decay, no_decay, tables = [], [], []
+    decay, no_decay, tables, embed = [], [], [], []
     for name, p in model.named_parameters():
         if id(p) in muon_ids:
             continue
         if name.endswith(("engram.table", "mome.table")):
             tables.append(p)
+        elif embed_lr is not None and name == "embed.weight":
+            embed.append(p)
         else:
             (no_decay if p.ndim < 2 and not name.endswith(".w") else decay).append(p)
     groups = [dict(params=decay, weight_decay=weight_decay, lr_max=lr), dict(params=no_decay, weight_decay=0.0, lr_max=lr)]
     if tables:  # Engram and MoME memory: Adam at 5x LR, no weight decay (DeepSeek V4.1; research/02)
-        groups.append(dict(params=tables, weight_decay=0.0, lr_max=5 * lr))
+        groups.append(dict(params=tables, weight_decay=0.0, lr_max=5 * lr if table_lr is None else table_lr))
+    if embed:
+        groups.append(dict(params=embed, weight_decay=0.0, lr_max=embed_lr))
     adamw = torch.optim.AdamW(groups, lr=lr, betas=betas, eps=1e-10, fused=True)
     for g in adamw.param_groups:
         g["lr"] = g["lr_max"]

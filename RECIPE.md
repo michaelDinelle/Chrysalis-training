@@ -1,5 +1,16 @@
 # Recipe v0 (2026-09-29)
 
+**Locked recipe (2026-10-02): Chrysalis 4.** It is v0 below as screened, plus five changes; the evidence is in
+[research/10-next-run.md](research/10-next-run.md) and [research/11-chrysalis-4.md](research/11-chrysalis-4.md):
+- **MoME memory instead of Engram, at the MoME paper's settings.** One row per token (`mome_rows` = vocabulary) and table
+  LR 0.2 (`--table-lr`).
+- **Depth growth from 8 to 12 layers at 50%** (`--grow-at 0.5`), at **LR 0.004**.
+- **Token superposition.** Bags of 8 tokens for the first 20% of steps (`--tst-frac 0.2 --tst-bag 8`), with MoME
+  reading the mean of each bag's rows, so it trains through the bags.
+- **Data pools sized so that no source is read more than once.** Bags read 2.4× the positions' text.
+- **The decay stays 25%:** a 50% decay starts at the growth and screened worse. **No NVFP4 for now:** at most 3% faster
+  on our shapes, and the 5090 has no hardware stochastic rounding.
+
 This is a draft built from the research in [research/](research/). Anything marked **ablate** is tested on the size ladder before it becomes a default.
 
 Evidence pointers:

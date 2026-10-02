@@ -145,6 +145,48 @@ def test_bags():
     print("ok  token-superposition bags stay inside documents")
 
 
+def test_global_balance():
+    """Global-batch balancing: the bias is set once per optimizer step from every micro-batch's sampled scores (every
+    4th token), matching a Quantile Balancing solve over their concatenation; it doesn't move within a step."""
+    import dataclasses
+    from chrysalis.model import MoE
+    from kernels.reference import quantile_balance
+    torch.manual_seed(0)
+    m = MoE(dataclasses.replace(Config(), d=64, d_ff=256, moe_experts=8, moe_topk=2, moe_shared=1,
+                                moe_global_balance=True)).cuda().train()
+    with torch.no_grad():
+        m.router.weight.normal_()
+    sampled = []
+    for _ in range(3):
+        x = torch.randn(512, 64, device="cuda")
+        m(x)
+        sampled.append(torch.sqrt(F.softplus(m.router(x).float()))[::4])
+        m.commit()
+        assert (m.bias == 0).all()
+    m.step_balance()
+    ref = quantile_balance(torch.cat(sampled), torch.zeros(8, device="cuda"), 2, 4, 1)
+    assert torch.allclose(m.bias, ref, atol=1e-5), (m.bias, ref)
+    print("ok  global-batch balancing solves once per step over every micro-batch")
+
+
+def test_mome_bags():
+    """Token superposition: a bag reads the mean of its tokens' memory rows, empty slots skipped. The slot choice and the
+    gates depend only on the hidden state, so a bag's memory read is the mean of its tokens' reads; a bag of one token
+    reads exactly what the token does, and every token in a bag gets a gradient."""
+    import dataclasses
+    from chrysalis.model import MoME
+    torch.manual_seed(0)
+    c = dataclasses.replace(Config(), d=64, mome_rows=50, mome_slots=4)
+    m = MoME(c, 2, 16).cuda()
+    x, a, b = torch.randn(7, 64, device="cuda"), torch.randint(0, 500, (7,), device="cuda"), torch.randint(0, 500, (7,), device="cuda")
+    none = torch.full_like(a, -1)
+    assert torch.allclose(m(x, torch.stack([a, none, none], 1)), m(x, a), atol=1e-6)
+    assert torch.allclose(m(x, torch.stack([a, b, none], 1)), (m(x, a) + m(x, b)) / 2, atol=1e-6)
+    m(x, torch.stack([a, b], 1)).sum().backward()
+    assert (m.table.grad[b % 50].abs().sum((1, 2)) > 0).all()
+    print("ok  MoME reads the mean of a bag's memory rows")
+
+
 def test_decontamination():
     """prep.data.dirty: a SQuAD passage and a re-cased, re-punctuated copy of it are caught inside a longer document;
     coqa's instruction (in every coqa row) and ordinary text are not."""
@@ -165,6 +207,8 @@ def test_decontamination():
 
 if __name__ == "__main__":
     test_bags()
+    test_mome_bags()
+    test_global_balance()
     test_decontamination()
     test_moe_matches_naive()
     test_quantile_balancing()

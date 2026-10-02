@@ -31,7 +31,7 @@ from tokenizers import Tokenizer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from chrysalis.generate import device  # noqa: E402
-from chrysalis.model import Config, Model, Seq  # noqa: E402
+from chrysalis.model import Config, Model, MoE, Seq  # noqa: E402
 
 DEVICE = device()  # CUDA on the GPU box; on a Mac the model's PyTorch paths on MPS (same scores, slower)
 
@@ -231,12 +231,15 @@ def load(model, path, ema=False):
 
     meta = json.load(open(os.path.join(path, "meta.json")))
     cfg = Config(**{k: tuple(v) if isinstance(v, list) else v for k, v in meta["config"].items()})
-    if model is None or model.c != cfg:
-        model = None  # free the old model's memory before building the new one
-        model = Model(cfg).to(DEVICE).eval()
-    # staged on the CPU: loading straight to the GPU would briefly hold a second copy of the weights there
+    model = None  # free the previous checkpoint's model before building this one
+    # built and loaded on the CPU, so the device only ever holds what scoring reads: the MoE experts' bf16 copies, not
+    # their fp32 weights (the scorer shares the GPU with a trainer)
+    model = Model(cfg).eval()
     model.load_state_dict(load_file(os.path.join(path, "ema.safetensors" if ema else "model.safetensors")))
-    return model, meta
+    for m in model.modules():
+        if isinstance(m, MoE):
+            m.drop_masters()
+    return model.to(DEVICE), meta
 
 
 def record(run, meta, scores, per_task, started):
