@@ -2,9 +2,15 @@
 
 A state-of-the-art LLM pretraining stack built from the open labs' September 2026 techniques. Development runs on a single rented RTX 5090. The architecture and harness are built to scale out to H100/B200 clusters.
 
-**Status (2026-09-30):**
-- The architecture, kernels and training harness are built and tested on the 5090.
-- 9.5B tokens are prepared.
+**Status (2026-10-01):**
+- **Chrysalis 2 matches GPT-3 Small:** CORE 0.149 (GPT-3 Small, est.: 0.148; GPT-2 Small: 0.114), answer loss 2.884,
+  validation loss 2.102. Same size and tokens as the first run (646M total, 94M active, 1.9B tokens) on 12% less compute
+  (1.55e18 FLOPs, ~1/150 of GPT-3 Small's), about 5 hours on one RTX 5090. It adds three levers that won the screens
+  ([results/2026-10-01_screens](results/2026-10-01_screens/report.txt)): MoME memory instead of Engram, depth growth
+  (8 -> 12 layers at half-way) and learning rate 0.004. Scores and logs:
+  [results/2026-10-01_chrysalis-2](results/2026-10-01_chrysalis-2/); weights on the Mac in `checkpoints/chrysalis-2`.
+- The architecture, kernels and training harness are built and tested on the 5090. The training data (5.4B tokens)
+  is decontaminated against the 22 CORE tasks.
 - First full run: Chrysalis 635M (95M active), 7,238 steps (1.9B tokens) in 5.9 hours on one RTX 5090, for $5.19 of
   GPU time. CORE 0.130 on 500 examples per task (GPT-2 Small: 0.114), validation loss 2.141 (the run is
   `runs/b-chrysalis`; its checkpoints are on the Mac in `checkpoints/archive/b-chrysalis-7238`). An extension to 10,000
