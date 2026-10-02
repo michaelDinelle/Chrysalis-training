@@ -144,9 +144,8 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
   return (
     <div className="chart">
       <div className="chead">
-        <div className="ctitle" title={hint}>
-          {group && <span className="muted">{group}/</span>}<b>{name}</b>{sub && <span className="csub">{sub}</span>}
-        </div>
+        <div className="ctitle" title={hint}>{group && <span className="muted">{group}/</span>}<b>{name}</b></div>
+        {sub && <span className="csub" title={sub}>{sub}</span>}
         {!side && <div className="clegend" ref={legend}>{entries}</div>}
       </div>
       {live.length ? (

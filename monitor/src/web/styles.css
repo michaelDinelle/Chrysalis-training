@@ -83,11 +83,10 @@ button.more:hover { color: var(--text); }
 .chart { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px 2px; min-width: 0; }
 .chead { display: flex; align-items: baseline; gap: 12px; height: 19px; white-space: nowrap; }
 /* crowded headers stay on one line: the chart's name never shrinks; its subtitle and the legend's run names shorten */
-.ctitle { flex: 1 1 auto; min-width: 0; display: flex; align-items: baseline; font-family: var(--mono); font-size: 12px; }
-.ctitle > b, .ctitle > .muted { flex: none; }
+.ctitle { flex: none; font-family: var(--mono); font-size: 12px; }
 .ctitle b { font-weight: 600; }
-.csub { color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin-left: 8px; font-size: 11px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.clegend { flex: 0 1 auto; min-width: 0; display: flex; gap: 12px; font-size: 11.5px; }
+.csub { flex: 0 1 auto; color: var(--muted); font-family: -apple-system, BlinkMacSystemFont, sans-serif; font-size: 11px; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.clegend { flex: 0 1 auto; min-width: 0; margin-left: auto; display: flex; gap: 12px; font-size: 11.5px; }
 .lentry { white-space: nowrap; display: inline-flex; align-items: baseline; min-width: 0; }
 .lentry > * { flex: none; }
 .clegend .lname { flex: 0 1 auto; min-width: 5ch; overflow: hidden; text-overflow: ellipsis; }
@@ -95,7 +94,7 @@ button.more:hover { color: var(--text); }
 .lname { color: var(--muted); margin-right: 6px; }
 .lval { font-family: var(--mono); font-variant-numeric: tabular-nums; display: inline-block; min-width: 7.5ch; text-align: right; }
 .cbody.side { display: grid; grid-template-columns: minmax(0, 1fr) 176px; gap: 8px; align-items: center; }
-.lside { display: flex; flex-direction: column; gap: 2px; font-size: 11px; }
+.lside { display: flex; flex-direction: column; gap: 2px; font-size: 11px; max-height: 190px; overflow-y: auto; }  /* never taller than the plot */
 .lside .lentry { display: grid; grid-template-columns: 12px minmax(0, 1fr) auto; align-items: baseline; }
 .lside .lname { overflow: hidden; text-overflow: ellipsis; }
 .plot { position: relative; }
