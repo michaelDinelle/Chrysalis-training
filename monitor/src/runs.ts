@@ -323,7 +323,17 @@ export class Run {
     const evals = this.evalRecords().filter((e) => e.started != null), live = this.evaluating(now);
     const shared = (p: TrainPoint) => p.t != null &&
       (evals.some((e) => p.t! > e.started && p.t! <= e.time + 30) || (live != null && p.t > live.started));
-    const rate = median(tr.slice(-60).filter((p) => p.step > 0 && p.tokS && !shared(p)).map((p) => p.tokS!)) || tokS;
+    // The ETA is in compute, not tokens: a token-superposition step reads tst_bag times the tokens for the same work,
+    // and after depth growth a step costs more. Remaining FLOPs ÷ the recent FLOP rate.
+    const a = h.args ?? {}, c = h.config ?? {}, batch = a.batch_tokens ?? 0;
+    const tstStep = Math.floor((a.tst_frac ?? 0) * steps), bag = a.tst_bag ?? 1;
+    const growStep = a.grow_at ? Math.floor(a.grow_at * steps) : -1;
+    const fptStart = this.sessions()[0]?.r.flops_per_token || 1, grow = this.records.findLast((r) => r.event === "grow"); // 1: an old log, count positions
+    const lm = 6 * (c.d ?? 0) * (c.vocab ?? 0); // the LM head's share, which growth leaves as it is
+    const fptGrown = grow?.flops_per_token ?? fptStart + ((fptStart - lm) * ((c.layers ?? 0) - (c.attn_every ?? 4))) / (c.layers || 1);
+    const fptAt = (s: number) => (growStep < 0 ? h.flops_per_token || 1 : s >= growStep ? fptGrown : fptStart);
+    const flopRate = median(tr.slice(-60).filter((p) => p.step > 0 && p.tokS && !shared(p))
+      .map((p) => (p.tokS! / (p.step < tstStep ? bag : 1)) * fptAt(p.step)));
     const step = tr.length ? tr.at(-1)!.step + 1 : 0, every = evals.length > 1 ? evals[1]!.step - evals[0]!.step : 0;
     const lost = evals.map((e) => sharedCost(e, tr)).filter((c) => c.speed != null).map((c) => c.seconds * (1 - c.speed!));
     const ahead = every > 0 && lost.length ? Math.floor((steps - 1) / every) - Math.floor(step / every) : 0;
@@ -335,7 +345,9 @@ export class Run {
     }
     return {
       name: this.name, title: this.title(), status, step, steps,
-      tokens, target, tokS, eta: running && rate && target > tokens ? (target - tokens) / rate + overhead : null,
+      tokens, target, tokS, eta: running && flopRate && step < steps
+        ? ((growStep < 0 ? (steps - step) * fptAt(step) : Math.max(0, growStep - step) * fptStart +
+          (steps - Math.max(step, growStep)) * fptGrown) * batch) / flopRate + overhead : null,
       started: this.t(0), last, gpuHours: busy / 3600, cost: (busy / 3600) * price,
       params: this.size().params ?? null, active: h.active_non_embed ?? null, flopsPerToken: this.size().flops_per_token ?? null,
       train: tr, val: va, evals: this.evals(tr), evaluating: this.evaluating(now), mix: this.mix(tr, va), config: h.config ?? {},

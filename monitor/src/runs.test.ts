@@ -62,6 +62,19 @@ test("an alert when benchmark scores fall more than two intervals behind trainin
   expect(run.notices().some((n) => n.text.includes("no benchmark score"))).toBe(false);
 });
 
+test("ETA in compute: token superposition's bags and depth growth's costlier steps are both priced in", () => {
+  // 100 steps, bags of 8 for the first 25, the depth grows 8 -> 12 layers at step 50; 1,000 positions/s throughout
+  const F = 700e6, lm = 6 * 768 * 65536, grown = F + ((F - lm) * (8 - 4)) / 8, sec = BATCH / 1000;
+  const head = { ...start, flops_per_token: F, config: { d: 768, vocab: 65536, layers: 8, attn_every: 4, moe_experts: 32 },
+    args: { ...start.args, tst_frac: 0.25, tst_bag: 8, grow_at: 0.5 } };
+  const now = 1000 + 10 * sec;
+  const run = new Run(runDir([head, ...[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((s) => window(s, 6, 8 * 1000, 1000 + s * sec))]), "r");
+  run.refresh();
+  const eta = run.data(new Set(["r"]), 0.5, now).eta!;
+  const expected = ((50 - 11) * F + 50 * grown) * BATCH / (1000 * F);
+  expect(Math.abs(eta - expected) / expected).toBeLessThan(0.01);
+});
+
 test("only top-level runs are main runs; grouped experiments stay off the page", () => {
   const root = runDir([start]);
   mkdirSync(join(root, "speedrun", "a"), { recursive: true });
