@@ -44,26 +44,6 @@ export const evalSeries = (runs: Run[], colors: string[], key: string, view: Vie
   return { label: r.title, x: pts.map((p) => x(p)!), y: pts.map((p) => p.bench[key] ?? null), color: colors[i]!, points: true };
 });
 
-// CORE's 22 tasks in the Mosaic Eval Gauntlet's categories (llm-foundry scripts/eval/yamls/eval_gauntlet_v0.1.yaml),
-// the suite DCLM drew CORE from: [short name, full name, tasks].
-export const CATEGORIES: [string, string, string[]][] = [
-  ["knowledge", "world knowledge", ["jeopardy", "bigbench_qa_wikidata", "arc_easy", "arc_challenge"]],
-  ["commonsense", "commonsense reasoning", ["copa", "commonsense_qa", "piqa", "openbook_qa"]],
-  ["language", "language understanding", ["lambada_openai", "hellaswag_zeroshot", "hellaswag", "winograd", "winogrande",
-    "bigbench_language_identification"]],
-  ["symbolic", "symbolic problem solving", ["bigbench_dyck_languages", "agi_eval_lsat_ar", "bigbench_cs_algorithms",
-    "bigbench_operators", "bigbench_repeat_copy_logic"]],
-  ["reading", "reading comprehension", ["squad", "coqa", "boolq"]],
-];
-
-/** CORE per category: the mean centered accuracy of its tasks at each evaluation; each run gets its own dash. */
-/** One category's mean centered accuracy over training, a line per run in the run's own color. */
-export const categorySeries = (runs: Run[], colors: string[], tasks: string[], view: View): Series[] => runs.map((r, i) => {
-  const x = xOf(r, view), pts = r.evals.filter((p) => x(p) != null);
-  return { label: r.title, x: pts.map((p) => x(p)!), color: colors[i]!, points: true,
-    y: pts.map((p) => (tasks.every((t) => p.tasks[t] != null) ? tasks.reduce((s, t) => s + p.tasks[t]!, 0) / tasks.length : null)) };
-});
-
 const gpuSeries = (s: State, fields: [keyof State["telemetry"][number], string][], scale = 1): Series[] => {
   const t0 = Math.min(...s.runs.map((r) => r.started ?? Infinity), s.telemetry[0]?.time ?? Infinity);
   return fields.map(([f, label], i) => ({ label, x: s.telemetry.map((p) => (p.time - t0) / 3600),

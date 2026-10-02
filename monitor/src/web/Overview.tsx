@@ -3,7 +3,7 @@
 import { useState } from "react";
 import type { Run, State } from "../types.ts";
 import { Chart, type Ref } from "./Chart.tsx";
-import { CATEGORIES, categorySeries, Controls, evalSeries, Grid, hardware, training, type View, xFmt, xLabel } from "./Charts.tsx";
+import { Controls, evalSeries, Grid, hardware, training, type View, xFmt, xLabel } from "./Charts.tsx";
 import { Composition } from "./Composition.tsx";
 import { ago, dur, fmt, int, local } from "./format.ts";
 import { Setup } from "./Setup.tsx";
@@ -120,7 +120,6 @@ const unscored = (evals: State["runs"][number]["evals"], key: string) => {
 function Benchmarks({ state, colors, view, theme }: { state: State; colors: string[]; view: View; theme: string }) {
   const evals = state.runs.flatMap((r) => r.evals);
   const keys = [...new Set(evals.flatMap((e) => Object.keys(e.bench)))].filter((k) => k in BENCH);
-  const byCategory = evals.some((e) => Object.keys(e.tasks).length);
   const cores = evals.map((e) => e.bench.CORE).filter((x): x is number => x != null);
   const now = Math.max(...state.runs.map((r) => (view.x === "tokens" ? r.tokens : view.x === "step" ? r.step
     : r.started ? (r.last - r.started) / 3600 : 0))); // the axis reaches the present, not just the last score
@@ -141,15 +140,6 @@ function Benchmarks({ state, colors, view, theme }: { state: State; colors: stri
         </div>
       ) : (
         <div className="card muted">No benchmark results yet. Checkpoints are scored as the run trains (eval/core.py --watch).</div>
-      )}
-      {keys.length > 0 && byCategory && (
-        <div className="grid cats">
-          {CATEGORIES.map(([name, full, tasks]) => (
-            <Chart key={name} title={`CORE / ${name}`} hint={`${full}: mean centered accuracy of ${tasks.join(", ")}`}
-              series={categorySeries(state.runs, colors, tasks, view)} xName={view.x} xLabel={xLabel(view)}
-              yLabel="centered accuracy" xFmt={xFmt(view)} theme={theme} xMax={now} zero />
-          ))}
-        </div>
       )}
     </>
   );
