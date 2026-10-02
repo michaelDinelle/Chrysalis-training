@@ -14,7 +14,7 @@ A state-of-the-art LLM pretraining stack built from the open labs' September 202
 - First full run: Chrysalis 635M (95M active), 7,238 steps (1.9B tokens) in 5.9 hours on one RTX 5090, for $5.19 of
   GPU time. CORE 0.130 on 500 examples per task (GPT-2 Small: 0.114), validation loss 2.141. Its weights at nine
   steps (2,000 to 7,238) are on the Mac in `checkpoints/chrysalis-1`, with the run's logs in `logs/`. An extension to
-  10,000 steps, branched from step 5,000, was stopped at step 7,023; only its logs are kept (`logs/10k-branch`).
+  10,000 steps, branched from step 5,000, was stopped at step 7,023 and discarded.
 
 ## Goal
 

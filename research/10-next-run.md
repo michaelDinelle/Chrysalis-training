@@ -3,7 +3,7 @@
 Evidence:
 - The 2026 research pass of 2026-09-30, numbered in Sources below. Its readers worked from full texts unless marked (P). The
   abstracts of [3], [11], [12] and [17] were re-checked on 2026-10-01.
-- Our first full run (checkpoints/archive/b-chrysalis-7238).
+- Our first full run (checkpoints/chrysalis-1).
 - Memory and speed measured on the RTX 5090 on 2026-10-01 (§4).
 
 ## 1. Where we are
