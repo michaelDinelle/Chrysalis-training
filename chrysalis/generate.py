@@ -1,7 +1,7 @@
 """Text generation from a checkpoint on CUDA, a Mac (MPS) or a CPU: load the weights, run the prompt once (prefill),
 then decode one token at a time, each layer's state carried in a Cache (chrysalis/model.py).
 
-  python -m chrysalis.generate checkpoints/b-chrysalis/step_0002000 "The capital of France is" [--max-tokens 64]
+  python -m chrysalis.generate checkpoints/chrysalis-1/step_0002000 "The capital of France is" [--max-tokens 64]
 """
 import argparse
 import json

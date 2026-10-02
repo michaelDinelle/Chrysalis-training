@@ -2,7 +2,7 @@
 paragraphs from SQuAD, stories and news from CoQA, via the CORE eval bundle) and is compared with the human
 continuation on what degrades base-model text. Runs where the model runs (CUDA, a Mac, a CPU).
 
-  python eval/sampling.py checkpoints/b-chrysalis/step_0003250 [--prompts 64] [--tokens 128]
+  python eval/sampling.py checkpoints/chrysalis-1/step_0003250 [--prompts 64] [--tokens 128]
 
 - nll: the model's mean negative log-likelihood of the continuation's tokens (under its unfiltered distribution).
   Human text sets the target (Holtzman et al. 2020, "The Curious Case of Neural Text Degeneration"): far below it is

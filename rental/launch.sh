@@ -2,9 +2,9 @@
 # On the GPU box: train a run in the background with its CORE scorer alongside. The same command starts a run,
 # resumes it (with its own saved settings) and extends it (--steps N; a run already in its decay continues from the
 # last state before it, the old ending archived in runs/archive/).
-#   rental/launch.sh RUN [train.py flags]      e.g. rental/launch.sh b-chrysalis --rung B     (start)
-#                                                   rental/launch.sh b-chrysalis               (resume)
-#                                                   rental/launch.sh b-chrysalis --steps 12000 (extend)
+#   rental/launch.sh RUN [train.py flags]      e.g. rental/launch.sh chrysalis-2 --rung B     (start)
+#                                                   rental/launch.sh chrysalis-2               (resume)
+#                                                   rental/launch.sh chrysalis-2 --steps 12000 (extend)
 # Logs: runs/RUN.out (trainer), runs/RUN-evals.log (scores). runs/RUN.DONE appears when both have finished.
 set -euo pipefail
 cd "$(dirname "$0")/.."

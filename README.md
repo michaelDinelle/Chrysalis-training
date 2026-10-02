@@ -12,9 +12,9 @@ A state-of-the-art LLM pretraining stack built from the open labs' September 202
 - The architecture, kernels and training harness are built and tested on the 5090. The training data (5.4B tokens)
   is decontaminated against the 22 CORE tasks.
 - First full run: Chrysalis 635M (95M active), 7,238 steps (1.9B tokens) in 5.9 hours on one RTX 5090, for $5.19 of
-  GPU time. CORE 0.130 on 500 examples per task (GPT-2 Small: 0.114), validation loss 2.141 (the run is
-  `runs/b-chrysalis`; its checkpoints are on the Mac in `checkpoints/archive/b-chrysalis-7238`). An extension to 10,000
-  steps, branched from step 5,000, was stopped at step 7,023 (`runs/archive/b-chrysalis-10k-branch`, resumable).
+  GPU time. CORE 0.130 on 500 examples per task (GPT-2 Small: 0.114), validation loss 2.141. Its weights at nine
+  steps (2,000 to 7,238) are on the Mac in `checkpoints/chrysalis-1`, with the run's logs in `logs/`. An extension to
+  10,000 steps, branched from step 5,000, was stopped at step 7,023; only its logs are kept (`logs/10k-branch`).
 
 ## Goal
 
@@ -99,10 +99,10 @@ On the box, one command starts, resumes or extends a run, with the scorer alongs
 checkpoint, whatever its step):
 
 ```bash
-rental/launch.sh b-chrysalis --rung B          # start
-rental/launch.sh b-chrysalis                   # resume, with the run's own settings
-rental/launch.sh b-chrysalis --steps 12000     # extend to 12,000 steps
-rental/launch.sh b-chrysalis --steps 12000 --keep-decay   # extend mid-decay, keeping the decay done so far
+rental/launch.sh chrysalis-2 --rung B          # start
+rental/launch.sh chrysalis-2                   # resume, with the run's own settings
+rental/launch.sh chrysalis-2 --steps 12000     # extend to 12,000 steps
+rental/launch.sh chrysalis-2 --steps 12000 --keep-decay   # extend mid-decay, keeping the decay done so far
 ```
 
 [monitor/](monitor/) is a Bun + React + TypeScript app:
