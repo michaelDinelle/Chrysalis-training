@@ -49,6 +49,19 @@ test("costs: each run at its own machine's rate (runs/<name>/price), the box sin
   expect(board.state().runs[0]!.cost).toBeCloseTo(0.4425, 6);
 });
 
+test("an alert when benchmark scores fall more than two intervals behind training", () => {
+  const root = runDir([start, ...[0, 10, 20, 30, 40, 50, 60, 70].map((s) => window(s, 5, 100_000, 1000 + s))]);
+  writeFileSync(join(root, "r", "evals.jsonl"), [10, 20].map((step) => JSON.stringify({ step, tokens: step * BATCH,
+    examples_per_task: 500, bench: { CORE: 0.1 }, tasks: {} })).join("\n") + "\n");
+  const run = new Run(root, "r");
+  run.refresh();
+  expect(run.notices().some((n) => n.level === "alert" && n.text.includes("no benchmark score since step 20"))).toBe(true);
+  appendFileSync(join(root, "r", "evals.jsonl"), JSON.stringify({ step: 60, tokens: 60 * BATCH, examples_per_task: 500,
+    bench: { CORE: 0.1 }, tasks: {} }) + "\n");
+  run.refresh();
+  expect(run.notices().some((n) => n.text.includes("no benchmark score"))).toBe(false);
+});
+
 test("only top-level runs are main runs; grouped experiments stay off the page", () => {
   const root = runDir([start]);
   mkdirSync(join(root, "speedrun", "a"), { recursive: true });

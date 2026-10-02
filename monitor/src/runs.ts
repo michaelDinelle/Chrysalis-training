@@ -245,6 +245,15 @@ export class Run {
         (e.started ? ` · scored in ${Math.round((e.time - e.started) / 60)} min on the shared GPU` : "") +
         (speed ? `, training at ${Math.round(100 * speed)}% speed meanwhile` : ""));
     }
+    // benchmarks falling behind: training has passed two more scoring intervals since the last score, so the scorer
+    // has stopped or keeps failing (it once skipped every checkpoint after a depth growth without saying so)
+    const scored = evals.map((e) => e.step), every = scored.length > 1
+      ? Math.min(...scored.slice(1).map((x, k) => x - scored[k]!).filter((d) => d > 0)) : scored[0] ?? 0;
+    const finished = this.records.findLastIndex((r) => r.event === "done") > (this.sessions().at(-1)?.i ?? -1);
+    const late = tr.find((p) => every > 0 && p.step > scored.at(-1)! + 2 * every);
+    if (late && !finished && !(live && live.step > scored.at(-1)!))
+      add(late.t, "alert", `no benchmark score since step ${scored.at(-1)!.toLocaleString()} while training passed step ` +
+        `${late.step.toLocaleString()}: the scorer has stopped or keeps failing`);
     const manual = join(this.dir, "notices.jsonl");
     if (existsSync(manual))
       for (const line of readFileSync(manual, "utf8").split("\n")) {

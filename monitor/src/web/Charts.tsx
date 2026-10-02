@@ -45,26 +45,23 @@ export const evalSeries = (runs: Run[], colors: string[], key: string, view: Vie
 });
 
 // CORE's 22 tasks in the Mosaic Eval Gauntlet's categories (llm-foundry scripts/eval/yamls/eval_gauntlet_v0.1.yaml),
-// the suite DCLM drew CORE from: world knowledge, commonsense reasoning, language understanding, symbolic problem
-// solving, reading comprehension (short names here, full ones in the chart's tooltip).
-const CATEGORIES: [string, string, string[]][] = [
-  ["knowledge", "#4f8ff7", ["jeopardy", "bigbench_qa_wikidata", "arc_easy", "arc_challenge"]],
-  ["commonsense", "#3fb950", ["copa", "commonsense_qa", "piqa", "openbook_qa"]],
-  ["language", "#d2a8ff", ["lambada_openai", "hellaswag_zeroshot", "hellaswag", "winograd", "winogrande",
+// the suite DCLM drew CORE from: [short name, full name, tasks].
+export const CATEGORIES: [string, string, string[]][] = [
+  ["knowledge", "world knowledge", ["jeopardy", "bigbench_qa_wikidata", "arc_easy", "arc_challenge"]],
+  ["commonsense", "commonsense reasoning", ["copa", "commonsense_qa", "piqa", "openbook_qa"]],
+  ["language", "language understanding", ["lambada_openai", "hellaswag_zeroshot", "hellaswag", "winograd", "winogrande",
     "bigbench_language_identification"]],
-  ["symbolic", "#e3b341", ["bigbench_dyck_languages", "agi_eval_lsat_ar", "bigbench_cs_algorithms",
+  ["symbolic", "symbolic problem solving", ["bigbench_dyck_languages", "agi_eval_lsat_ar", "bigbench_cs_algorithms",
     "bigbench_operators", "bigbench_repeat_copy_logic"]],
-  ["reading", "#56d4bc", ["squad", "coqa", "boolq"]],
+  ["reading", "reading comprehension", ["squad", "coqa", "boolq"]],
 ];
 
 /** CORE per category: the mean centered accuracy of its tasks at each evaluation; each run gets its own dash. */
-export const categorySeries = (runs: Run[], view: View): Series[] => runs.flatMap((r, i) => {
+/** One category's mean centered accuracy over training, a line per run in the run's own color. */
+export const categorySeries = (runs: Run[], colors: string[], tasks: string[], view: View): Series[] => runs.map((r, i) => {
   const x = xOf(r, view), pts = r.evals.filter((p) => x(p) != null);
-  return CATEGORIES.map(([name, color, tasks]) => ({
-    label: runs.length > 1 ? `${r.title} · ${name}` : name, x: pts.map((p) => x(p)!), color, points: true,
-    dash: i ? [6, 4] : undefined,
-    y: pts.map((p) => (tasks.every((t) => p.tasks[t] != null) ? tasks.reduce((s, t) => s + p.tasks[t]!, 0) / tasks.length : null)),
-  }));
+  return { label: r.title, x: pts.map((p) => x(p)!), color: colors[i]!, points: true,
+    y: pts.map((p) => (tasks.every((t) => p.tasks[t] != null) ? tasks.reduce((s, t) => s + p.tasks[t]!, 0) / tasks.length : null)) };
 });
 
 const gpuSeries = (s: State, fields: [keyof State["telemetry"][number], string][], scale = 1): Series[] => {

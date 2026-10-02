@@ -225,13 +225,15 @@ def core(model, tok, max_len, bundle, max_per_task, budget, only=()):
 
 
 def load(model, path, ema=False):
-    """A checkpoint's weights, in `model` (built from the checkpoint's config when None). Returns (model, meta)."""
+    """A checkpoint's weights, in `model` if it has the checkpoint's architecture, else in a model built from the
+    checkpoint's config (a run can change shape mid-way: depth growth). Returns (model, meta)."""
     from safetensors.torch import load_file
 
     meta = json.load(open(os.path.join(path, "meta.json")))
-    if model is None:
-        cfg = {k: tuple(v) if isinstance(v, list) else v for k, v in meta["config"].items()}
-        model = Model(Config(**cfg)).to(DEVICE).eval()
+    cfg = Config(**{k: tuple(v) if isinstance(v, list) else v for k, v in meta["config"].items()})
+    if model is None or model.c != cfg:
+        model = None  # free the old model's memory before building the new one
+        model = Model(cfg).to(DEVICE).eval()
     # staged on the CPU: loading straight to the GPU would briefly hold a second copy of the weights there
     model.load_state_dict(load_file(os.path.join(path, "ema.safetensors" if ema else "model.safetensors")))
     return model, meta
@@ -261,10 +263,12 @@ def watch(run, every, tok, bundle, args):
     before = dones()  # a resumed run's log already holds the earlier session's "done"
     while True:
         done = dones() > before
-        paths = sorted(glob.glob(os.path.join(run, "ckpt", "step_*")))
+        # the trainer's checkpoints, then kept weights that have no score yet (e.g. a step whose scoring failed)
+        paths = sorted(glob.glob(os.path.join(run, "ckpt", "step_*"))) + sorted(glob.glob(os.path.join(run, "scored", "step_*")))
+        last = max(paths, key=lambda q: int(q.rsplit("_", 1)[1]), default=None)  # the run's last checkpoint
         for path in paths:
             step = int(path.rsplit("_", 1)[1])
-            final = done and path == paths[-1]  # the run's last checkpoint is scored whatever its step
+            final = done and path == last  # scored whatever its step
             if (step % every and not final) or step in seen:
                 continue
             seen.add(step)
@@ -282,9 +286,15 @@ def watch(run, every, tok, bundle, args):
                             os.remove(dst)
                         if not os.path.exists(dst):
                             os.link(src, dst)
-                    model, meta = load(model, kept, args.ema)
-                except Exception as e:  # rotated away before we got to it
+                except FileNotFoundError as e:  # rotated away before we got to it: nothing left to score
                     print(f"step {step}: checkpoint gone before it was read ({e})", flush=True)
+                    continue
+                try:
+                    model, meta = load(model, kept, args.ema)
+                except Exception as e:  # anything else is a real failure: say so, and try this step again next poll
+                    print(f"step {step}: FAILED to load ({type(e).__name__}: {e}); retrying", flush=True)
+                    seen.discard(step)
+                    model = None
                     continue
                 print(f"== step {step}", flush=True)
                 record(run, meta, core(model, tok, MAX_LEN, bundle, args.max_per_task, args.budget), args.max_per_task, started)
@@ -332,7 +342,7 @@ def main():
         model, meta = load(None, path, args.ema)
         tok, max_len, out_dir = Tokenizer.from_file(f"{repo}/tokenizer/tokenizer.json"), MAX_LEN, path
         parent = os.path.dirname(os.path.abspath(path))
-        run = os.path.dirname(parent) if os.path.basename(parent) == "ckpt" else None
+        run = os.path.dirname(parent) if os.path.basename(parent) in ("ckpt", "scored") else None
 
     started, only = time.time(), [t for t in args.tasks.split(",") if t]
     scores = core(model, tok, max_len, bundle, args.max_per_task, args.budget, only)

@@ -3,7 +3,7 @@
 import { useState } from "react";
 import type { Run, State } from "../types.ts";
 import { Chart, type Ref } from "./Chart.tsx";
-import { categorySeries, Controls, evalSeries, Grid, hardware, training, type View, xFmt, xLabel } from "./Charts.tsx";
+import { CATEGORIES, categorySeries, Controls, evalSeries, Grid, hardware, training, type View, xFmt, xLabel } from "./Charts.tsx";
 import { Composition } from "./Composition.tsx";
 import { ago, dur, fmt, int, local } from "./format.ts";
 import { Setup } from "./Setup.tsx";
@@ -138,14 +138,18 @@ function Benchmarks({ state, colors, view, theme }: { state: State; colors: stri
               xFmt={xFmt(view)} theme={theme} delta xMax={now} zero={BENCH[k]?.core}
               refs={BENCH[k]?.core ? refsFor(cores.length ? Math.max(...cores) : null) : []} />
           ))}
-          {byCategory && (
-            <Chart title="CORE by category" sub="mean of each category's tasks" series={categorySeries(state.runs, view)}
-              hint="CORE's 22 tasks grouped as in the Mosaic Eval Gauntlet: world knowledge, commonsense reasoning, language understanding, symbolic problem solving, reading comprehension"
-              xName={view.x} xLabel={xLabel(view)} yLabel="centered accuracy" xFmt={xFmt(view)} theme={theme} xMax={now} zero />
-          )}
         </div>
       ) : (
         <div className="card muted">No benchmark results yet. Checkpoints are scored as the run trains (eval/core.py --watch).</div>
+      )}
+      {keys.length > 0 && byCategory && (
+        <div className="grid cats">
+          {CATEGORIES.map(([name, full, tasks]) => (
+            <Chart key={name} title={`CORE / ${name}`} hint={`${full}: mean centered accuracy of ${tasks.join(", ")}`}
+              series={categorySeries(state.runs, colors, tasks, view)} xName={view.x} xLabel={xLabel(view)}
+              yLabel="centered accuracy" xFmt={xFmt(view)} theme={theme} xMax={now} zero />
+          ))}
+        </div>
       )}
     </>
   );
