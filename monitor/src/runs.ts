@@ -40,6 +40,9 @@ function sharedCost(e: Rec, tr: TrainPoint[]): { seconds: number; speed: number 
   return { seconds: e.time - e.started, speed: during.length && before ? during.reduce((x, p) => x + p.tokS!, 0) / during.length / before : null };
 }
 
+/** A benchmark evaluation that ran on the training GPU, slowing training while it did (not one scored on the Mac). */
+const shares = (e: Rec) => e.started != null && e.where !== "mac";
+
 /** One JSON record per line; Python writes NaN / Infinity for non-finite floats, which JSON.parse rejects. */
 export function parseLine(line: string): Rec | null {
   try {
@@ -154,11 +157,12 @@ export class Run {
     return this.records.findLast((r) => r.event === "start" || r.event === "resume" || r.event === "grow") ?? {};
   }
 
-  /** "Chrysalis 3 (646M, 94M active)": the run's name, as its numbered directory reads (chrysalis-3), else its
-   * architecture; then its size now. */
+  /** "Chrysalis 3 (646M, 94M active)": the run's name, as its numbered directory reads (chrysalis-3, or chrysalis-4-rerun:
+   * Chrysalis 4 rerun), else its architecture; then its size now. */
   title(): string {
-    const h = this.head(), n = this.size().params, m = /^([a-z]+)-(\d+)$/i.exec(this.name);
-    const name = m ? `${m[1]![0]!.toUpperCase()}${m[1]!.slice(1)} ${m[2]}` : ARCH[h.arch] ?? "Model";
+    const h = this.head(), n = this.size().params, m = /^([a-z]+)-(\d+)(-[a-z-]+)?$/i.exec(this.name);
+    const name = m ? `${m[1]![0]!.toUpperCase()}${m[1]!.slice(1)} ${m[2]}${(m[3] ?? "").replaceAll("-", " ")}`
+      : ARCH[h.arch] ?? "Model";
     if (!n) return name;
     return `${name} (${params(n)}` + ((h.config?.moe_experts ?? 0) > 0 && h.active_non_embed ? `, ${params(h.active_non_embed)} active)` : ")");
   }
@@ -198,10 +202,11 @@ export class Run {
   }
 
   /** The checkpoint being scored right now: eval/core.py --watch keeps a marker file while it works. */
-  evaluating(now = Date.now() / 1000): { step: number; started: number } | null {
+  evaluating(now = Date.now() / 1000): { step: number; started: number; where?: string } | null {
     try {
       const e = JSON.parse(readFileSync(join(this.dir, "evaluating.json"), "utf8"));
-      return now - e.started < 1800 ? e : null; // older: left behind by an evaluator that died
+      return now - (e.time ?? e.started) < 1800 ? e : null; // older: left behind by an evaluator that died (the Mac's
+      // follower refreshes its marker's time while it scores)
     } catch {
       return null;
     }
@@ -250,7 +255,7 @@ export class Run {
     // every validation and checkpoint, so it takes two in a row; stretches while a benchmark shared the GPU are
     // expected and reported with that benchmark instead.
     const sharing = (a: number | null, b: number | null) => a != null && b != null &&
-      (evals.some((e) => e.started != null && e.started < b + 30 && e.time > a - 30) || (live != null && live.started < b + 30));
+      (evals.some((e) => shares(e) && e.started < b + 30 && e.time > a - 30) || (live != null && shares(live) && live.started < b + 30));
     for (let k = 13; k < tr.length;) {
       const base = median(tr.slice(k - 13, k - 1).map((p) => p.tokS ?? 0).filter(Boolean));
       const slow = (p: TrainPoint) => p.tokS != null && p.tokS < 0.8 * base;
@@ -264,10 +269,10 @@ export class Run {
       k = j + 13; // the next baseline starts after this stretch
     }
     for (const e of evals) {
-      const speed = e.started != null ? sharedCost(e, tr).speed : null, b = e.bench;
+      const speed = shares(e) ? sharedCost(e, tr).speed : null, b = e.bench, min = Math.round((e.time - e.started) / 60);
       add(e.time, "note", `step ${e.step.toLocaleString()} benchmarks: CORE ${b.CORE?.toFixed(4)}` +
         (b["CORE answer loss"] != null ? `, answer loss ${b["CORE answer loss"].toFixed(3)}` : "") +
-        (e.started ? ` · scored in ${Math.round((e.time - e.started) / 60)} min on the shared GPU` : "") +
+        (e.where === "mac" ? ` · scored on the Mac in ${min} min` : e.started ? ` · scored in ${min} min on the shared GPU` : "") +
         (speed ? `, training at ${Math.round(100 * speed)}% speed meanwhile` : ""));
     }
     // benchmarks falling behind: training has passed two more scoring intervals since the last score, so the scorer
@@ -340,9 +345,9 @@ export class Run {
     const tokens = tr.at(-1)?.tokens ?? 0, steps = sch.steps;
     // ETA: the usual rate (windows with no benchmark on the GPU), plus what the benchmarks still to come will cost at
     // the rate the past ones did. Scoring the final checkpoint happens after training and isn't included.
-    const evals = this.evalRecords().filter((e) => e.started != null), live = this.evaluating(now);
+    const evals = this.evalRecords().filter(shares), live = this.evaluating(now);
     const shared = (p: TrainPoint) => p.t != null &&
-      (evals.some((e) => p.t! > e.started && p.t! <= e.time + 30) || (live != null && p.t > live.started));
+      (evals.some((e) => p.t! > e.started && p.t! <= e.time + 30) || (live != null && shares(live) && p.t > live.started));
     // The ETA is in compute, not tokens: a bag-phase step reads a bag of tokens per position for the same work, and
     // after depth growth a step costs more. Remaining FLOPs ÷ the recent FLOP rate (positions per second × FLOPs each).
     const flopRate = median(tr.slice(-60).filter((p) => p.step > 0 && p.tokS && !shared(p))

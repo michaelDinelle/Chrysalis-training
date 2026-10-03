@@ -89,7 +89,7 @@ export interface Run {
   train: TrainPoint[];
   val: ValPoint[];
   evals: EvalPoint[];
-  evaluating: { step: number; started: number } | null; // a benchmark being scored right now
+  evaluating: { step: number; started: number; where?: string } | null; // a benchmark being scored right now
   schedule: Schedule;
   bagPhase: { from: Pt; to: Pt } | null;
   sources: Source[]; // the data mix: none for a run started without --mix

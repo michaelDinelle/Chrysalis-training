@@ -24,10 +24,22 @@ const refsFor = (best: number | null): Ref[] => {
 };
 
 const BENCH: Record<string, { sub: (examples: number) => string; hint: string; y: string; core?: boolean }> = {
-  CORE: { sub: (n) => `22 tasks${n > 0 ? ` × ${n}` : ""}`, y: "centered accuracy", core: true,
-    hint: "DCLM's 22-task suite, scored as nanochat scores it; 0 = chance, 1 = perfect; higher is better" },
+  CORE: { sub: (n) => `22 tasks${n > 0 ? ` × ${n}` : ", fixed few-shot examples"}`, y: "centered accuracy", core: true,
+    hint: "DCLM's 22-task suite, each task's few-shot examples fixed and computed once (the standard draws them per question and reads lower); 0 = chance, 1 = perfect; higher is better" },
   "CORE answer loss": { sub: () => "lower is better", y: "nats per token",
     hint: "loss on the correct answers of the same 22 tasks; moves smoothly even while accuracy is near chance" },
+  MMLU: { sub: () => "57 subjects, 0-shot", y: "accuracy",
+    hint: "the answer whose text the model finds likeliest, of 4; chance is 0.25; higher is better" },
+  "MMLU bits per byte": { sub: () => "lower is better", y: "bits per byte",
+    hint: "loss on the correct answer's text, per byte; moves while accuracy is still near chance" },
+  "GSM8K bits per byte": { sub: () => "lower is better", y: "bits per byte",
+    hint: "loss on the reference step-by-step solutions to grade-school math problems, per byte" },
+  "MATH bits per byte": { sub: () => "lower is better", y: "bits per byte",
+    hint: "loss on the reference solutions to competition math problems, per byte" },
+  "HumanEval bits per byte": { sub: () => "lower is better", y: "bits per byte",
+    hint: "loss on the reference Python solutions to 164 programming problems, per byte" },
+  Passkey: { sub: () => "1K–4K tokens", y: "accuracy",
+    hint: "recalling a number hidden at a random depth in filler text: a check on the attention layers; higher is better" },
 };
 
 export function Overview({ state, colors, view, setView, theme }: {
@@ -140,7 +152,7 @@ function Benchmarks({ state, colors, view, theme }: { state: State; colors: stri
           ))}
         </div>
       ) : (
-        <div className="card muted">No benchmark results yet. Checkpoints are scored as the run trains (eval/core.py --watch).</div>
+        <div className="card muted">No benchmark results yet. Checkpoints are scored as the run trains (eval/follow.py RUN on the Mac).</div>
       )}
     </>
   );

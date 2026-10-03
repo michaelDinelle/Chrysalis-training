@@ -26,10 +26,13 @@ test("Python's NaN and Infinity parse as null", () => {
   expect(parseLine('{"step": 3, "loss": NaN, "gnorm": Infinity, "x": -Infinity}')).toEqual({ step: 3, loss: null, gnorm: null, x: null });
 });
 
-test("a run is named as its numbered directory reads (chrysalis-3: Chrysalis 3), else by its architecture; then its size", () => {
+test("a run is named as its numbered directory reads (chrysalis-3: Chrysalis 3; chrysalis-4-rerun: Chrysalis 4 rerun), else by its architecture; then its size", () => {
   const run = new Run(runDir([start], undefined, "chrysalis-3"), "chrysalis-3");
   run.refresh();
   expect(run.title()).toBe("Chrysalis 3 (635M, 95M active)");
+  const rerun = new Run(runDir([start], undefined, "chrysalis-4-rerun"), "chrysalis-4-rerun");
+  rerun.refresh();
+  expect(rerun.title()).toBe("Chrysalis 4 rerun (635M, 95M active)");
   const other = new Run(runDir([start]), "r");
   other.refresh();
   expect(other.title()).toBe("Chrysalis (635M, 95M active)");
@@ -276,4 +279,36 @@ test("a bag-phase run's phase, planned total and validation sit on the same toke
   expect([d.bagPhase!.from.tokens, d.bagPhase!.to.step, d.bagPhase!.to.tokens]).toEqual([0, 30, 30 * 8 * BATCH]);
   expect(d.target).toBe((30 * 8 + 70) * BATCH);
   expect(d.val[0]!.tokens).toBe(10 * 8 * BATCH);
+});
+
+test("a benchmark scored on the Mac is noted as such, and doesn't count as sharing the training GPU", () => {
+  const now = 1_000_000;
+  const root = runDir([{ ...start, time: now - 900 }, ...[0, 10, 20, 30, 40].map((s) => ({ ...window(s, 3), time: now - 800 + 10 * s }))]);
+  writeFileSync(join(root, "r", "evals.jsonl"), JSON.stringify({ step: 20, tokens: 21 * BATCH, started: now - 700, time: now - 100,
+    examples_per_task: 500, bench: { CORE: 0.15, "CORE answer loss": 2.8 }, tasks: {}, where: "mac" }) + "\n");
+  const run = new Run(root, "r");
+  run.refresh();
+  const note = run.notices().find((n) => n.text.includes("benchmarks"))!.text;
+  expect(note).toContain("scored on the Mac in 10 min");
+  expect(note).not.toContain("speed meanwhile");
+});
+
+test("the Mac's marker while it scores: live while its heartbeat is fresh, quiets the scores-behind alert, explains no slowdown", () => {
+  const root = runDir([start, ...[0, 10, 20, 30, 40, 50, 60, 70].map((s) => window(s, 5, 100_000, 1000 + s))]);
+  writeFileSync(join(root, "r", "evals.jsonl"), [10, 20].map((step) => JSON.stringify({ step, tokens: step * BATCH,
+    examples_per_task: 500, bench: { CORE: 0.1 }, tasks: {}, where: "mac" })).join("\n") + "\n");
+  const marker = { step: 30, started: 100, time: 1090, where: "mac" }; // scoring for hours, heard from 10 s ago
+  writeFileSync(join(root, "r", "evaluating.json"), JSON.stringify(marker));
+  const run = new Run(root, "r");
+  run.refresh();
+  expect(run.evaluating(1100)).toEqual(marker);
+  expect(run.evaluating(1090 + 1800)).toBeNull(); // a follower that stopped
+  expect(run.notices(undefined, 1100).some((n) => n.text.includes("no benchmark score"))).toBe(false);
+  const slow: object[] = [{ ...start, time: 1000 }];
+  for (let s = 0; s <= 300; s += 10) slow.push(window(s, 3, s >= 200 ? 50_000 : 100_000, 1000 + s));
+  const root2 = runDir(slow);
+  writeFileSync(join(root2, "r", "evaluating.json"), JSON.stringify({ step: 200, started: 1195, time: 1290, where: "mac" }));
+  const run2 = new Run(root2, "r");
+  run2.refresh();
+  expect(run2.notices(undefined, 1300).some((n) => n.text.startsWith("steps 200–300"))).toBe(true);
 });

@@ -12,6 +12,7 @@ Read README.md and RECIPE.md first. The research notes in research/ are dated 20
 - **The user owns budget and schedule.** Don't bring up cost or time, and don't push work to "later", a "next rental" or "the cluster phase". Build it now, in [ROADMAP.md](ROADMAP.md) order.
 - **All compute runs on the rented GPU box, never the Mac.** That includes data prep, tokenizer training, tests and training. The Mac is only for editing and git.
   - Exception (the user's call, 2026-09-30): the inference stack runs on the Mac (MPS), including `serve.py`, the playground, `tests/test_generate.py` and CORE cross-checks, so it never touches a training run. Don't sync code to the box while a run or its final evaluation is using it.
+  - Exception (the user's call, 2026-10-02): checkpoint scoring runs on the Mac too, so training has the whole GPU. The box only keeps every 1,000-step checkpoint (`rental/keep.sh`, started by `rental/launch.sh`); `eval/follow.py RUN` on the Mac copies each one, scores it and sends the scores back to the dashboard. `SCORER=box` restores scoring on the box.
 
 ## Working rules
 
