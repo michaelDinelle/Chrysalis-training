@@ -64,6 +64,7 @@ def checkpoints(root):
                 if r["bench"].get("CORE") is not None:
                     core[r["step"]] = r["bench"]["CORE"]
         out[f"{run}/{name}"] = dict(id=f"{run}/{name}", object="model", owned_by="chrysalis", path=d,
+                                    created=int(os.path.getmtime(os.path.join(d, "model.safetensors"))),
                                     title=title(d, meta), step=meta["step"], tokens=meta["tokens_seen"],
                                     core=core.get(meta["step"]))
     return out
@@ -90,7 +91,7 @@ class Worker(threading.Thread):
         return self.loaded[name]
 
     def run(self):
-        newest = max(self.models.values(), key=lambda m: m["step"], default=None)
+        newest = max(self.models.values(), key=lambda m: m["created"], default=None)  # runs tie on their last step
         if newest:  # have the newest checkpoint loaded and compiled before anyone asks
             self.model(newest["id"])
         while True:

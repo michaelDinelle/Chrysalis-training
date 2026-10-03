@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { events } from "./sse.ts";
 
-type Model = { id: string; title: string; step: number; tokens: number; core: number | null };
+type Model = { id: string; title: string; step: number; tokens: number; core: number | null; created: number };
 type Tok = { text: string; prob: number; top: [string, number][] };
 type Timing = { first_token_ms: number; prompt_tokens_per_s: number | null; tokens_per_s: number | null; prompt_tokens: number };
 type Out = { model: string; toks: Tok[]; state: "running" | "done" | "stopped" | "error"; error?: string;
@@ -30,6 +30,8 @@ const SAMPLER_KEYS = Object.keys(SAMPLER) as (keyof Sampler)[];
 const stored = <T,>(k: string, d: T): T => { try { const v = localStorage.getItem(k); return v ? { ...d, ...JSON.parse(v) } : d; } catch { return d; } };
 const store = (k: string, v: unknown) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* private window */ } };
 const shortNum = (v: number) => (v >= 1e9 ? `${+(v / 1e9).toFixed(2)}B` : v >= 1e6 ? `${Math.round(v / 1e6)}M` : `${v}`);
+// "chrysalis-4-rerun/step_0007238" -> "Chrysalis 4 rerun", as the dashboard names runs
+const runOf = (m: Model) => m.id.split("/")[0]!.replaceAll("-", " ").replace(/^./, (c) => c.toUpperCase());
 const label = (m: Model) => `step ${m.step.toLocaleString()} · ${shortNum(m.tokens)} tokens${m.core != null ? ` · CORE ${m.core.toFixed(3)}` : ""}`;
 const pct = (p: number) => (p >= 0.995 ? "100%" : p < 0.001 ? "<0.1%" : `${(100 * p).toFixed(p < 0.1 ? 1 : 0)}%`);
 const shown = (s: string) => s.replace(/\n/g, "↵").replace(/ /g, "·") || "∅"; // make whitespace visible in the token card
@@ -79,11 +81,12 @@ export function App() {
 
   useEffect(() => { // the checkpoints the server has; newly copied ones appear within 30 s
     const get = () => fetch("/v1/models").then((r) => r.json()).then((j) => {
-      const list = (j.data as Model[]).sort((x, y) => x.title.localeCompare(y.title) || x.step - y.step);
+      const list = (j.data as Model[]).sort((x, y) => runOf(x).localeCompare(runOf(y), undefined, { numeric: true }) || x.step - y.step);
+      const newest = list.reduce<Model | undefined>((a, m) => (a && a.created >= m.created ? a : m), undefined);
       setModels(list);
       setDev(j.device);
       if (j.sampling) setPresets(j.sampling);
-      setPick((p) => ({ a: list.some((m) => m.id === p.a) ? p.a : list.at(-1)?.id ?? "", b: list.some((m) => m.id === p.b) ? p.b : "" }));
+      setPick((p) => ({ a: list.some((m) => m.id === p.a) ? p.a : newest?.id ?? "", b: list.some((m) => m.id === p.b) ? p.b : "" }));
       setError(null);
     }).catch((e) => setError(`inference server unreachable: ${e}`));
     get();
@@ -125,10 +128,10 @@ export function App() {
   const full = (name: string) => ({ ...presets.defaults, ...presets.presets[name] }) as Sampler;
   const active = Object.keys(presets.presets).find((name) => SAMPLER_KEYS.every((k) => full(name)[k] === params[k]));
   const byId = Object.fromEntries(models.map((m) => [m.id, m]));
-  const titles = [...new Set(models.map((m) => m.title))];
-  const options = titles.map((t) => (
-    <optgroup key={t} label={t}>
-      {models.filter((m) => m.title === t).map((m) => <option key={m.id} value={m.id}>{label(m)}</option>)}
+  const runs = [...new Set(models.map(runOf))];
+  const options = runs.map((r) => (
+    <optgroup key={r} label={r}>
+      {models.filter((m) => runOf(m) === r).map((m) => <option key={m.id} value={m.id}>{label(m)}</option>)}
     </optgroup>
   ));
 
@@ -229,7 +232,7 @@ function Output({ o, m, prompt, shade }: { o: Out; m?: Model; prompt: string; sh
   return (
     <section className="card out">
       <div className="ohead">
-        <span><b>{m ? `step ${m.step.toLocaleString()}` : o.model}</b>{m && <span className="muted"> · {m.title}</span>}</span>
+        <span><b>{m ? `${runOf(m)}, step ${m.step.toLocaleString()}` : o.model}</b>{m && <span className="muted"> · {m.title}</span>}</span>
         <span className={o.state === "error" ? "err num" : "muted num"} title="time to first token · prompt processing · decoding">
           {o.timing && `first token ${o.timing.first_token_ms} ms · `}
           {o.timing?.prompt_tokens_per_s != null && o.timing.prompt_tokens >= 256 && `prompt ${o.timing.prompt_tokens_per_s.toLocaleString()} tok/s · `}
