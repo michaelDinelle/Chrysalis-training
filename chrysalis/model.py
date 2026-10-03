@@ -150,7 +150,8 @@ class Seq:
     # choices of a multiple-choice question run their shared prompt once. pos then continues the parent's positions.
     parent: list | None = None
     # A cached prompt (evaluation, the same paths): every document continues it, from position len(prompt); per layer,
-    # what continuing needs (attention: keys and values; Gated DeltaNet: final state, last 3 convolution inputs).
+    # what continuing needs (attention: keys and values; Gated DeltaNet: final state, last 3 convolution inputs; Engram:
+    # last tokens and convolution inputs).
     # capture: the pass that computes it, {"n": its length} filled in by the layers.
     prefix: dict | None = None
     capture: dict | None = None
@@ -162,6 +163,23 @@ def _segments(seq):
     cu = (seq.cu_cpu if seq.cu_cpu is not None else seq.cu64.cpu()).long()
     parent = torch.tensor(seq.parent, dtype=torch.long) if seq.parent is not None else torch.full((len(cu) - 1,), -1)
     return cu[:-1], cu[1:] - cu[:-1], parent
+
+
+def tree_taps(seq, dists, tail=0):
+    """For each stream row and each distance d: the row d tokens back along its document, into the segment it continues
+    (Seq.parent), else into a cached prompt's last `tail` rows, which the caller stacks after the stream and one fill
+    row (rows n+1..n+tail, the prompt's last at n+tail), else that fill row (n). [len(dists), n] int64, on the host."""
+    start, length, parent = _segments(seq)
+    n = int(start[-1] + length[-1])
+    seg = torch.repeat_interleave(torch.arange(len(start)), length)
+    loc, up = torch.arange(n) - start[seg], parent[seg]
+    pstart, plen = start[up.clamp(min=0)], torch.where(up >= 0, length[up.clamp(min=0)], 0)
+    out = []
+    for d in dists:
+        before = d - plen - loc  # > 0: this many tokens before the document's start
+        out.append(torch.where(loc >= d, torch.arange(n) - d, torch.where(before <= 0, pstart + plen + loc - d,
+                                                                          torch.where(before <= tail, n + 1 + tail - before, n))))
+    return torch.stack(out)
 
 
 class _Rows(torch.autograd.Function):
@@ -638,13 +656,8 @@ def gdn_plan(seq, dev, chunk=64):
     if "gdn" not in seq.plans:
         start, length, parent = _segments(seq)
         n = int(start[-1] + length[-1])
-        seg = torch.repeat_interleave(torch.arange(len(start)), length)
-        loc, up = torch.arange(n) - start[seg], parent[seg]
-        pstart, plen = start[up.clamp(min=0)], torch.where(up >= 0, length[up.clamp(min=0)], 0)
-        tail = seq.prefix is not None  # roots continue a cached prompt: their earlier taps are its last 3 inputs (n+1..n+3)
-        none = n + 4 + loc if tail else torch.full((n,), n)  # before a root's start: the cached inputs, else the zero row
-        taps = [torch.where(loc >= d, torch.arange(n) - d, torch.where((up >= 0) & (plen + loc >= d), pstart + plen + loc - d,
-                                                                      none - d if tail else none)) for d in (3, 2, 1)]
+        tail = seq.prefix is not None  # documents continue a cached prompt: their earliest taps are its last 3 inputs
+        taps = list(tree_taps(seq, (3, 2, 1), 3 if tail else 0))
         if tail:  # the input gains a zero row and the 3 cached ones: every row of it needs taps
             taps = [torch.cat([t, torch.full((4,), n)]) for t in taps]
         rows, rank, total, plan = [], torch.zeros(len(start), dtype=torch.long), 0, {}
@@ -923,24 +936,39 @@ class Engram(nn.Module):
         self.d = c.d
 
     def forward(self, h, idx, seq, cache=None):
-        """cache (decoding): this sequence's last tokens and convolution inputs, which new n-grams and taps reach."""
+        """cache (decoding): this sequence's last tokens and convolution inputs, which new n-grams and taps reach.
+        Evaluation packs (Seq.parent, Seq.prefix) look back along each document instead (tree_taps): into the segment it
+        continues, then a cached prompt's last tokens and convolution inputs."""
         tok, pos, past = self.canon[idx], seq.pos, 0
         back, taps = max(self.orders) - 1, 3 * self.dilation
+        pre = seq.prefix[self] if seq.prefix is not None else None
+        tree = cache is None and (seq.parent is not None or pre is not None)
+        if tree and "engram" not in seq.plans:
+            seq.plans["engram"] = (tree_taps(seq, range(1, back + 1), back if pre else 0).to(idx.device),
+                                   tree_taps(seq, range(self.dilation, taps + 1, self.dilation), taps if pre else 0).to(idx.device))
         if cache is not None:  # fixed-size history (static shapes compile); rows before the sequence start are never
             if not cache:  # read, as shift() masks any tap that reaches back past position 0
                 cache.update(tok=tok.new_full((back,), self.pad), pos=pos.new_full((back,), -1))
             past, tok, pos = back, torch.cat([cache["tok"], tok]), torch.cat([cache["pos"], pos])
+        if tree:  # tree_taps' layout: the stream, a fill row, then the cached prompt's last tokens
+            tx = torch.cat([tok, tok.new_full((1,), self.pad)] + ([pre["tok"]] if pre else []))
+            ago = [tok] + [tx[r] for r in seq.plans["engram"][0]]
+        else:
+            ago = [shift(tok, j, pos, self.pad) for j in range(back + 1)]
         z = []
         for oi, n in enumerate(self.orders):
             hk = torch.zeros(tok.shape[0], self.heads, dtype=torch.int64, device=idx.device)
             for j in range(n):  # multiplicative-XOR hash over the suffix n-gram (int64 products wrap)
-                hk = hk ^ (shift(tok, j, pos, self.pad)[:, None] * self.mult[oi * self.heads:(oi + 1) * self.heads, j])
+                hk = hk ^ (ago[j][:, None] * self.mult[oi * self.heads:(oi + 1) * self.heads, j])
             z.append(torch.remainder(hk, self.rows))
         e = F.embedding(torch.cat(z, 1)[past:] + self.offset, self.table).flatten(1)  # [N, d]
         k, v = self.wk(e), self.wv(e)
         alpha = torch.sigmoid((self.hn(h).float() * self.kn(k).float()).sum(-1, keepdim=True) / math.sqrt(self.d))
         vt = alpha.to(v.dtype) * v
         u, upos, upast = self.vn(vt), seq.pos, 0
+        if seq.capture is not None:  # a cached prompt (the pass's first document): its last tokens and convolution inputs
+            end = seq.capture["n"]
+            seq.capture[self] = dict(tok=tok[end - back:end], u=u[end - taps:end])
         if cache is not None:
             if "u" not in cache:
                 cache.update(u=u.new_zeros(taps, u.shape[1]), upos=upos.new_full((taps,), -1))
@@ -948,7 +976,12 @@ class Engram(nn.Module):
             real = idx.shape[0] if seq.valid is None else seq.valid.sum()  # windows end at the last real token
             rows = lambda x, n: x.index_select(0, real + torch.arange(n, device=x.device))  # noqa: E731
             cache.update(tok=rows(tok, back), pos=rows(pos, back), u=rows(u, taps), upos=rows(upos, taps))
-        conv = sum(self.conv[j].to(u.dtype) * shift(u, j * self.dilation, upos) for j in range(4))[upast:]
+        if tree:
+            ux = torch.cat([u, u.new_zeros(1, u.shape[1])] + ([pre["u"]] if pre else []))
+            look = lambda j: u if j == 0 else ux[seq.plans["engram"][1][j - 1]]  # noqa: E731
+        else:
+            look = lambda j: shift(u, j * self.dilation, upos)  # noqa: E731
+        conv = sum(self.conv[j].to(u.dtype) * look(j) for j in range(4))[upast:]
         return F.silu(conv) + vt
 
 

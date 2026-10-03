@@ -188,7 +188,8 @@ def forward_packed(model, pack, chunk=1024, prefix=None):
 @torch.no_grad()
 def prompt_cache(model, toks):
     """A cached prompt (Seq.prefix): toks, a multiple of 64 tokens, run once; each layer keeps what continuing it needs
-    (attention keys and values, Gated DeltaNet final states and last 3 convolution inputs)."""
+    (attention keys and values, Gated DeltaNet final states and last 3 convolution inputs, Engram's last tokens and
+    convolution inputs)."""
     pack = Pack(True)
     pack.doc(list(toks), 0, -1)
     pad = -len(pack.tokens) % 256
@@ -290,9 +291,8 @@ def core(model, tok, max_len, bundle, max_per_task, budget, only=()):
     """CORE over the bundle's 22 tasks (or the labels in `only`): one printed line per task, then the scores."""
     tasks = [t for t in yaml.safe_load(open(f"{bundle}/core.yaml"))["icl_tasks"] if not only or t["label"] in only]
     baselines = {r["Eval Task"]: float(r["Random baseline"]) for r in csv.DictReader(open(f"{bundle}/eval_meta_data.csv"))}
-    # prefix sharing (Pack): our model off CUDA, without Engram, whose n-grams don't follow a document's parent, and
-    # with GDN (LinearAttention._packed) if it has linear attention
-    share = DEVICE.type != "cuda" and isinstance(model, Model) and not model.c.engram_rows and model.c.linear == "gdn"
+    # prefix sharing (Pack): our model off CUDA, with GDN (LinearAttention._packed) if it has linear attention
+    share = DEVICE.type != "cuda" and isinstance(model, Model) and model.c.linear == "gdn"
     if DEVICE.type == "mps":  # within load()'s 3 GB working-memory guard: 16K tokens counted as Pack.size, each document
         # rounded up to its Gated DeltaNet chunks (32K overflow it); the earlier path (chrysalis.model.FAST_EVAL off) 8K
         # tokens, as it always packed them
@@ -426,7 +426,7 @@ def suite(model, tok, bundle, max_len=MAX_LEN, budget=None):
     its scores differ slightly; eval/core.py's CORE gives those); MMLU (1,000 questions: the answer text the model finds
     likeliest per byte, and bits per byte of the right one); bits per byte of 500 of GSM8K's and of MATH's reference
     solutions and HumanEval's 164; passkey retrieval at 1K, 2K and 4K tokens (20 each)."""
-    share = DEVICE.type != "cuda" and isinstance(model, Model) and not model.c.engram_rows and model.c.linear == "gdn"
+    share = DEVICE.type != "cuda" and isinstance(model, Model) and model.c.linear == "gdn"
     budget = budget or (16384 if share and cm.FAST_EVAL else 8192)
     ev = lambda path: [json.loads(line) for line in open(f"{bundle}/eval_data/{path}")]  # noqa: E731
     bench, tasks = {}, {}

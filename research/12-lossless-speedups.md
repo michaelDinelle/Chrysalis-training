@@ -85,13 +85,15 @@ passkey retrieval at 1K/2K/4K tokens.
   (CORE_N): strong tasks keep SNR ≥ 3 with 100–250; flat or backwards-moving ones (Winogrande, LSAT, BoolQ, COPA)
   gain nothing from more. CORE's standard error ~0.0095.
 - **Time per checkpoint on the Mac:** ~60 s (8 layers) to ~80 s (12 layers), from 154 s for the first version.
+- **Engram (Chrysalis 1)** looks back along each document too (tree_taps, shared with Gated DeltaNet's convolution),
+  so it shares prompts and continues the cache like the rest: 352 s → 90 s per checkpoint. Step 2,000 against the
+  slow path: CORE −0.0009, answer loss +0.0008, 4 of ~5,000 answers flipped, everything else identical.
 
 ## Open
 
 - Memory within 1.85 GB and no UI lag need small packs, which the MoE makes slow on MPS: `torch._grouped_mm` reads its
   offsets on the host (11 syncs per pack), and below 2K tokens the MoE runs every expert densely. A grouped matmul that
   takes device offsets comes first; then the embedding and MoME tables memory-mapped and gathered per pack.
-- Engram (Chrysalis 1 only) can't continue a cached prompt: its n-grams and convolution read the raw stream.
 - The CUDA scorer has no prompt cache yet (FLA takes initial states; attention would need the cached keys).
 - `moe_bf16_copies=False` (−0.83 GB, +1.9% time) is built but not merged.
 - The rented 5090 is capped at 500 W (600 W default); clocks sag under sustained load.
