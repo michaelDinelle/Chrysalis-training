@@ -3,6 +3,11 @@
 A state-of-the-art LLM pretraining stack built from the open labs' September 2026 techniques. Development runs on a single rented RTX 5090. The architecture and harness are built to scale out to H100/B200 clusters.
 
 **Status (2026-10-02):**
+- **Chrysalis 4 now trains 22% faster, losslessly:** rerun on the new code, the same recipe took 4.00 GPU-hours instead
+  of 5.12 and ended at validation loss 2.0260 against 2.0264 (18–25% faster in every phase, 4 GB less peak memory).
+  Checkpoints are scored on the Mac with a new eval suite (CORE with each task's few-shot examples cached, MMLU, GSM8K,
+  MATH and HumanEval bits per byte, passkey) in about a minute each. See
+  [research/12-lossless-speedups.md](research/12-lossless-speedups.md).
 - **Chrysalis 4 beats Chrysalis 2 at equal compute, and its architecture is locked for the next runs:** validation loss
   2.026 against 2.102 (2.166 against 2.186 without the code source), CORE 0.154 (GPT-3 Small, est.: 0.148), answer loss
   2.787 against 2.884. Same size, steps and compute as Chrysalis 2. It adds MoME at the MoME paper's settings and

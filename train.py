@@ -37,7 +37,7 @@ import torch
 from chrysalis.ckpt import Checkpointer, branch, saved_args
 from chrysalis.data import Loader, Prefetcher
 from chrysalis.model import RUNGS, Model, MoE, compile_blocks, flops_per_token, make_config, matmul_params, to_fp8
-from chrysalis.optim import build, set_lr, wsd
+from chrysalis.optim import SmallGrads, build, clip_grads, set_lr, wsd
 
 PEAK_BF16 = 209.5e12  # RTX 5090 dense BF16 spec
 
@@ -197,7 +197,7 @@ log = open(f"{args.out}/log.jsonl", "a")
 def grow():
     """Depth growth: a model at the final depth whose core is the trained core followed by a copy of it (untied), the
     first group kept, every weight, MoE balancing state and optimizer moment copied from its source layer."""
-    global cfg, model, muon, adamw, opts, moes, fpt
+    global cfg, model, muon, adamw, opts, moes, fpt, loss, o, m
     plain = lambda n: n.replace("._orig_mod", "")  # noqa: E731  (compiled blocks prefix their names)
     core = cfg.layers - cfg.attn_every  # before growth
 
@@ -218,7 +218,11 @@ def grow():
                 o_new.state[p] = {k: v.clone() if torch.is_tensor(v) else v for k, v in o_old.state[q].items()}
     cfg, model, muon, adamw = final_cfg, new, mu, ad  # drops the old model, its optimizers' states and MoE list
     opts, moes, fpt = (muon, adamw), [m for m in model.modules() if isinstance(m, MoE)], flops_per_token(model, args.seq_len)
-    del new, mu, ad, old, old_p
+    # ...and so must the training loop's own names: `o` is the old AdamW (its moments and, through its groups, the old
+    # embedding, head and memory tables: 2.5 GB at rung B, kept through the whole first step after growth), the last
+    # loss's graph holds every old parameter, `m` the old last MoE.
+    loss = o = m = None
+    del new, mu, ad, old, old_p, p, q, o_old, o_new
     torch._dynamo.reset()  # compiled graphs hold the old blocks; the grown model compiles anew anyway
     gc.collect()
     torch.cuda.empty_cache()  # only now is the old model's memory free to hand back (the scorer shares the card)
@@ -278,17 +282,19 @@ for step in range(start_step, steps):
         if step > start_step:  # the last state before the decay, kept for good: extending the run branches from it
             save(step, pin="pre_decay")
         emit(event="decay_mix", step=step, mix=decay_mix)
-    total = torch.zeros((), device="cuda")
+    total, small = torch.zeros((), device="cuda"), SmallGrads(model)
     for _ in range(accum):
         x, y, seq = train.batch()
         with torch.autocast("cuda", dtype=torch.bfloat16):
             loss = model(x, seq, y) / accum
         loss.backward()
+        small.collect()
         for m in moes:
             m.commit()
         total += loss.detach()
-    gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.clip)
-    if torch.isfinite(gnorm):  # one host sync per optimizer step
+    small.release()
+    gnorm = clip_grads(model.parameters(), args.clip)  # one host sync per optimizer step
+    if math.isfinite(gnorm):
         for o in opts:
             o.step()
     else:  # a non-finite gradient skips the update instead of poisoning the weights
@@ -314,7 +320,7 @@ for step in range(start_step, steps):
         dt = time.time() - t0
         tps = tok_window / dt
         loss_v = total.item()
-        emit(step=step, loss=loss_v, lr=frac * args.lr, gnorm=gnorm.item(), tok_s=round(tps),
+        emit(step=step, loss=loss_v, lr=frac * args.lr, gnorm=gnorm, tok_s=round(tps),
              mfu=round(fpt * pos_window / dt / PEAK_BF16, 3),
              mem_gb=round(torch.cuda.max_memory_allocated() / 1e9, 1), moe_max_load=round(moe_imbalance.item(), 2),
              tokens_seen=tokens_seen, skipped=skipped)

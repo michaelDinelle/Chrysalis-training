@@ -31,14 +31,18 @@ def _configs():
     return out
 
 
-@triton.autotune(configs=_configs(), key=["N", "K", "SCALED"], cache_results=True)  # cached: resumed runs pick the same kernels
+@triton.autotune(configs=_configs(), key=["N", "K", "SCALED", "GATHER_A", "SCATTER_C"],
+                 cache_results=True)  # cached: resumed runs pick the same kernels
 @triton.jit
-def _gmm_kernel(A, B, C, SA, SB, tile_expert, tile_row, offs, N, K,
-                s_am, s_ak, s_be, s_bk, s_bn, s_cm, s_cn, SCALED: tl.constexpr,
-                BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
-    """C[rows of e] = A[rows of e] @ B_e, where B_e[k, n] = B + e*s_be + k*s_bk + n*s_bn.
-    SCALED (FP8 inputs): C *= amax(A) * amax(B_e) / 448^2 (tensorwise scale for A, one per expert for B)."""
-    pid_m, pid_n = tl.program_id(0), tl.program_id(1)
+def _gmm_kernel(A, B, C, SA, SB, tile_expert, tile_row, offs, A_ROWS, C_ROWS, N, K,
+                s_am, s_ak, s_be, s_bk, s_bn, s_cm, s_cn, SCALED: tl.constexpr, GATHER_A: tl.constexpr,
+                SCATTER_C: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    """C[rows of e] = A[rows of e] @ B_e, where B_e[k, n] = B + e*s_be + k*s_bk + n*s_bn. GATHER_A: row i of A is
+    A[A_ROWS[i]]; SCATTER_C: row i of C is C[C_ROWS[i]] (the MoE's permutations, done in the loads and stores).
+    SCALED (FP8 inputs): C *= amax(A) * amax(B_e) / 448^2 (tensorwise scale for A, one per expert for B).
+    Column tiles vary fastest, so the programs sharing a row tile run together and read it once from DRAM (row-tile
+    fastest re-streamed A once per column tile: 9% slower over the six expert matmuls at d 768, 32 x 512 wide)."""
+    pid_n, pid_m = tl.program_id(0), tl.program_id(1)
     e = tl.load(tile_expert + pid_m)
     if e < 0:  # the tile map is sized for the worst case; spare tiles do nothing
         return
@@ -48,16 +52,22 @@ def _gmm_kernel(A, B, C, SA, SB, tile_expert, tile_row, offs, N, K,
     cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     ks = tl.arange(0, BLOCK_K)
     m_ok, n_ok = rows < row_end, cols < N
+    a_rows = rows
+    if GATHER_A:
+        a_rows = tl.load(A_ROWS + rows, mask=m_ok, other=0)
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     b_base = B + e.to(tl.int64) * s_be
     for k0 in range(0, K, BLOCK_K):
         k_ok = (k0 + ks) < K
-        a = tl.load(A + rows[:, None].to(tl.int64) * s_am + (k0 + ks)[None, :] * s_ak, mask=m_ok[:, None] & k_ok[None, :], other=0.0)
+        a = tl.load(A + a_rows[:, None].to(tl.int64) * s_am + (k0 + ks)[None, :] * s_ak, mask=m_ok[:, None] & k_ok[None, :], other=0.0)
         b = tl.load(b_base + (k0 + ks)[:, None] * s_bk + cols[None, :] * s_bn, mask=k_ok[:, None] & n_ok[None, :], other=0.0)
         acc += tl.dot(a, b)
     if SCALED:
         acc = acc * (tl.load(SA) * tl.load(SB + e) / (FP8_MAX * FP8_MAX))
-    tl.store(C + rows[:, None].to(tl.int64) * s_cm + cols[None, :] * s_cn, acc.to(C.dtype.element_ty), mask=m_ok[:, None] & n_ok[None, :])
+    c_rows = rows
+    if SCATTER_C:
+        c_rows = tl.load(C_ROWS + rows, mask=m_ok, other=0)
+    tl.store(C + c_rows[:, None].to(tl.int64) * s_cm + cols[None, :] * s_cn, acc.to(C.dtype.element_ty), mask=m_ok[:, None] & n_ok[None, :])
 
 
 def _wgrad_configs():
@@ -73,14 +83,17 @@ def _wgrad_configs():
     return out
 
 
-@triton.autotune(configs=_wgrad_configs(), key=["N", "K", "ACCUMULATE", "SCALED"], cache_results=True,
-                 restore_value=["W"])  # timing trials must not accumulate into the real gradient
+@triton.autotune(configs=_wgrad_configs(), key=["N", "K", "ACCUMULATE", "SCALED", "GATHER_G", "GATHER_X"],
+                 cache_results=True, restore_value=["W"])  # timing trials must not accumulate into the real gradient
 @triton.jit
-def _wgrad_kernel(G, X, W, SA, SB, offs, N, K, s_gm, s_gn, s_xm, s_xk, s_we, s_wn, s_wk, ACCUMULATE: tl.constexpr,
-                  SCALED: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_R: tl.constexpr):
-    """W[e] (+)= G[rows of e]^T @ X[rows of e]  ([N, K] per expert, fp32). Each program owns one output tile, so
-    accumulating in place needs no atomics."""
-    e, pid_n, pid_k = tl.program_id(0), tl.program_id(1), tl.program_id(2)
+def _wgrad_kernel(G, X, W, SA, SB, offs, G_ROWS, X_ROWS, N, K, s_gm, s_gn, s_xm, s_xk, s_we, s_wn, s_wk,
+                  ACCUMULATE: tl.constexpr, SCALED: tl.constexpr, GATHER_G: tl.constexpr, GATHER_X: tl.constexpr,
+                  BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_R: tl.constexpr):
+    """W[e] (+)= G[rows of e]^T @ X[rows of e]  ([N, K] per expert, fp32); GATHER_G / GATHER_X: row i of G / X is
+    G[G_ROWS[i]] / X[X_ROWS[i]]. Each program owns one output tile, so accumulating in place needs no atomics. One
+    expert's tiles run together, so its rows are read from DRAM once."""
+    pid, e = tl.program_id(0), tl.program_id(1)
+    pid_n, pid_k = pid // tl.cdiv(K, BLOCK_K), pid % tl.cdiv(K, BLOCK_K)
     r0, r1 = tl.load(offs + e), tl.load(offs + e + 1)
     ns = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     ks = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
@@ -88,8 +101,13 @@ def _wgrad_kernel(G, X, W, SA, SB, offs, N, K, s_gm, s_gn, s_xm, s_xk, s_we, s_w
     acc = tl.zeros((BLOCK_N, BLOCK_K), dtype=tl.float32)
     for r in range(r0, r1, BLOCK_R):
         r_ok = (r + rs) < r1
-        g = tl.load(G + (r + rs)[None, :].to(tl.int64) * s_gm + ns[:, None] * s_gn, mask=r_ok[None, :] & (ns[:, None] < N), other=0.0)
-        x = tl.load(X + (r + rs)[:, None].to(tl.int64) * s_xm + ks[None, :] * s_xk, mask=r_ok[:, None] & (ks[None, :] < K), other=0.0)
+        g_rows, x_rows = r + rs, r + rs
+        if GATHER_G:
+            g_rows = tl.load(G_ROWS + r + rs, mask=r_ok, other=0)
+        if GATHER_X:
+            x_rows = tl.load(X_ROWS + r + rs, mask=r_ok, other=0)
+        g = tl.load(G + g_rows[None, :].to(tl.int64) * s_gm + ns[:, None] * s_gn, mask=r_ok[None, :] & (ns[:, None] < N), other=0.0)
+        x = tl.load(X + x_rows[:, None].to(tl.int64) * s_xm + ks[None, :] * s_xk, mask=r_ok[:, None] & (ks[None, :] < K), other=0.0)
         acc += tl.dot(g, x)
     if SCALED:
         acc = acc * (tl.load(SA) * tl.load(SB) / (FP8_MAX * FP8_MAX))
@@ -116,10 +134,11 @@ def tile_map(counts, total_rows):
     return torch.where(valid, e, -1).to(torch.int32), (row_start[e] + local * BLOCK_M).to(torch.int32)
 
 
-def _gmm(a, b, offs, tiles, transpose_b, scales=None):
+def _gmm(a, b, offs, tiles, transpose_b, scales=None, a_rows=None, c_rows=None):
     """a [M, K] @ b_e for each expert's rows. b is [E, N, K] (use b_e^T) or, with transpose_b=False, [E, K, N].
-    scales: (amax of a [1], amax of b per expert [E]) when a and b are FP8; the output is then bf16."""
-    M, K = a.shape
+    a_rows [M] (int32): product row i reads a[a_rows[i]]; c_rows [M] (int32, a permutation): product row i is output
+    row c_rows[i]. scales: (amax of a [1], amax of b per expert [E]) when a and b are FP8; the output is then bf16."""
+    M, K = a.shape[0] if a_rows is None else a_rows.shape[0], a.shape[1]
     if transpose_b:  # b_e^T[k, n] = b[e, n, k]
         E, N, _ = b.shape
         s_bk, s_bn = b.stride(2), b.stride(1)
@@ -129,21 +148,25 @@ def _gmm(a, b, offs, tiles, transpose_b, scales=None):
     c = torch.empty(M, N, device=a.device, dtype=a.dtype if scales is None else torch.bfloat16)
     tile_expert, tile_row = tiles
     sa, sb = scales if scales is not None else (c, c)  # unused without SCALED
-    grid = lambda meta: (tile_expert.shape[0], triton.cdiv(N, meta["BLOCK_N"]))
-    _gmm_kernel[grid](a, b, c, sa, sb, tile_expert, tile_row, offs, N, K,
-                      a.stride(0), a.stride(1), b.stride(0), s_bk, s_bn, c.stride(0), c.stride(1),
-                      SCALED=scales is not None, BLOCK_M=BLOCK_M)
+    grid = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]), tile_expert.shape[0])
+    _gmm_kernel[grid](a, b, c, sa, sb, tile_expert, tile_row, offs, offs if a_rows is None else a_rows,
+                      offs if c_rows is None else c_rows, N, K, a.stride(0), a.stride(1), b.stride(0), s_bk, s_bn,
+                      c.stride(0), c.stride(1), SCALED=scales is not None, GATHER_A=a_rows is not None,
+                      SCATTER_C=c_rows is not None, BLOCK_M=BLOCK_M)
     return c
 
 
-def _wgrad(g, x, offs, E, out=None, scales=None):
-    """[E, N, K] fp32: g[rows of e]^T @ x[rows of e], added into `out` when given. scales: (amax g, amax x) for FP8."""
+def _wgrad(g, x, offs, E, out=None, scales=None, g_rows=None, x_rows=None):
+    """[E, N, K] fp32: g[rows of e]^T @ x[rows of e], added into `out` when given. scales: (amax g, amax x) for FP8.
+    g_rows / x_rows [M] (int32): row i of g / x is g[g_rows[i]] / x[x_rows[i]]."""
     N, K = g.shape[1], x.shape[1]
     w = torch.empty(E, N, K, device=g.device, dtype=torch.float32) if out is None else out
     sa, sb = scales if scales is not None else (w, w)
-    grid = lambda meta: (E, triton.cdiv(N, meta["BLOCK_N"]), triton.cdiv(K, meta["BLOCK_K"]))
-    _wgrad_kernel[grid](g, x, w, sa, sb, offs, N, K, g.stride(0), g.stride(1), x.stride(0), x.stride(1),
-                        w.stride(0), w.stride(1), w.stride(2), ACCUMULATE=out is not None, SCALED=scales is not None)
+    grid = lambda meta: (triton.cdiv(N, meta["BLOCK_N"]) * triton.cdiv(K, meta["BLOCK_K"]), E)
+    _wgrad_kernel[grid](g, x, w, sa, sb, offs, offs if g_rows is None else g_rows, offs if x_rows is None else x_rows,
+                        N, K, g.stride(0), g.stride(1), x.stride(0), x.stride(1), w.stride(0), w.stride(1), w.stride(2),
+                        ACCUMULATE=out is not None, SCALED=scales is not None, GATHER_G=g_rows is not None,
+                        GATHER_X=x_rows is not None)
     return w
 
 
@@ -188,50 +211,50 @@ def quantize_weight(w):
     return w8, w8.transpose(1, 2).contiguous(), amax
 
 
-def _weight_grad(ctx, w, g, x, offs, E, scales=None):
-    """dW_e = g_e^T @ x_e. fused: add it straight into w.grad in fp32 (as Megatron's grouped linear layers do) and
-    return None; otherwise return it for autograd to accumulate. Every micro-batch touches every expert's full
-    gradient, so fusing halves that traffic: ~5% of the step at 1024x16 (1B expert parameters). It runs outside
-    torch.compile (a side effect on w.grad), and the extra launch time outweighs the saving below ~40M expert
-    parameters per layer, so the MoE only fuses above that."""
-    if not ctx.fuse:
-        return _wgrad(g, x, offs, E, scales=scales)
-    if w.grad is None:
-        w.grad = _wgrad(g, x, offs, E, scales=scales)
-    else:
-        _wgrad(g, x, offs, E, out=w.grad, scales=scales)
+def _weight_grad(ctx, g, x, offs, E, gacc, scales=None, g_rows=None, x_rows=None):
+    """dW_e = g_e^T @ x_e in fp32. With gacc (the parameter's .grad, which the MoE keeps allocated while training) the
+    kernel adds it in place, as Megatron's grouped linear layers do, and nothing is returned. Autograd's own add would
+    read and write every expert's gradient a second time each micro-batch (0.27 ms per layer at d 768). The kernel
+    adds the old value to its fp32 sum, the same add autograd does, so the gradient is bitwise the same. The write
+    stays inside the compiled graph: torch.compile keeps a backward mutation of a forward input in place."""
+    if not ctx.needs_input_grad[1]:
+        return None
+    if gacc is None:
+        return _wgrad(g, x, offs, E, scales=scales, g_rows=g_rows, x_rows=x_rows)
+    _wgrad(g, x, offs, E, out=gacc, scales=scales, g_rows=g_rows, x_rows=x_rows)
     return None
 
 
 class GroupedLinear(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x, w, wb, offs, tile_expert, tile_row, fuse):
-        """w: the fp32 parameter (receives the gradient); wb: its bf16 copy, used for the matmuls."""
-        ctx.save_for_backward(x, wb, offs, tile_expert, tile_row)
-        ctx.fuse, ctx.w = fuse, (w if fuse else None)
-        return _gmm(x, wb, offs, (tile_expert, tile_row), transpose_b=True)
+    def forward(ctx, x, w, wb, offs, tile_expert, tile_row, gacc, x_rows, inv, y_rows):
+        """w: the fp32 parameter; wb: its bf16 copy, used for the matmuls; gacc: see _weight_grad; the rest: see
+        grouped_linear."""
+        ctx.save_for_backward(x, wb, offs, tile_expert, tile_row, gacc, x_rows, inv, y_rows)
+        return _gmm(x, wb, offs, (tile_expert, tile_row), transpose_b=True, a_rows=x_rows, c_rows=y_rows)
 
     @staticmethod
     def backward(ctx, gy):
-        x, wb, offs, tile_expert, tile_row = ctx.saved_tensors
+        x, wb, offs, tile_expert, tile_row, gacc, x_rows, inv, y_rows = ctx.saved_tensors
         gy = gy.contiguous()
-        gx = _gmm(gy, wb, offs, (tile_expert, tile_row), transpose_b=False)  # dX = dY @ W_e
-        return gx, _weight_grad(ctx, ctx.w, gy, x, offs, wb.shape[0]), None, None, None, None, None
+        gx = _gmm(gy, wb, offs, (tile_expert, tile_row), transpose_b=False, a_rows=y_rows)  # dX = dY @ W_e
+        if x_rows is not None:  # each row of x fed several product rows: add up their gradients, gathered by inv
+            gx = gx[inv].view(x.shape[0], -1, x.shape[1]).sum(1)
+        gw = _weight_grad(ctx, gy, x, offs, wb.shape[0], gacc, g_rows=y_rows, x_rows=x_rows)
+        return gx, gw, None, None, None, None, None, None, None, None
 
 
-def grouped_linear(x, w, offs, tiles, wb=None, fuse=False):
-    """x [M, K] rows sorted by expert (bf16), w [E, N, K], offs [E+1] int32 row offsets, tiles from tile_map().
+def grouped_linear(x, w, offs, tiles, wb=None, gacc=None, x_rows=None, inv=None, y_rows=None):
+    """Expert-sorted rows times w [E, N, K] (bf16 in and out); offs [E+1] int32 row offsets, tiles from tile_map().
+    x is [M, K]; or, with x_rows (int32 [M]), [T, K] with product row i reading x[x_rows[i]]: the MoE's T tokens,
+    each read by every expert that chose it, with no copy per expert. inv is then the inverse of the permutation that
+    sorted the token-major rows (token t's j-th row is t * M // T + j), so the backward can add up each token's rows.
+    y_rows (int32, a permutation of the M rows): product row i is output row y_rows[i] (the MoE writes token-major).
     wb: an optional cached bf16 copy of w (the MoE keeps one per optimizer step instead of casting per call).
-    fuse: accumulate the weight gradient into w.grad in place (then torch.autograd.grad() does not see it)."""
+    gacc: w.grad, to add the weight gradient into in place (autograd then never sees it: torch.autograd.grad() can't
+    return it)."""
     wb = w.to(x.dtype) if wb is None else wb
-    if fuse:
-        return _grouped_linear_fused(x.contiguous(), w, wb, offs, tiles)
-    return GroupedLinear.apply(x.contiguous(), w, wb, offs, *tiles, False)
-
-
-@torch.compiler.disable  # backward writes w.grad directly, a side effect compiled graphs cannot express
-def _grouped_linear_fused(x, w, wb, offs, tiles):
-    return GroupedLinear.apply(x, w, wb, offs, *tiles, True)
+    return GroupedLinear.apply(x.contiguous(), w, wb, offs, *tiles, gacc, x_rows, inv, y_rows)
 
 
 class GroupedLinearFP8(torch.autograd.Function):
@@ -239,28 +262,20 @@ class GroupedLinearFP8(torch.autograd.Function):
     from ~1024 wide, where the matmul work per byte converted is large enough (measured on the 5090)."""
 
     @staticmethod
-    def forward(ctx, x, w, w8, w8t, w_amax, offs, tile_expert, tile_row, fuse):
+    def forward(ctx, x, w, w8, w8t, w_amax, offs, tile_expert, tile_row, gacc):
         x8, x8t, x_amax = _quantize(x, transpose=True)
-        ctx.save_for_backward(x8t, x_amax, w8t, w_amax, offs, tile_expert, tile_row)  # FP8 activations: half the memory
-        ctx.fuse, ctx.w = fuse, (w if fuse else None)
+        ctx.save_for_backward(x8t, x_amax, w8t, w_amax, offs, tile_expert, tile_row, gacc)  # FP8 activations: half the memory
         return _gmm(x8, w8, offs, (tile_expert, tile_row), transpose_b=True, scales=(x_amax, w_amax))
 
     @staticmethod
     def backward(ctx, gy):
-        x8t, x_amax, w8t, w_amax, offs, tile_expert, tile_row = ctx.saved_tensors
+        x8t, x_amax, w8t, w_amax, offs, tile_expert, tile_row, gacc = ctx.saved_tensors
         g8, g8t, g_amax = _quantize(gy.contiguous(), transpose=True)
         gx = _gmm(g8, w8t, offs, (tile_expert, tile_row), transpose_b=True, scales=(g_amax, w_amax))
-        gw = _weight_grad(ctx, ctx.w, g8t.t(), x8t.t(), offs, w8t.shape[0], scales=(g_amax, x_amax))
+        gw = _weight_grad(ctx, g8t.t(), x8t.t(), offs, w8t.shape[0], gacc, scales=(g_amax, x_amax))
         return gx, gw, None, None, None, None, None, None, None
 
 
-def grouped_linear_fp8(x, w, w8, w8t, w_amax, offs, tiles, fuse=False):
+def grouped_linear_fp8(x, w, w8, w8t, w_amax, offs, tiles, gacc=None):
     """grouped_linear with FP8 matmuls: w8, w8t, w_amax from quantize_weight(w), refreshed after each optimizer step."""
-    if fuse:
-        return _grouped_linear_fp8_fused(x.contiguous(), w, w8, w8t, w_amax, offs, tiles)
-    return GroupedLinearFP8.apply(x.contiguous(), w, w8, w8t, w_amax, offs, *tiles, False)
-
-
-@torch.compiler.disable
-def _grouped_linear_fp8_fused(x, w, w8, w8t, w_amax, offs, tiles):
-    return GroupedLinearFP8.apply(x, w, w8, w8t, w_amax, offs, *tiles, True)
+    return GroupedLinearFP8.apply(x.contiguous(), w, w8, w8t, w_amax, offs, *tiles, gacc)

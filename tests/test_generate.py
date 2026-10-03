@@ -144,6 +144,55 @@ def test_packed_documents_stay_apart():
         print(f"ok  no leakage between packed documents ({name}): gradient into document A is exactly 0")
 
 
+def test_prefix_sharing():
+    """Evaluation's prefix sharing (Seq.parent, eval/core.py's Pack): a prompt runs once as a document, and each
+    continuation as a document that continues it (positions, the delta rule's state and convolution window, attention
+    into the prompt, across 64-token chunk boundaries). Every row's logits must equal those of its full sequence run
+    alone. Packed with an unrelated document and a second prompt. (Without Engram, whose n-grams don't follow a
+    parent; eval/core.py shares prefixes only without it.)"""
+    for name, kw in CONFIGS.items():
+        m = tiny(**{**kw, "engram_rows": 0, "linear": "gdn"})
+        P, C1, C2, X, P2, C3 = (torch.randint(1, 512, (n,)) for n in (70, 5, 80, 30, 10, 10))
+        parts = [(P, 0, -1), (C1, 70, 0), (C2, 70, 0), (X, 0, -1), (P2, 0, -1), (C3, 10, 4)]
+        cu = torch.tensor([0] + [len(t) for t, _, _ in parts]).cumsum(0)
+        pos = torch.cat([torch.arange(a, a + len(t)) for t, a, _ in parts])
+        with torch.no_grad():
+            got = m(torch.cat([t for t, _, _ in parts]), Seq(cu.int(), cu, pos, 150, parent=[u for _, _, u in parts])).split(
+                [len(t) for t, _, _ in parts])
+            alone = [m(s, one_doc(len(s))) for s in (torch.cat([P, C1]), torch.cat([P, C2]), X, torch.cat([P2, C3]))]
+        pairs = [(got[0], alone[0][:70]), (got[1], alone[0][70:]), (got[2], alone[1][70:]), (got[3], alone[2]),
+                 (got[4], alone[3][:10]), (got[5], alone[3][10:])]
+        err = max(((a - b).abs().max() / b.abs().max()).item() for a, b in pairs)
+        rounds = kw.get("attn_every", 2) > 1  # bf16 roundings on purpose: see test_decode_matches_forward
+        assert err < (2e-2 if rounds else 1e-5), (name, err)
+        print(f"ok  prefix sharing matches each full sequence run alone ({name}): max rel. diff {err:.1e}")
+
+
+def test_prompt_cache():
+    """A cached prompt (Seq.prefix, eval/core.py's prompt_cache): the prompt runs once, and a pack's documents all
+    continue it: a question that continues it, its choices that continue the question, another document that continues
+    the prompt directly. Every row's logits must equal those of its full sequence run alone."""
+    for name, kw in CONFIGS.items():
+        m = tiny(**{**kw, "engram_rows": 0, "linear": "gdn"})
+        Q, P, C1, C2, X = (torch.randint(1, 512, (n,)) for n in (128, 70, 5, 80, 30))
+        with torch.no_grad():
+            seq = one_doc(len(Q))
+            seq.capture = {"n": len(Q)}
+            m(Q, seq)
+            del seq.capture["n"]
+            parts = [(P, 128, -1), (C1, 198, 0), (C2, 198, 0), (X, 128, -1)]
+            cu = torch.tensor([0] + [len(t) for t, _, _ in parts]).cumsum(0)
+            pos = torch.cat([torch.arange(a, a + len(t)) for t, a, _ in parts])
+            got = m(torch.cat([t for t, _, _ in parts]), Seq(cu.int(), cu, pos, 80, parent=[u for _, _, u in parts],
+                                                             prefix=seq.capture)).split([len(t) for t, _, _ in parts])
+            alone = [m(torch.cat(s), one_doc(sum(len(t) for t in s))) for s in ((Q, P, C1), (Q, P, C2), (Q, X))]
+        pairs = [(got[0], alone[0][128:198]), (got[1], alone[0][198:]), (got[2], alone[1][198:]), (got[3], alone[2][128:])]
+        err = max(((a - b).abs().max() / b.abs().max()).item() for a, b in pairs)
+        rounds = kw.get("attn_every", 2) > 1  # bf16 roundings on purpose: see test_decode_matches_forward
+        assert err < (2e-2 if rounds else 1e-5), (name, err)
+        print(f"ok  a cached prompt's continuations match each full sequence run alone ({name}): max rel. diff {err:.1e}")
+
+
 OFF = dict(top_p=1.0)  # every filter off (the defaults have top-p 0.98)
 
 
@@ -328,6 +377,8 @@ if __name__ == "__main__":
     test_decode_matches_forward()
     test_fixed_shape_paths_match_forward()
     test_packed_documents_stay_apart()
+    test_prefix_sharing()
+    test_prompt_cache()
     test_filters()
     test_penalties()
     test_dry_matches_reference()

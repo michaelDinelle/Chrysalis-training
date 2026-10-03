@@ -12,6 +12,8 @@ the mean of its labels' cross-entropies, -1 marking an empty slot (a row with no
 Profiled on the 5090 at rung A: the unfused path was ~45% of a micro-batch and OOMed rung C at 16k tokens.
 Portable: a streaming kernel with no shared-memory tiling, so the same code runs on sm_120, sm_90 and sm_100.
 """
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -25,9 +27,15 @@ def _tanh(x):
 
 
 @triton.jit
-def _softcap_ce_kernel(logits, stride, targets, losses, V, cap, grad_scale,
+def _softcap_ce_kernel(logits, stride, targets, losses, R, V, cap, grad_scale,
                        S: tl.constexpr, WRITE_GRAD: tl.constexpr, BLOCK: tl.constexpr):
-    row = tl.program_id(0)
+    for row in range(tl.program_id(0), R, tl.num_programs(0)):  # rows in turn: fewer in flight, so pass 2 hits L2
+        _softcap_ce_row(logits, stride, targets, losses, row, V, cap, grad_scale, S, WRITE_GRAD, BLOCK)
+
+
+@triton.jit
+def _softcap_ce_row(logits, stride, targets, losses, row, V, cap, grad_scale,
+                    S: tl.constexpr, WRITE_GRAD: tl.constexpr, BLOCK: tl.constexpr):
     ptr = logits + row.to(tl.int64) * stride
     m = -float("inf")
     s = 0.0
@@ -62,34 +70,60 @@ def _softcap_ce_kernel(logits, stride, targets, losses, V, cap, grad_scale,
 
 class LinearSoftcapCE(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, h, weight, targets, cap, chunk, need_grad):
+    def forward(ctx, h, weight, targets, cap, chunk, need_grad, accumulate):
         n, V = h.shape[0], weight.shape[0]
         targets = targets.reshape(n, -1)
         w = weight.to(h.dtype)
         losses = torch.empty(n, device=h.device, dtype=torch.float32)
         grad_h = torch.empty_like(h) if need_grad else None
-        grad_w = torch.zeros(V, h.shape[1], device=h.device, dtype=torch.float32) if need_grad else None
+        grad_w = torch.empty(V, h.shape[1], device=h.device, dtype=torch.float32) if need_grad else None
+        logits = torch.empty(min(chunk, n), V, device=h.device, dtype=h.dtype)  # one [c, V] buffer for every chunk
         for s in range(0, n, chunk):
             hc = h[s: s + chunk]
-            logits = hc @ w.T  # [c, V] bf16
-            _softcap_ce_kernel[(hc.shape[0],)](logits, logits.stride(0), targets[s: s + chunk], losses[s: s + chunk],
-                                               V, cap, 1.0 / n, S=targets.shape[1], WRITE_GRAD=need_grad,
-                                               BLOCK=4096, num_warps=8)
+            lc = logits[: hc.shape[0]]
+            torch.mm(hc, w.T, out=lc)
+            # a few programs per SM, each taking rows in turn: a row's second pass then mostly hits L2. Per row the
+            # same code and launch shape as one program per row, so the same bits
+            _softcap_ce_kernel[(min(hc.shape[0], CE_PROGRAMS_PER_SM * _sms(h.device)),)](
+                lc, lc.stride(0), targets[s: s + chunk], losses[s: s + chunk], hc.shape[0], V, cap, 1.0 / n,
+                S=targets.shape[1], WRITE_GRAD=need_grad, BLOCK=4096, num_warps=8)
             if need_grad:
-                torch.mm(logits, w, out=grad_h[s: s + chunk])
-                # fp32 accumulation inside the GEMM (beta=1): no bf16 rounding per chunk, no separate cast and add
-                torch.addmm(grad_w, logits.T, hc, out_dtype=torch.float32, out=grad_w)
+                torch.mm(lc, w, out=grad_h[s: s + chunk])
+                # fp32 accumulation inside the GEMM (beta=1 after the first chunk): no bf16 rounding per chunk, no
+                # separate cast and add
+                if s == 0:
+                    torch.mm(lc.T, hc, out_dtype=torch.float32, out=grad_w)
+                else:
+                    torch.addmm(grad_w, lc.T, hc, out_dtype=torch.float32, out=grad_w)
         ctx.save_for_backward(grad_h, grad_w)
+        ctx.weight = weight if accumulate else None
         return losses.mean()
 
     @staticmethod
     def backward(ctx, grad_out):
-        grad_h, grad_w = ctx.saved_tensors
-        return grad_h * grad_out.to(grad_h.dtype), grad_w * grad_out, None, None, None, None
+        grad_h, grad_w = ctx.saved_tensors  # scaled in place: no new [V, d] fp32 buffer
+        w = ctx.weight
+        if w is None:
+            return grad_h.mul_(grad_out.to(grad_h.dtype)), grad_w.mul_(grad_out), None, None, None, None, None
+        if w.grad is None:  # accumulate: scale and add into .grad in one pass, instead of a scale and then an add
+            w.grad = grad_w.mul_(grad_out)
+        else:
+            w.grad.addcmul_(grad_w, grad_out)
+        return grad_h.mul_(grad_out.to(grad_h.dtype)), None, None, None, None, None, None
 
 
-def linear_softcap_ce(h, weight, targets, cap, chunk=4096):
+CE_PROGRAMS_PER_SM = 2  # 0.74 ms per 4096 rows at rung B, vs 0.90 with one program per row (1, 3, 4: 0.84-0.90)
+
+
+@functools.cache
+def _sms(device):
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def linear_softcap_ce(h, weight, targets, cap, chunk=4096, accumulate=False):
     """mean(cross_entropy(cap * tanh((h @ weight.T) / cap), targets)) without materializing the logits. targets: [N]
-    or [N, S] (see the module docstring)."""
+    or [N, S] (see the module docstring). chunk: tokens per GEMM; it sets the GEMMs' split and the fp32 accumulation
+    order, so changing it changes the bits of the gradients. accumulate: add the weight's gradient straight into
+    weight.grad (then torch.autograd.grad() does not see it)."""
     need_grad = torch.is_grad_enabled() and (h.requires_grad or weight.requires_grad)
-    return LinearSoftcapCE.apply(h, weight, targets, cap, chunk, need_grad)
+    return LinearSoftcapCE.apply(h, weight, targets, cap, chunk, need_grad, accumulate and weight.requires_grad)

@@ -14,7 +14,7 @@ from torch.profiler import ProfilerActivity, profile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from chrysalis.data import Loader  # noqa: E402
 from chrysalis.model import Model, compile_blocks, make_config, to_fp8  # noqa: E402
-from chrysalis.optim import build  # noqa: E402
+from chrysalis.optim import SmallGrads, build  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--rung", default="A")
@@ -38,6 +38,7 @@ mix = {k: float(v) for k, v in (kv.split("=") for kv in args.mix.split(","))}
 loader = Loader(args.data, mix, 4096, args.micro_tokens // 4096)
 batches = [loader.batch() for _ in range(4)]  # built up front: training prefetches on a thread, so time the model only
 turn = [0]
+small = SmallGrads(model)  # as train.py: the small parameters' gradients summed by one foreach add per micro-batch
 
 
 def micro():
@@ -45,12 +46,14 @@ def micro():
     turn[0] += 1
     with torch.autocast("cuda", dtype=torch.bfloat16):
         model(x, seq, y).backward()
+        small.collect()
         for m in model.modules():
             if hasattr(m, "commit"):
                 m.commit()
 
 
 def opt():
+    small.release()
     muon.step()
     adamw.step()
     model.zero_grad(set_to_none=True)
@@ -62,14 +65,22 @@ for _ in range(5):  # compile Triton kernels / torch.compile graphs, warm caches
 torch.cuda.synchronize()
 
 timing = {}
-for name, fn, reps in (("fwd+bwd (one micro-batch)", micro, 10), ("optimizer step", opt, 3)):
-    s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+s.record()
+for _ in range(10):
+    micro()
+e.record()
+torch.cuda.synchronize()
+timing["fwd+bwd (one micro-batch)"] = s.elapsed_time(e) / 10
+steps = []
+for _ in range(3):  # each step needs gradients: opt() frees them
+    micro()
     s.record()
-    for _ in range(reps):
-        fn()
+    opt()
     e.record()
     torch.cuda.synchronize()
-    timing[name] = s.elapsed_time(e) / reps
+    steps.append(s.elapsed_time(e))
+timing["optimizer step"] = sum(steps) / len(steps)
 host = []  # CPU time to enqueue one micro-batch from an idle GPU: close to the GPU time means launch-bound
 for _ in range(3):
     torch.cuda.synchronize()

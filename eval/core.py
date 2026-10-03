@@ -1,6 +1,6 @@
 """CORE: the DCLM paper's 22-task suite, scored with the same protocol as nanochat's leaderboard so the numbers
 compare directly (prompt templates, few-shot sampling seeds, answer spans, random-baseline centering).
-Runs on the GPU box.
+Runs on the GPU box, or on a Mac (MPS, the model's PyTorch and Metal paths: the same scores within near-ties).
 
   python eval/core.py runs/a-chrysalis [--ema] [--max-per-task 500]    # a run dir (its latest checkpoint) or a checkpoint dir
   python eval/core.py runs/a-chrysalis --watch 1000 --max-per-task 500  # next to train.py: every 1000 steps as it trains
@@ -9,31 +9,43 @@ Scores of checkpoints inside a run land in RUN/evals.jsonl, which the dashboard 
 watcher also keeps the weights of every checkpoint it scores in RUN/scored/step_N/ (hard links, 2.5 GB each for the
 635M model), since the trainer deletes all but its last few checkpoints.
 Many examples are packed into one forward pass as separate documents; tests/test_model.py proves packed
-documents can't see each other, so this matches one-example-at-a-time scoring.
+documents can't see each other, so this matches one-example-at-a-time scoring. Off CUDA, a question's choices also
+share their prompt (Pack; tests/test_generate.py proves it gives each full sequence's logits).
 """
 import argparse
 import csv
+import gc
 import glob
 import json
 import math
 import os
+import queue
 import random
 import sys
+import threading
 import time
 import urllib.request
 import zipfile
 
-import torch
-import torch.nn.functional as F
-import yaml
-from jinja2 import Template
-from tokenizers import Tokenizer
+# MPS puts every allocation of 10-512 MiB in a 1 GiB heap unless it is under memory pressure (past its low watermark),
+# and a few live tensors then pin several such heaps: load()'s 3 GB guard tripped with 0.7 GB live. A low watermark
+# just past the weights (0.1 of the GPU's working set, ~3 GB on a 36 GB Mac) makes it size heaps to fit. Not a cap.
+os.environ.setdefault("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.1")
+# tokenizing spreads over every core by default; scoring runs beside the user's own work, and 2 threads keep up with the GPU
+os.environ.setdefault("RAYON_NUM_THREADS", "2")
+import torch  # noqa: E402
+import torch.nn.functional as F  # noqa: E402
+import yaml  # noqa: E402
+from jinja2 import Template  # noqa: E402
+from tokenizers import Tokenizer  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from chrysalis.generate import device  # noqa: E402
+from chrysalis import model as cm  # noqa: E402  (cm.FAST_EVAL, read when scoring)
 from chrysalis.model import Config, Model, MoE, Seq  # noqa: E402
 
 DEVICE = device()  # CUDA on the GPU box; on a Mac the model's PyTorch paths on MPS (same scores, slower)
+PEAK = [0]  # a Mac: the most the device held in the current task
 
 BUNDLE_URL = "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip"
 # Capability slices of CORE (research/10): what a change does to knowledge, reading and reasoning, not only the average
@@ -99,73 +111,152 @@ def build(item, kind, delim, shots, tok, max_len):
     return out_t, out_s
 
 
+class Pack:
+    """Examples for one forward pass, as one stream of documents, and the rows whose logits score them: each choice's
+    answer tokens are predicted by the rows just before them. With `share` (our model off CUDA, Seq.parent), a
+    question's choices run their common prefix (the few-shot prompt and the question) once: it is a document of its
+    own, and each choice a document that continues it, without its last token, which predicts nothing scored."""
+
+    def __init__(self, share):
+        self.share, self.tokens, self.cu, self.pos, self.parent = share, [], [0], [], []
+        self.size = 0  # tokens with each document rounded up to 64 (the Gated DeltaNet chunks it fills): what memory scales with
+        self.rows, self.targets, self.sizes = [], [], []  # sizes: answer tokens per choice
+
+    def doc(self, t, at, up):
+        """Appends a document of tokens t at positions at.. (continuing segment `up`, or -1); returns its first row."""
+        self.tokens += t
+        self.pos += range(at, at + len(t))
+        self.parent.append(up)
+        self.cu.append(self.cu[-1] + len(t))
+        self.size += -(-len(t) // 64) * 64
+        return self.cu[-2]
+
+    def add(self, toks, spans, base=0):
+        # the shared prompt ends on a 64-token boundary: each choice's Gated DeltaNet chunks are then the ones its own
+        # sequence would have (the chunked delta rule rounds per chunk), so sharing changes no result. base: the first
+        # tokens of every sequence are a cached prompt (prompt_cache, a multiple of 64), which the documents continue
+        p = max(common(toks) // 64 * 64, base) if self.share and len(toks) > 1 else base
+        if p > base:
+            up, root = len(self.parent), self.doc(toks[0][base:p], base, -1)
+        for t, (s, e) in zip(toks, spans):
+            assert s - 1 >= base, "an answer's first token must be predicted after the cached prompt"
+            if p > base:
+                b = self.doc(t[p:-1], p, up) if len(t) - 1 > p else None
+                self.rows += [root + j - base if j < p else b + j - p for j in range(s - 1, e - 1)]
+            else:
+                b = self.doc(t[base:], base, -1)
+                self.rows += range(b + s - 1 - base, b + e - 1 - base)
+            self.targets += t[s:e]
+            self.sizes.append(e - s)
+
+
 @torch.no_grad()
-def forward_packed(model, seqs, chunk=1024):
-    """Per-token loss and argmax for each sequence, all sequences in one packed forward pass. Our model's LM head runs
-    over `chunk` tokens at a time, so the [tokens, vocab] logits never exist at once and the evaluation fits on the
-    GPU next to a training run."""
-    lens = [len(s) for s in seqs]
-    cu = torch.tensor([0] + lens, device=DEVICE).cumsum(0)
-    idx = torch.tensor([t for s in seqs for t in s], device=DEVICE)
-    pos = torch.cat([torch.arange(n, device=DEVICE) for n in lens])
-    seq = Seq(cu.int(), cu, pos, max(lens))
+def forward_packed(model, pack, chunk=1024, prefix=None):
+    """(mean loss, every argmax right) for each choice in the pack, from one forward pass. The LM head runs only on
+    the rows that score something, `chunk` at a time, so the [tokens, vocab] logits never exist at once and the
+    evaluation fits on the GPU next to a training run. Off CUDA, the stream is padded to a multiple of 256 tokens
+    and the rows to a multiple of `chunk` (a document and rows that are never read): MPS builds its kernels per
+    tensor shape, and fixed shapes let it reuse them from pack to pack."""
+    tokens, rows, targets, cu, pos, parent = pack.tokens, pack.rows, pack.targets, pack.cu, pack.pos, pack.parent
+    if DEVICE.type != "cuda":
+        pad, extra = -len(tokens) % 256, -len(rows) % chunk
+        tokens, cu, pos, parent = tokens + [0] * pad, cu + [cu[-1] + pad] * bool(pad), pos + list(range(pad)), parent + [-1] * bool(pad)
+        rows, targets = rows + [0] * extra, targets + [0] * extra
+    idx, cu = torch.tensor(tokens, device=DEVICE), torch.tensor(cu)
+    seq = Seq(cu.int().to(DEVICE), cu.to(DEVICE), torch.tensor(pos, device=DEVICE), int((cu[1:] - cu[:-1]).max()),
+              cu_cpu=cu, parent=parent if pack.share else None, prefix=prefix)
     head = getattr(model, "logits", None)  # None for the HF wrapper, which returns logits directly
     with torch.autocast(DEVICE.type, dtype=torch.bfloat16):
         h = model.trunk(idx, seq) if head else model(idx, seq)
-    losses, preds = [], []
-    for a in range(0, len(idx), chunk):
+    rows, targets = torch.tensor(rows, device=DEVICE), torch.tensor(targets, device=DEVICE)
+    losses, hits = [], []
+    for a in range(0, len(rows), chunk):
         with torch.autocast(DEVICE.type, dtype=torch.bfloat16):
-            logits = head(h[a:a + chunk]) if head else h[a:a + chunk]
-        t = idx[a + 1:a + chunk + 1]  # entry i predicts token i + 1
-        losses.append(F.cross_entropy(logits[:len(t)], t, reduction="none"))
-        preds.append(logits.argmax(-1))
-    return torch.cat(losses), torch.cat(preds), idx, cu.tolist()
+            logits = head(h[rows[a:a + chunk]]) if head else h[rows[a:a + chunk]]
+        t = targets[a:a + chunk]
+        losses.append(F.cross_entropy(logits, t, reduction="none"))
+        hits.append(logits.argmax(-1) == t)
+    n = sum(pack.sizes)
+    losses, hits = torch.cat(losses)[:n].cpu().split(pack.sizes), torch.cat(hits)[:n].cpu().split(pack.sizes)
+    if DEVICE.type == "mps":  # hand back the pack's heaps: MPS counts cached heaps against load()'s guard, and heaps
+        del h, seq, logits    # that one live tensor pins would otherwise pile up from pack to pack
+        PEAK[0] = max(PEAK[0], torch.mps.driver_allocated_memory())
+        torch.mps.empty_cache()
+    return [x.mean().item() for x in losses], [bool(x.all()) for x in hits]
 
 
-def evaluate_task(model, tok, data, kind, shots_n, delim, budget, max_len):
-    """(accuracy, answer loss): answer loss is the mean per-token loss on the correct continuation. Accuracy sits at
-    chance for small models; answer loss moves smoothly from the start and predicts accuracy at scale (OLMo's
-    model ladders), so it gives a benchmark signal at speed-run scale."""
-    correct, answer_loss, scored, pending = 0, 0.0, 0, []  # pending: (gold, kind, seq offsets, spans)
+@torch.no_grad()
+def prompt_cache(model, toks):
+    """A cached prompt (Seq.prefix): toks, a multiple of 64 tokens, run once; each layer keeps what continuing it needs
+    (attention keys and values, Gated DeltaNet final states and last 3 convolution inputs)."""
+    pack = Pack(True)
+    pack.doc(list(toks), 0, -1)
+    pad = -len(pack.tokens) % 256
+    tokens, cu = pack.tokens + [0] * pad, torch.tensor(pack.cu + [pack.cu[-1] + pad] * bool(pad))
+    seq = Seq(cu.int().to(DEVICE), cu.to(DEVICE), torch.tensor(pack.pos + list(range(pad)), device=DEVICE),
+              int((cu[1:] - cu[:-1]).max()), cu_cpu=cu, parent=pack.parent + [-1] * bool(pad), capture={"n": len(toks)})
+    with torch.autocast(DEVICE.type, dtype=torch.bfloat16):
+        model.trunk(torch.tensor(tokens, device=DEVICE), seq)
+    del seq.capture["n"]
+    return seq.capture
 
-    def flush():
-        nonlocal correct, answer_loss, scored, pending
-        seqs = [s for p in pending for s in p[2]]
-        losses, preds, idx, cu = forward_packed(model, seqs)
-        k = 0
-        for gold, _, toks, spans in pending:
-            scores = []
-            for (s, e) in spans:
-                base = cu[k]
-                loss = losses[base + s - 1: base + e - 1].mean().item()
-                if kind == "language_modeling":
-                    scores.append(torch.equal(preds[base + s - 1: base + e - 1], idx[base + s: base + e]))
-                    answer_loss, scored = answer_loss + loss, scored + 1
-                else:
-                    scores.append(loss)
-                k += 1
-            if kind == "language_modeling":
-                correct += int(scores[0])
-            else:  # a choice that is a token prefix of another has no answer tokens and scores NaN, as in nanochat
-                correct += int(scores.index(min(scores)) == gold)
-                if math.isfinite(scores[gold]):  # (3 of PIQA's 1,838 examples); answer loss leaves those out
-                    answer_loss, scored = answer_loss + scores[gold], scored + 1
-        pending = []
 
-    total = 0
+def packs(data, kind, shots_n, delim, tok, max_len, budget, share):
+    """The task's examples in packs of about `budget` tokens: (Pack, each example's gold answer and number of choices)."""
+    pack, pending = Pack(share), []
     for i, item in enumerate(data):
         shots = []
         if shots_n > 0:
             rng = random.Random(1234 + i)
             shots = [data[j] for j in rng.sample([j for j in range(len(data)) if j != i], shots_n)]
         toks, spans = build(item, kind, delim, shots, tok, max_len)
-        pending.append((item.get("gold"), kind, toks, spans))
-        total += sum(len(t) for t in toks)
-        if total >= budget:
-            flush()
-            total = 0
+        pack.add(toks, spans)
+        pending.append((item.get("gold"), len(toks)))
+        if (pack.size if cm.FAST_EVAL else len(pack.tokens)) >= budget:
+            yield pack, pending
+            pack, pending = Pack(share), []
     if pending:
-        flush()
+        yield pack, pending
+
+
+def prefetch(items):
+    """The generator `items`, run on a background thread one item ahead: the next pack is built while the device scores
+    this one (waiting on the device releases the GIL), and at most one waits. Its errors surface here."""
+    q, end = queue.Queue(1), object()
+
+    def run():
+        try:
+            for x in items:
+                q.put(x)
+            q.put(end)
+        except BaseException as e:  # noqa: BLE001  (handed to the consumer)
+            q.put(e)
+
+    threading.Thread(target=run, daemon=True).start()
+    while (x := q.get()) is not end:
+        if isinstance(x, BaseException):
+            raise x
+        yield x
+
+
+def evaluate_task(model, tok, data, kind, shots_n, delim, budget, max_len, share=False):
+    """(accuracy, answer loss): answer loss is the mean per-token loss on the correct continuation. Accuracy sits at
+    chance for small models; answer loss moves smoothly from the start and predicts accuracy at scale (OLMo's
+    model ladders), so it gives a benchmark signal at speed-run scale."""
+    correct, answer_loss, scored = 0, 0.0, 0
+    for pack, pending in prefetch(packs(data, kind, shots_n, delim, tok, max_len, budget, share)):
+        loss, hit = forward_packed(model, pack)
+        k = 0
+        for gold, n in pending:
+            scores, ok = loss[k:k + n], hit[k:k + n]
+            k += n
+            if kind == "language_modeling":
+                correct += int(ok[0])
+                answer_loss, scored = answer_loss + scores[0], scored + 1
+            else:  # a choice that is a token prefix of another has no answer tokens and scores NaN, as in nanochat
+                correct += int(scores.index(min(scores)) == gold)
+                if math.isfinite(scores[gold]):  # (3 of PIQA's 1,838 examples); answer loss leaves those out
+                    answer_loss, scored = answer_loss + scores[gold], scored + 1
     return correct / len(data), answer_loss / max(scored, 1)
 
 
@@ -199,6 +290,13 @@ def core(model, tok, max_len, bundle, max_per_task, budget, only=()):
     """CORE over the bundle's 22 tasks (or the labels in `only`): one printed line per task, then the scores."""
     tasks = [t for t in yaml.safe_load(open(f"{bundle}/core.yaml"))["icl_tasks"] if not only or t["label"] in only]
     baselines = {r["Eval Task"]: float(r["Random baseline"]) for r in csv.DictReader(open(f"{bundle}/eval_meta_data.csv"))}
+    # prefix sharing (Pack): our model off CUDA, without Engram, whose n-grams don't follow a document's parent, and
+    # with GDN (LinearAttention._packed) if it has linear attention
+    share = DEVICE.type != "cuda" and isinstance(model, Model) and not model.c.engram_rows and model.c.linear == "gdn"
+    if DEVICE.type == "mps":  # within load()'s 3 GB working-memory guard: 16K tokens counted as Pack.size, each document
+        # rounded up to its Gated DeltaNet chunks (32K overflow it); the earlier path (chrysalis.model.FAST_EVAL off) 8K
+        # tokens, as it always packed them
+        budget = 16384 if cm.FAST_EVAL else min(budget, 8192)
     results, centered, answer = {}, {}, {}
     for t in tasks:
         t0 = time.time()
@@ -207,11 +305,15 @@ def core(model, tok, max_len, bundle, max_per_task, budget, only=()):
         if max_per_task > 0:
             data = data[:max_per_task]
         acc, answer[t["label"]] = evaluate_task(model, tok, data, t["icl_task_type"], t["num_fewshot"][0],
-                                                t.get("continuation_delimiter", " "), budget, max_len)
+                                                t.get("continuation_delimiter", " "), budget, max_len, share)
+        peak = ""
+        if DEVICE.type == "mps":  # the most the task held on the device (weights included), read before each release
+            peak, PEAK[0] = f", peak {PEAK[0] / 1e9:.1f} GB", 0
+            torch.mps.empty_cache()
         rb = baselines[t["label"]] / 100
         results[t["label"]], centered[t["label"]] = acc, (acc - rb) / (1 - rb)
         print(f"{t['label']:<35} acc {acc:.4f}  centered {centered[t['label']]:+.4f}  answer loss {answer[t['label']]:.4f}"
-              f"  ({time.time() - t0:.0f}s)", flush=True)
+              f"  ({time.time() - t0:.0f}s{peak})", flush=True)
     scores = dict(core=sum(centered.values()) / len(centered), answer_loss=sum(answer.values()) / len(answer),
                   results=results, centered=centered, answer=answer, slices={})
     for name, labels in SLICES.items():
@@ -222,6 +324,167 @@ def core(model, tok, max_len, bundle, max_per_task, budget, only=()):
     print(f"CORE {scores['core']:.4f}")
     print(f"ANSWER_LOSS {scores['answer_loss']:.4f}", flush=True)
     return scores
+
+
+SUITE = "2026-10-02b"  # the suite's version: its records carry it, so a changed suite never mixes with older scores
+# CORE examples per task (else 500, or the whole task if smaller), by each task's signal against its noise over Chrysalis 4's
+# checkpoints (2026-10-02, standard CORE at 500): a strong task keeps SNR >= 3 with fewer, and a flat one (no trend
+# over training) gains nothing from more. CORE's standard error ~0.0095 (0.0078 at 500 each)
+CORE_N = dict(squad=100, coqa=100, arc_easy=150, lambada_openai=150, bigbench_qa_wikidata=150, bigbench_operators=150,
+              piqa=250, openbook_qa=300, hellaswag=300, hellaswag_zeroshot=300, boolq=300, commonsense_qa=300,
+              bigbench_language_identification=200)
+FILLER = "The grass is green. The sky is blue. The sun is yellow. Here we go. There and back again. "
+
+
+def _packs(units, base, budget, share):
+    """(Pack, choices per unit) of about `budget` tokens (Pack.size) from units (token lists, spans), each continuing
+    a cached prompt of `base` tokens."""
+    pack, pending = Pack(share), []
+    for toks, spans in units:
+        pack.add(toks, spans, base)
+        pending.append(len(toks))
+        if pack.size >= budget:
+            yield pack, pending
+            pack, pending = Pack(share), []
+    if pending:
+        yield pack, pending
+
+
+def _score(model, units, budget, share, base=0, cache=None):
+    """Each unit's choices: (mean answer loss in nats per token, every answer token the argmax, answer tokens)."""
+    out = []
+    for pack, pending in prefetch(_packs(units, base, budget, share)):
+        loss, hit = forward_packed(model, pack, prefix=cache)
+        k = 0
+        for n in pending:
+            out.append(list(zip(loss[k:k + n], hit[k:k + n], pack.sizes[k:k + n])))
+            k += n
+    return out
+
+
+def _core_task(model, tok, data, t, n, budget, share, max_len):
+    """One CORE task with fixed few-shot examples (seeded, left out of the scored ones), cached once (prompt_cache) as
+    far as every example shares them, to a 64-token boundary; an example cropped to max_len runs whole.
+    Returns (accuracy, answer loss)."""
+    k, kind, delim = t["num_fewshot"][0], t["icl_task_type"], t.get("continuation_delimiter", " ")
+    taken = set(random.Random(1234).sample(range(len(data)), k)) if k else set()
+    shots = [data[j] for j in sorted(taken)]
+    items = [d for j, d in enumerate(data) if j not in taken][:n]
+    head = [build(d, kind, delim, shots, tok, max_len) for d in items[:32]]
+    base = common([b[0][0] for b in head]) // 64 * 64 if share and k else 0
+    prompt, order, rest = head[0][0][0][:base], [], []
+
+    def stream():  # tokenized on the prefetch thread, while the GPU runs earlier packs
+        for i, d in enumerate(items):
+            b = head[i] if i < len(head) else build(d, kind, delim, shots, tok, max_len)
+            if base and all(x[:base] == prompt for x in b[0]):
+                order.append(i)
+                yield b
+            else:
+                rest.append((i, b))
+
+    res = [None] * len(items)
+    cache = prompt_cache(model, prompt) if base else None
+    for i, r in zip(order, _score(model, stream(), budget, share, base, cache)):
+        res[i] = r
+    del cache
+    for (i, _), r in zip(rest, _score(model, (b for _, b in rest), budget, share)):
+        res[i] = r
+    correct, loss, scored = 0, 0.0, 0
+    for d, r in zip(items, res):
+        losses = [x[0] for x in r]
+        if kind == "language_modeling":
+            correct += int(r[0][1])
+            loss, scored = loss + losses[0], scored + 1
+        else:
+            correct += int(losses.index(min(losses)) == d["gold"])
+            if math.isfinite(losses[d["gold"]]):
+                loss, scored = loss + losses[d["gold"]], scored + 1
+    return correct / len(items), loss / max(scored, 1)
+
+
+def _lm_unit(tok, ctx, cont, max_len):
+    """(token lists, spans, bytes) scoring cont after ctx, tokenized together: a token across the boundary counts as
+    context, so the scored tokens are exactly those whose text is cont's, and bytes is their UTF-8 length."""
+    enc = tok.encode(ctx + cont)
+    ids, cut = enc.ids, max(0, len(enc.ids) - max_len)
+    s = next(i for i, (a, _) in enumerate(enc.offsets) if i > 0 and a >= len(ctx))
+    return [ids[cut:]], [(s - cut, len(ids) - cut)], len(tok.decode(ids[s:]).encode())
+
+
+def _bpb(model, tok, pairs, budget, share, max_len):
+    """Bits per byte of each continuation after its context (likelihood only), over all of them: total loss over total
+    UTF-8 bytes of the continuations."""
+    units = [_lm_unit(tok, ctx, cont, max_len) for ctx, cont in pairs]
+    nats = sum(r[0][0] * r[0][2] for r in _score(model, (u[:2] for u in units), budget, share))
+    return nats / math.log(2) / sum(u[2] for u in units)
+
+
+def suite(model, tok, bundle, max_len=MAX_LEN, budget=None):
+    """The pretraining eval suite on one model, likelihood only (nothing generated), as {"bench": {...}, "tasks": {...}}:
+    CORE's 22 tasks with each task's few-shot examples fixed and cached once (the standard draws them per question, so
+    its scores differ slightly; eval/core.py's CORE gives those); MMLU (1,000 questions: the answer text the model finds
+    likeliest per byte, and bits per byte of the right one); bits per byte of 500 of GSM8K's and of MATH's reference
+    solutions and HumanEval's 164; passkey retrieval at 1K, 2K and 4K tokens (20 each)."""
+    share = DEVICE.type != "cuda" and isinstance(model, Model) and not model.c.engram_rows and model.c.linear == "gdn"
+    budget = budget or (16384 if share and cm.FAST_EVAL else 8192)
+    ev = lambda path: [json.loads(line) for line in open(f"{bundle}/eval_data/{path}")]  # noqa: E731
+    bench, tasks = {}, {}
+    t0 = time.time()
+    baselines = {r["Eval Task"]: float(r["Random baseline"]) for r in csv.DictReader(open(f"{bundle}/eval_meta_data.csv"))}
+    centered, answer, secs = {}, {}, {}
+    for t in yaml.safe_load(open(f"{bundle}/core.yaml"))["icl_tasks"]:
+        data, ts = ev(t["dataset_uri"]), time.time()
+        random.Random(1337).shuffle(data)
+        acc, answer[t["label"]] = _core_task(model, tok, data, t, CORE_N.get(t["label"], 500), budget, share, max_len)
+        rb = baselines[t["label"]] / 100
+        centered[t["label"]], secs[t["label"]] = (acc - rb) / (1 - rb), round(time.time() - ts, 1)
+    bench["CORE"], bench["CORE answer loss"] = sum(centered.values()) / len(centered), sum(answer.values()) / len(answer)
+    tasks.update(centered)
+    t1 = time.time()
+    mmlu = ev("world_knowledge/mmlu.jsonl")
+    random.Random(1337).shuffle(mmlu)
+    units, meta = [], []
+    for d in mmlu[:1000]:
+        q, opts = d["query"].split("\nChoices\n")
+        item = dict(query=q + "\nAnswer:", choices=[o[3:] for o in opts.split("\n")], gold=d["gold"])
+        toks, spans = build(item, "multiple_choice", " ", [], tok, max_len)
+        units.append((toks, spans))
+        meta.append((d["gold"], [len(tok.decode(x[s:e]).encode()) for x, (s, e) in zip(toks, spans)]))
+    hits, nats, nbytes = 0, 0.0, 0
+    for (gold, nb), r in zip(meta, _score(model, units, budget, share)):
+        per_byte = [x[0] * x[2] / max(b, 1) for x, b in zip(r, nb)]
+        hits += int(per_byte.index(min(per_byte)) == gold)
+        nats, nbytes = nats + r[gold][0] * r[gold][2], nbytes + nb[gold]
+    bench["MMLU"], bench["MMLU bits per byte"] = hits / len(meta), nats / math.log(2) / nbytes
+    t2 = time.time()
+    gsm = ev("symbolic_problem_solving/gsm8k.jsonl")
+    random.Random(1337).shuffle(gsm)
+    bench["GSM8K bits per byte"] = _bpb(model, tok, [("Question: " + d["context"] + "\nAnswer:", " " + d["chain_of_thought"]
+                                                      + "\n#### " + d["answer"]) for d in gsm[:500]], budget, share, max_len)
+    math_ = ev("symbolic_problem_solving/math.jsonl")
+    random.Random(1337).shuffle(math_)
+    bench["MATH bits per byte"] = _bpb(model, tok, [("Problem: " + d["context"] + "\nSolution:", " " + d["chain_of_thought"])
+                                                     for d in math_[:500]], budget, share, max_len)
+    bench["HumanEval bits per byte"] = _bpb(model, tok, [(d["prompt"], d["canonical_solution"])
+                                                         for d in ev("programming/human_eval.jsonl")], budget, share, max_len)
+    t3 = time.time()
+    rng, unit_len = random.Random(1234), len(tok.encode(FILLER).ids)
+    units = []
+    for length in (1024, 2048, 3968):
+        for _ in range(20):
+            key, reps = str(rng.randint(10000, 99999)), (length - 64) // unit_len
+            at = rng.randint(0, reps)
+            ctx = ("There is an important number hidden in a lot of irrelevant text. Find it and remember it. "
+                   + FILLER * at + f"The pass key is {key}. Remember it. {key} is the pass key. " + FILLER * (reps - at)
+                   + "What is the pass key? The pass key is")
+            units.append(_lm_unit(tok, ctx, " " + key, max_len)[:2])
+    bench["Passkey"] = sum(int(r[0][1]) for r in _score(model, units, budget, share)) / len(units)
+    t4 = time.time()
+    tasks["_seconds"] = dict(core=round(t1 - t0, 1), mmlu=round(t2 - t1, 1), bpb=round(t3 - t2, 1), passkey=round(t4 - t3, 1),
+                             core_tasks=secs)
+    print("  ".join(f"{k} {v:.4f}" for k, v in bench.items()) + f"  ({t4 - t0:.0f}s: {tasks['_seconds']})", flush=True)
+    return dict(bench=bench, tasks=tasks)
 
 
 def load(model, path, ema=False):
@@ -239,7 +502,16 @@ def load(model, path, ema=False):
     for m in model.modules():
         if isinstance(m, MoE):
             m.drop_masters()
-    return model.to(DEVICE), meta
+        if isinstance(m, torch.nn.Linear) and DEVICE.type == "mps":  # they only enter bf16 matmuls under autocast: the
+            m.weight.data = m.weight.data.to(torch.bfloat16)          # same results from bf16 copies, 0.2 GB less
+            if m.bias is not None:
+                m.bias.data = m.bias.data.to(torch.bfloat16)
+    model = model.to(DEVICE)
+    if DEVICE.type == "mps":  # scoring works in at most 3 GB beside the weights: fail fast rather than swap the Mac
+        gc.collect()
+        torch.mps.empty_cache()  # what an earlier checkpoint or test left cached would otherwise count as weights here
+        torch.mps.set_per_process_memory_fraction((torch.mps.driver_allocated_memory() + 3e9) / torch.mps.recommended_max_memory())
+    return model, meta
 
 
 def record(run, meta, scores, per_task, started):

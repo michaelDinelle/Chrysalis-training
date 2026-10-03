@@ -3,6 +3,7 @@
 Segments = documents (split at <|bos|>) clipped to rows; they become `Seq` boundaries so no token attends across a
 document. Deterministic from the seed; `state()` / `load_state()` go in checkpoints.
 """
+import collections
 import glob
 import json
 
@@ -12,6 +13,26 @@ import torch
 from .model import Seq
 
 BOS = 0
+
+
+def chunk_indices(cu, chunk=64):
+    """FLA's prepare_chunk_indices on the host: (segment, chunk within it) for every 64-token chunk, int64 [C, 2]."""
+    counts = (np.diff(cu) + chunk - 1) // chunk
+    seg = np.repeat(np.arange(len(counts)), counts)
+    return np.stack([seg, np.arange(len(seg)) - np.repeat(np.cumsum(counts) - counts, counts)], 1).astype(np.int64)
+
+
+def _fla_chunk_cache():
+    """The identity-keyed result cache of FLA's prepare_chunk_indices (fla.utils.tensor_cache), or None."""
+    try:
+        from fla.ops.utils.index import prepare_chunk_indices
+    except ImportError:
+        return None
+    return next((c.cell_contents for c in prepare_chunk_indices.__closure__ or ()
+                 if isinstance(c.cell_contents, collections.deque)), None)
+
+
+FLA_CHUNKS = _fla_chunk_cache()
 
 
 class Loader:
@@ -64,7 +85,7 @@ class Loader:
         cu = np.append(starts, n)
         pos = np.arange(n) - np.repeat(starts, np.diff(cu))
         pin = lambda a: torch.from_numpy(np.ascontiguousarray(a)).pin_memory()
-        return dict(x=pin(x), y=pin(y), cu32=pin(cu.astype(np.int32)), cu64=pin(cu), pos=pin(pos))
+        return dict(x=pin(x), y=pin(y), cu32=pin(cu.astype(np.int32)), cu64=pin(cu), pos=pin(pos), chunks=pin(chunk_indices(cu)))
 
     def bagged(self, rows, s):
         """Token superposition (research/10): rows of (seq_len + 1) * s tokens as seq_len positions, each a bag of s
@@ -86,6 +107,8 @@ class Loader:
         g = {k: v.to(dev, non_blocking=True) for k, v in b.items()}
         seq = Seq(cu32=g["cu32"], cu64=g["cu64"], pos=g["pos"], cu_cpu=b["cu64"],
                   max_len=self.seq_len)  # a fixed upper bound: a per-batch value would recompile torch.compile graphs
+        if FLA_CHUNKS is not None:  # FLA finds this batch's chunk indices in its cache instead of building them with a
+            FLA_CHUNKS.append(((seq.cu64, 64), {"cu_seqlens_cpu": seq.cu_cpu}, g["chunks"]))  # blocking copy (a sync)
         for t in (seq.cu32, seq.cu64, seq.cu_cpu):  # the segment count changes every batch
             torch._dynamo.mark_dynamic(t, 0)
         return g["x"], g["y"], seq

@@ -4,23 +4,76 @@ Evidence: research/02 (DeepSeek V4 Muon), research/03 (Qwen per-head split), res
 """
 import torch
 
+from kernels import reference
 from .model import MoE, Proj
+
+try:  # Triton (CUDA machines): Muon's momentum and update passes as one kernel each (kernels/muon.py), bit-exact
+    from kernels import muon as kernels
+except ImportError:
+    kernels = reference
 
 # DeepSeek V4: 8 Newton-Schulz steps with (3.4445, -4.7750, 2.0315), then 2 with (2, -1.5, 0.5).
 NS_STEPS = [(3.4445, -4.7750, 2.0315)] * 8 + [(2.0, -1.5, 0.5)] * 2
+# K2's Triton Newton-Schulz (kernels/muon.py): 2.7x faster, the same roundings, but its GEMMs sum in another order
+# than cuBLAS's, so not bit-exact with the update Chrysalis 1-4 trained with. Off until that is ruled acceptable.
+TRITON_NS = False
 
 
 def orthogonalize(g):
-    """Approximate U V^T of each matrix in a batch [..., m, n]."""
+    """Approximate U V^T of each matrix in a batch [B, m, n], in bf16."""
     x = g.bfloat16()
-    tall = x.size(-2) > x.size(-1)
-    if tall:
-        x = x.mT
-    x = x / (x.norm(dim=(-2, -1), keepdim=True) + 1e-7)
-    for a, b, c in NS_STEPS:
-        s = x @ x.mT
-        x = a * x + (b * s + c * s @ s) @ x
-    return x.mT if tall else x
+    norm = (x.mT if x.size(-2) > x.size(-1) else x).norm(dim=(-2, -1), keepdim=True)  # on the wide side, as before
+    ns = reference.newton_schulz if not x.is_cuda or kernels is reference else (
+        kernels.newton_schulz if TRITON_NS else kernels.newton_schulz_cublas)  # the latter: the reference, bit for bit
+    return ns(x / (norm + 1e-7), NS_STEPS)
+
+
+def clip_grads(params, max_norm):
+    """clip_grad_norm_, without its pass over every gradient when the factor is exactly 1 (nearly every step), with one
+    host sync. Returns the total norm as a float."""
+    grads = [p.grad for p in params if p.grad is not None]
+    norm = torch.nn.utils.get_total_norm(grads)
+    coef = (max_norm / (norm + 1e-6)).clamp(max=1.0)
+    norm, coef = torch.stack([norm, coef]).tolist()
+    if coef < 1:
+        torch._foreach_mul_(grads, coef)
+    return norm
+
+
+# Parameters whose backward kernels add into .grad themselves (embedding, LM head, MoE experts; memory tables to be safe)
+GRAD_IN_PLACE = ("embed.weight", "head.weight", "w_gu", "w_down", "table")
+
+
+class SmallGrads:
+    """Sums the small parameters' gradients over a step's micro-batches with one foreach add per micro-batch, where
+    autograd launches an AccumulateGrad add per parameter (~280 at rung B): the same fp32 additions, in the same order.
+    Each micro-batch's gradients are taken off the parameters (autograd then stores the next ones without adding) and
+    put back at the end. Big parameters keep autograd's accumulation: holding their fresh gradients until the backward
+    ends would raise peak memory. So do those whose kernels add into .grad themselves."""
+
+    def __init__(self, model, max_numel=2**20):
+        self.params = [p for n, p in model.named_parameters()
+                       if p.requires_grad and p.numel() < max_numel and not n.endswith(GRAD_IN_PLACE)]
+        self.acc = None
+
+    def collect(self):
+        """After a micro-batch's backward."""
+        grads = [p.grad for p in self.params]
+        for p in self.params:
+            p.grad = None
+        if self.acc is None:
+            self.acc = grads
+            return
+        both = [(a, g) for a, g in zip(self.acc, grads) if a is not None and g is not None]
+        if both:
+            torch._foreach_add_([a for a, _ in both], [g for _, g in both])
+        self.acc = [g if a is None else a for a, g in zip(self.acc, grads)]
+
+    def release(self):
+        """After the step's last micro-batch: the sums become the gradients."""
+        for p, a in zip(self.params, self.acc or []):
+            p.grad = a
+        self.acc = None
 
 
 class Muon(torch.optim.Optimizer):
@@ -58,17 +111,16 @@ class Muon(torch.optim.Optimizer):
                 chunk, size = ([p], p.numel()) if p is not None else ([], 0)
 
     def _update(self, params, shape, lr, mom, decay):
-        # bf16 momentum (DeepSeek V3 keeps optimizer moments in bf16): 2 bytes per matrix parameter instead of 4
-        bufs = [self.state[p].setdefault("m", torch.zeros_like(p, dtype=torch.bfloat16)) for p in params]
-        grads = [p.grad for p in params]
-        torch._foreach_lerp_(bufs, [g.bfloat16() for g in grads], 1 - mom)  # m = mom*m + (1-mom)*g
-        updates = torch._foreach_add([g.float() for g in grads], [b.float() for b in bufs], alpha=mom / (1 - mom))
-        blocks = torch.cat([u.view(-1, *shape) for u in updates])
-        ortho = orthogonalize(blocks).float() * (0.18 * max(shape) ** 0.5)
-        for p, o in zip(params, ortho.split([u.numel() // (shape[0] * shape[1]) for u in updates])):
-            o = o.view_as(p)
+        k = kernels if params[0].is_cuda else reference
+        counts = [p.numel() // (shape[0] * shape[1]) for p in params]
+        x = torch.empty(sum(counts), *shape, device=params[0].device, dtype=torch.bfloat16)
+        for p, xs in zip(params, x.split(counts)):
+            if "m" not in self.state[p]:  # bf16 momentum (DeepSeek V3 keeps optimizer moments in bf16)
+                self.state[p]["m"] = torch.zeros_like(p, dtype=torch.bfloat16)
+            k.muon_pre(p.grad, self.state[p]["m"], xs, mom)  # m = mom*m + (1-mom)*g; x = g + mom/(1-mom) * m
+        for p, o in zip(params, orthogonalize(x).contiguous().split(counts)):
             # cautious decay: only where the update already pushes the weight toward zero
-            p.add_(o + decay * p * ((o * p) > 0), alpha=-lr)
+            k.muon_post(p, o, 0.18 * max(shape) ** 0.5, lr, decay)
 
 
 def build(model, lr, weight_decay=0.1, betas=(0.9, 0.95), embed_lr=None, table_lr=None):
