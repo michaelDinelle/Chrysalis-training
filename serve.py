@@ -38,6 +38,8 @@ def title(path, meta):
     for name, t in head.items():
         if name == "__metadata__" or name.endswith((".bias", ".load")) and "mlp." in name:  # routing buffers
             continue
+        if ".mult" in name:  # learnable multipliers and PC vectors: they merge into their matrices at load
+            continue
         n = math.prod(t["shape"])
         total += n
         if name.startswith("blocks") and not name.endswith(("engram.table", "mome.table")):  # active non-embedding, as train.py counts it

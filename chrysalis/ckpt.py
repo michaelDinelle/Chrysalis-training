@@ -4,7 +4,6 @@ the RNG states, so it continues exactly where it stopped (tests/test_resume.py).
 
   OUT/ckpt/step_0001234/model.safetensors   weights and buffers (fp32 masters, names without torch.compile prefixes)
                        /optim.safetensors   Muon momenta, AdamW moments and steps, RNG states
-                       /ema.safetensors     decay-phase EMA weights, when enabled
                        /meta.json           step, tokens seen, loader state, config, args, git commit
   OUT/ckpt/LATEST                           name of the newest complete checkpoint
   OUT/ckpt/pre_decay/                       the last full state before the learning-rate decay, never rotated out
@@ -32,8 +31,9 @@ def _names(model):
 
 def _optim_tensors(model, muon, adamw):
     names, out = _names(model), {}
-    for p, st in muon.state.items():
-        out[f"muon.{names[id(p)]}.m"] = st["m"]
+    for p, st in muon.state.items():  # momentum m, and with Muon-VS its variance v and step count t
+        for k, v in st.items():
+            out[f"muon.{names[id(p)]}.{k}"] = v if torch.is_tensor(v) else torch.tensor(float(v))
     for p, st in adamw.state.items():
         for k, v in st.items():
             out[f"adamw.{names[id(p)]}.{k}"] = v if torch.is_tensor(v) else torch.tensor(float(v))
@@ -53,7 +53,8 @@ class Checkpointer:
     def __init__(self, out, keep=3):
         self.root = os.path.join(out, "ckpt")
         self.keep = keep
-        self.pinned = {}  # reused pinned staging buffers, keyed by tensor name
+        self.pinned = {}  # pinned staging buffers, keyed by tensor name: freed once their write lands (Chrysalis 6's
+        # weights and moments would otherwise hold ~13 GB of a 30 GB box's RAM between saves)
         self.thread = None
         os.makedirs(self.root, exist_ok=True)
 
@@ -82,14 +83,14 @@ class Checkpointer:
             out[k] = buf
         return out
 
-    def save(self, step, model, muon, adamw, meta, ema=None, blocking=False, pin=None):
+    def save(self, step, model, muon, adamw, meta, blocking=False, pin=None, weights_only=False):
         """Stage everything to CPU now (the GPU pauses for ~a PCIe copy), then write in the background. pin: write it
-        as ckpt/<pin> instead, a side copy that is neither LATEST nor ever rotated out."""
-        self.wait()  # one write in flight; its staging buffers are about to be reused
-        files = {"model": self._stage("model.", {_plain(k): v for k, v in model.state_dict().items()}),
-                 "optim": self._stage("optim.", _optim_tensors(model, muon, adamw))}
-        if ema is not None:
-            files["ema"] = self._stage("ema.", {_plain(k): v for k, v in ema.state_dict().items()})
+        as ckpt/<pin> instead, a side copy that is neither LATEST nor ever rotated out. weights_only: no optimizer
+        state (a copy to score, not to resume: load() marks it fresh_optimizer)."""
+        self.wait()  # one write in flight
+        files = {"model": self._stage("model.", {_plain(k): v for k, v in model.state_dict().items()})}
+        if not weights_only:
+            files["optim"] = self._stage("optim.", _optim_tensors(model, muon, adamw))
         torch.cuda.synchronize()
         meta = dict(meta, step=step, saved_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), git=git_commit())
         name = pin or f"step_{step:07d}"
@@ -98,8 +99,14 @@ class Checkpointer:
             tmp = os.path.join(self.root, f".{name}.tmp")
             shutil.rmtree(tmp, ignore_errors=True)
             os.makedirs(tmp)
-            for fname, tensors in files.items():
-                save_file(tensors, os.path.join(tmp, f"{fname}.safetensors"), metadata={"step": str(step)})
+            try:  # each staged dict straight from files: a loop variable kept the last one (the moments, ~12 GB pinned)
+                for fname in list(files):  # alive through the release below, and cached in torch's host allocator for good
+                    save_file(files.pop(fname), os.path.join(tmp, f"{fname}.safetensors"), metadata={"step": str(step)})
+            finally:  # a failed write too: its ~20 GB of pinned buffers (rounded up to powers of two) starved the page
+                # cache of the memory-mapped data until the loader stalled (Chrysalis 6, a full disk at step 3,500)
+                files.clear()
+                self.pinned.clear()
+                torch._C._host_emptyCache()  # torch caches freed pinned memory: hand it back to the box
             with open(os.path.join(tmp, "meta.json"), "w") as f:
                 json.dump(meta, f, indent=1)
             final = os.path.join(self.root, name)
@@ -110,7 +117,8 @@ class Checkpointer:
             with open(os.path.join(self.root, "LATEST.tmp"), "w") as f:
                 f.write(name)
             os.replace(os.path.join(self.root, "LATEST.tmp"), os.path.join(self.root, "LATEST"))
-            done = sorted(d for d in os.listdir(self.root) if d.startswith("step_"))
+            # oldest first by step, not name: the Dyck phase's steps are negative (train.py --dyck)
+            done = sorted((d for d in os.listdir(self.root) if d.startswith("step_")), key=lambda d: int(d[5:]))
             for old in done[: max(0, len(done) - self.keep)]:
                 shutil.rmtree(os.path.join(self.root, old), ignore_errors=True)
 
@@ -120,13 +128,11 @@ class Checkpointer:
             self.thread = threading.Thread(target=write)
             self.thread.start()
 
-    def load(self, path, model, muon, adamw, ema=None):
+    def load(self, path, model, muon, adamw):
         """Restore into an uncompiled model and freshly built optimizers; returns meta.json. A checkpoint without
         optim.safetensors (a scored copy keeps only the weights and meta.json) leaves the optimizers' moments at zero
         and marks meta["fresh_optimizer"]."""
         model.load_state_dict(load_file(os.path.join(path, "model.safetensors"), device="cuda"))
-        if ema is not None and os.path.exists(os.path.join(path, "ema.safetensors")):
-            ema.load_state_dict(load_file(os.path.join(path, "ema.safetensors"), device="cuda"))
         meta = json.load(open(os.path.join(path, "meta.json")))
         if not os.path.exists(os.path.join(path, "optim.safetensors")):
             return dict(meta, fresh_optimizer=True)
@@ -139,7 +145,7 @@ class Checkpointer:
             pname, field = rest.rsplit(".", 1)
             p = by_name[pname]
             if kind == "muon":
-                muon.state[p]["m"] = v
+                muon.state[p][field] = int(v.item()) if field == "t" else v
             else:
                 adamw.state[p][field] = v
         torch.set_rng_state(opt["rng.cpu"].cpu())

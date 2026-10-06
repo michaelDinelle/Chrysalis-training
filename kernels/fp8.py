@@ -60,7 +60,9 @@ class _Matmul(torch.autograd.Function):
 
 class Linear(nn.Linear):
     """nn.Linear (no bias) with FP8 matmuls. from_linear() keeps the module's weight Parameter, so optimizers built
-    before the swap stay valid; sync() refreshes the e4m3 weight copies when the weight may have changed."""
+    before the swap stay valid; sync() refreshes the e4m3 weight copies when the weight may have changed. With the
+    module's learnable multipliers or PC layer (`mult`, chrysalis.model.Mult), the copies are W_eff's: the backward then
+    adds ∂L/∂W_eff into weight.grad, which Mult.pull_back maps."""
 
     @classmethod
     def from_linear(cls, mod):
@@ -68,6 +70,7 @@ class Linear(nn.Linear):
         with torch.device("meta"):
             new = cls(mod.in_features, mod.out_features, bias=False)
         new.weight = mod.weight
+        new.mult = getattr(mod, "mult", None)
         w = mod.weight
         new.register_buffer("w8", torch.empty(w.shape, dtype=E4M3, device=w.device), persistent=False)
         new.register_buffer("w8t", torch.empty(w.shape[::-1], dtype=E4M3, device=w.device), persistent=False)
@@ -82,7 +85,8 @@ class Linear(nn.Linear):
         w = self.weight
         key = (_steps[0], w._version, w.data_ptr())
         if key != self._synced:
-            for buf, val in zip((self.w8, self.w8t, self.w_inv), _quantize_weight(w.detach())):
+            src = w.detach() if self.mult is None else self.mult.effective(w)
+            for buf, val in zip((self.w8, self.w8t, self.w_inv), _quantize_weight(src)):
                 buf.copy_(val)
             self._synced = key
 

@@ -172,13 +172,38 @@ def _pre_kernel(G, MOM, X, n, w, alpha, BLOCK: tl.constexpr):
     tl.store(X + i, (g + alpha * m.to(tl.float32)).to(tl.bfloat16), mask=ok)
 
 
-def muon_pre(g, m, x, mom):
+@triton.jit
+def _pre_vs_kernel(G, MOM, VAR, X, n, w, beta, k, alpha, c, BLOCK: tl.constexpr):
+    """_pre_kernel with Muon-VS's variance scaling. Compiled without FMA contraction (enable_fp_fusion=False), so each
+    op rounds as the reference's separate PyTorch ops; tl.fma where the PyTorch op fuses (torch.lerp); IEEE sqrt and
+    division, as PyTorch's."""
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    ok = i < n
+    g = tl.load(G + i, mask=ok, other=0.0)
+    m = tl.load(MOM + i, mask=ok, other=0.0).to(tl.float32)
+    d = m - g  # M_{t-1} - G_t
+    v = (beta * tl.load(VAR + i, mask=ok, other=0.0).to(tl.float32) + k * (d * d)).to(tl.bfloat16)
+    tl.store(VAR + i, v, mask=ok)
+    m = tl.fma(w, g.to(tl.bfloat16).to(tl.float32) - m, m).to(tl.bfloat16)
+    tl.store(MOM + i, m, mask=ok)
+    x = tl.div_rn(g + alpha * m.to(tl.float32), tl.sqrt_rn(c * v.to(tl.float32)) + 1e-8)
+    tl.store(X + i, x.to(tl.bfloat16), mask=ok)
+
+
+def muon_pre(g, m, x, mom, v=None, step=None):
     """Momentum and Nesterov in one pass: m = lerp(m, bf16(g), 1 - mom) (bf16, in place), then
-    x = bf16(g + mom / (1 - mom) * m). g fp32; m, x bf16 with g's element count."""
+    x = bf16(g + mom / (1 - mom) * m). g fp32; m, x bf16 with g's element count.
+    With v (bf16, g's element count) and step (this update's count, from 1): Muon-VS, as kernels/reference.muon_pre."""
     g = g.contiguous()
     assert g.dtype == torch.float32 and m.dtype == x.dtype == torch.bfloat16 and m.is_contiguous() and x.is_contiguous()
     n = g.numel()
-    _pre_kernel[(triton.cdiv(n, 4096),)](g, m, x, n, 1 - mom, mom / (1 - mom), BLOCK=4096, num_warps=8)
+    if v is None:
+        _pre_kernel[(triton.cdiv(n, 4096),)](g, m, x, n, 1 - mom, mom / (1 - mom), BLOCK=4096, num_warps=8)
+        return
+    assert v.dtype == torch.bfloat16 and v.is_contiguous()
+    bc = 1 - mom**step
+    _pre_vs_kernel[(triton.cdiv(n, 4096),)](g, m, v, x, n, 1 - mom, mom, mom * (1 - mom), mom / (1 - mom) / bc, 1 / bc,
+                                            BLOCK=4096, num_warps=8, enable_fp_fusion=False)
 
 
 @triton.jit
@@ -191,10 +216,33 @@ def _post_kernel(P, O, n, scale, decay, neg_lr, BLOCK: tl.constexpr):
     tl.store(P + i, p + neg_lr * (o + shrink), mask=ok)
 
 
-def muon_post(p, o, scale, lr, decay):
+@triton.jit
+def _post_la_kernel(P, O, LA, n, scale, decay, neg_lr, c1, c2, beta, BLOCK: tl.constexpr):
+    """_post_kernel with EMA-Nesterov's lookahead. Compiled without FMA contraction (enable_fp_fusion=False), so each
+    op rounds as the reference's separate PyTorch ops; tl.fma where the PyTorch op fuses (add_ with alpha)."""
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    ok = i < n
+    p = tl.load(P + i, mask=ok, other=0.0)
+    o = tl.load(O + i, mask=ok, other=0.0).to(tl.float32) * scale
+    t = o + tl.where(o * p > 0, decay * p, 0.0)
+    la = (c1 * tl.load(LA + i, mask=ok, other=0.0).to(tl.float32) + c2 * (neg_lr * t)).to(LA.dtype.element_ty)
+    tl.store(LA + i, la, mask=ok)
+    tl.store(P + i, tl.fma(neg_lr, t, p) + beta * la.to(tl.float32), mask=ok)
+
+
+def muon_post(p, o, scale, lr, decay, la=None, c1=0.0, c2=0.0, beta=0.0):
     """p -= lr * (scale * o + decay * p where the update already pushes p toward zero) (cautious decay), in place.
-    p fp32, o bf16 with p's element count."""
+    p fp32, o bf16 with p's element count. With la (fp32, fp16 or bf16, p's element count): EMA-Nesterov's lookahead in
+    the same pass, as kernels/reference.muon_post. fp16 is what training uses: with gamma near 1 the EMA moves by
+    1 - gamma of its gap per step, and rounded to nearest it stops where that falls under half an ulp: bf16's stalled at
+    46% of a steady trend in a float64 probe (78% at gamma 0.99), fp16's ends ~3% short (Muon's bf16 momentum, ~10%), at
+    half fp32's bytes (1.8 GB less at rung B's 128 experts); its values, ~lr times an update, sit inside fp16's range."""
     assert p.dtype == torch.float32 and o.dtype == torch.bfloat16 and p.is_contiguous() and o.is_contiguous()
     n = p.numel()
-    _post_kernel[(triton.cdiv(n, 4096),)](p, o, n, scale, decay, -lr, BLOCK=4096, num_warps=8)
+    if la is None:
+        _post_kernel[(triton.cdiv(n, 4096),)](p, o, n, scale, decay, -lr, BLOCK=4096, num_warps=8)
+    else:
+        assert la.dtype in (torch.float32, torch.float16, torch.bfloat16) and la.is_contiguous()
+        _post_la_kernel[(triton.cdiv(n, 4096),)](p, o, la, n, scale, decay, -lr, c1, c2, beta, BLOCK=4096, num_warps=8,
+                                                 enable_fp_fusion=False)
     torch.autograd.graph.increment_version(p)  # an in-place write PyTorch can't see: MoE.sync() keys on the version

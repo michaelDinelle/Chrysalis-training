@@ -187,6 +187,16 @@ On one 32 GB card, spend spare memory on the n-gram table rather than on experts
   both bitwise equal to the PyTorch ops they replace, plus each question's shared prompt run once and the LM head on
   scored rows only, took a 500-per-task CORE scoring of Chrysalis 4 from ~2 h 20 min to 19.3 min, within 4.8 GB. A Metal
   GatedNorm was slower than Inductor's fused version (one threadgroup, a dependent chain) and was dropped.
+- **Measured for Chrysalis 6 (2026-10-05, sm_120, shared GPU, interleaved ratios):**
+  - The attention sink's exact gradient costs nothing: FA2's backward, given the post-sink output, adds the
+    log-sum-exp term torch's `varlen_attn` drops (`_SinkAttn`). It calls torch 2.14's `torch_attn._varlen_attn` and
+    `_varlen_attn_backward` directly, so re-check it on any torch upgrade.
+  - A Triton varlen GQA attention (Triton's tutorial kernel, adapted) matches FA2 forward but runs its backward at
+    1.34–1.39× FA2's time. A fused 256-wide-value pass (DCMHA) runs at 1.65–2.1×.
+  - MXFP8 expert GEMMs via Triton's `tl.dot_scaled` (sm_120's block-scaled `mma.sync`): `torch._scaled_grouped_mm`
+    rejects sm_120 and torchao 0.18's MXFP8 MoE needs sm_100. The MoE layer runs at 0.91× bf16's time from 768 wide.
+  - Gated DeltaNet-2: FLA 0.5.2's kernels take 2.75× GDN's time; our rewrite of its backward reaches 1.63×. The floor
+    is the extra fp32 per-channel decay and gate bytes, and Triton spilled registers on every fused design.
 - **Why not hand-write everything:**
   - Libraries already reach 90–100% of the 5090's peak. cuBLAS BF16 measured 233–240 TFLOPS against a 209.5 spec, and cuDNN SDPA's forward pass reached 97% of theoretical.
   - The three GPU generations use incompatible tensor-core instructions: `mma.sync` on sm_120, `wgmma` on sm_90, `tcgen05` with TMEM on sm_100.

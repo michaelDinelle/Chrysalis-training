@@ -18,8 +18,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import core  # noqa: E402  (eval/core.py: load, core, MAX_LEN)
-from tokenizers import Tokenizer  # noqa: E402
+import core  # noqa: E402  (eval/core.py: load, tokenizer, suite)
 
 ap = argparse.ArgumentParser()
 ap.add_argument("run")
@@ -38,7 +37,6 @@ local = os.path.join(repo, "checkpoints", args.run)
 remote = f"chrysalis/runs/{args.run}"
 evals = os.path.join(local, "evals.jsonl")
 os.makedirs(local, exist_ok=True)
-tok = Tokenizer.from_file(os.path.join(repo, "tokenizer", "tokenizer.json"))
 bundle = os.path.join(args.data, "eval_bundle")
 lock, scoring, copied = threading.Lock(), {}, threading.Event()  # scoring: the checkpoint being scored now
 
@@ -108,7 +106,7 @@ while True:
     with lock:
         scoring.update(step=meta["step"], started=round(started, 2))
     mark()
-    s = core.suite(model, tok, bundle)
+    s = core.suite(model, core.tokenizer(model), bundle)
     del model
     gpu.close()  # frees the lock
     rec = dict(step=meta["step"], tokens=meta["tokens_seen"], started=round(started, 2), time=round(time.time(), 2),

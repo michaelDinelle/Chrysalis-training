@@ -12,7 +12,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 run=$1
 shift
-flags=$(printf " %q" "$@")
+flags=${*:+$(printf " %q" "$@")}  # none when resuming (printf alone would pass an empty argument)
 if pgrep -f "train.py --out runs/$run( |\$)" > /dev/null; then
   echo "runs/$run is already training" >&2
   exit 1

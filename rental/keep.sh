@@ -18,6 +18,7 @@ while true; do
   done=$(( $(dones) > before ))
   for d in "$run"/ckpt/step_*; do
     [ -f "$d/meta.json" ] || continue
+    [[ ${d##*_} == -* ]] && continue  # before step 0: the Dyck phase (train.py --dyck), never scored
     step=$((10#${d##*_}))
     (( step % every == 0 )) && keep "$d"
   done

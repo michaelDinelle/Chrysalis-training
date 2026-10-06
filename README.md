@@ -126,7 +126,7 @@ rental/launch.sh chrysalis-2 --steps 12000 --keep-decay   # extend mid-decay, ke
 It binds to localhost and is reached through an SSH tunnel:
 
 ```bash
-monitor/open.sh PORT root@HOST    # syncs, (re)starts it on the box, tunnels; open http://localhost:8686
+monitor/open.sh PORT root@HOST    # syncs, (re)starts it on the box, tunnels; http://localhost:8686, LAN too
 ```
 
 Hand-written notices go in `runs/<run>/notices.jsonl` as `{"time": <unix seconds>, "text": "..."}`.

@@ -245,8 +245,9 @@ kernel void attend_combine(device const float* part [[buffer(0)]],    // [H, NS,
 
 // One decoding step of a Gated DeltaNet layer after its qkv projection (LinearAttention._recurrent for one token):
 // beta and the decay from the layer input, the causal short convolution over the cached window, silu, L2-normalized
-// q (scaled) and k, the delta-rule update of the state, the read-out, and the output RMSNorm. One threadgroup (1024
-// threads) per head; thread (sg, lane) holds rows sg*4.. and columns lane*4.. of the head's 128 x 128 state.
+// q (scaled) and k, the value residual (v handed on; with mix, v = bf16(lambda_1 v1 + lambda_2 v)), the delta-rule
+// update of the state, the read-out, and the output RMSNorm. One threadgroup (1024 threads) per head; thread
+// (sg, lane) holds rows sg*4.. and columns lane*4.. of the head's 128 x 128 state.
 kernel void gdn_decode(device const float* x [[buffer(0)]],         // [D] the layer input
                        device const bfloat* u [[buffer(1)]],        // [3, H, 128] the qkv projection
                        device const bfloat* wb [[buffer(2)]],       // [H, D] beta projection
@@ -262,6 +263,10 @@ kernel void gdn_decode(device const float* x [[buffer(0)]],         // [D] the l
                        device float* S_out [[buffer(12)]],          // [H, 128, 128]
                        constant uint& D [[buffer(13)]],
                        constant uint& H [[buffer(14)]],
+                       device const float* v1 [[buffer(15)]],       // [H, 128] the first GDN layer's v (with mix)
+                       device const float* lam [[buffer(16)]],      // [2] its weight and this layer's (with mix)
+                       device float* v_out [[buffer(17)]],          // [H, 128] this layer's v, before any mix
+                       constant uint& mix [[buffer(18)]],
                        uint h [[threadgroup_position_in_grid]],
                        uint tid [[thread_index_in_threadgroup]],
                        uint sg [[simdgroup_index_in_threadgroup]],
@@ -287,7 +292,13 @@ kernel void gdn_decode(device const float* x [[buffer(0)]],         // [D] the l
         float4 w4 = *(device const float4*)(conv_w + ulong(ch) * 4);
         float y = float(conv_in[ch]) * w4.x + float(conv_in[C + ch]) * w4.y + float(conv_in[2 * C + ch]) * w4.z
                   + float(u[ch]) * w4.w;
-        qkv[tid] = float(bfloat(y / (1.0f + exp(-y))));
+        float a = float(bfloat(y / (1.0f + exp(-y))));
+        if (tid >= 256) {
+            uint i = h * 128 + tid - 256;
+            v_out[i] = a;
+            if (mix) a = float(bfloat(lam[0] * v1[i] + lam[1] * a));
+        }
+        qkv[tid] = a;
         conv_out[ch] = conv_in[C + ch];
         conv_out[C + ch] = conv_in[2 * C + ch];
         conv_out[2 * C + ch] = u[ch];
@@ -529,6 +540,84 @@ kernel void gated_norm_in(device const float* x [[buffer(0)]],  // [M, D]
     }
 }
 
+// PolyNorm (chrysalis.model.polynorm) of bf16 rows, as its PyTorch ops compute it on MPS, rounded to bf16 as the next
+// matmul takes it: x in fp32, each of x, x * x and x * x * x times torch.rsqrt (1 / sqrt on MPS) of the mean of its
+// squares + eps, each mean summed as y.pow(2).mean(-1) sums it: rows of 128 or 256 by sum_reduction_inner_chunk (L / 16
+// lanes, four quads each, then a shuffle tree), longer ones by sum_reduction_inner (8 chains a lane, then simd_sum);
+// then a0 n1 + a1 n2 + a2 n3 + b, left to right, with row r's coefficients a[e[r]], b[e[r]] (e: an expert per row;
+// `shared`: row 0's for all). A simdgroup a row.
+kernel void polynorm(device const bfloat* x [[buffer(0)]],  // [M, L]
+                     device const float* a [[buffer(1)]],   // [A, 3]
+                     device const float* b [[buffer(2)]],   // [A]
+                     device const long* e [[buffer(3)]],    // [M] (shared: unread)
+                     device bfloat* out [[buffer(4)]],      // [M, L]
+                     constant uint& M [[buffer(5)]],
+                     constant uint& L [[buffer(6)]],
+                     constant uint& shared [[buffer(7)]],
+                     constant float& eps [[buffer(8)]],
+                     uint tg [[threadgroup_position_in_grid]],
+                     uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+    uint row = tg * 8 + sg;
+    if (row >= M) return;
+    device const bfloat* xr = x + ulong(row) * L;
+    float t1 = 0, t2 = 0, t3 = 0;
+    if (L <= 256) {
+        uint G = L / 16;
+        if (lane < G)
+            for (uint q = lane; q < L / 4; q += G)
+                for (uint c = 0; c < 4; c++) {
+                    float v = float(xr[q * 4 + c]), v2 = v * v, v3 = v2 * v;
+                    t1 += v * v;
+                    t2 += v2 * v2;
+                    t3 += v3 * v3;
+                }
+        for (uint o = G / 2; o > 0; o /= 2) {
+            t1 = t1 + simd_shuffle_down(t1, o);
+            t2 = t2 + simd_shuffle_down(t2, o);
+            t3 = t3 + simd_shuffle_down(t3, o);
+        }
+        t1 = simd_shuffle(t1, 0);
+        t2 = simd_shuffle(t2, 0);
+        t3 = simd_shuffle(t3, 0);
+    } else {
+        float s1[8] = {0, 0, 0, 0, 0, 0, 0, 0}, s2[8] = {0, 0, 0, 0, 0, 0, 0, 0}, s3[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        uint aligned = L / 256 * 256;
+        for (uint base = lane * 8; base < aligned; base += 256)
+            for (uint j = 0; j < 8; j++) {
+                float v = float(xr[base + j]), v2 = v * v, v3 = v2 * v;
+                s1[j] += v * v;
+                s2[j] += v2 * v2;
+                s3[j] += v3 * v3;
+            }
+        for (uint i = aligned + lane; i < L; i += 32) {
+            float v = float(xr[i]), v2 = v * v, v3 = v2 * v;
+            s1[0] += v * v;
+            s2[0] += v2 * v2;
+            s3[0] += v3 * v3;
+        }
+        t1 = s1[0], t2 = s2[0], t3 = s3[0];
+        for (uint j = 1; j < 8; j++) {
+            t1 += s1[j];
+            t2 += s2[j];
+            t3 += s3[j];
+        }
+        t1 = simd_sum(t1);
+        t2 = simd_sum(t2);
+        t3 = simd_sum(t3);
+    }
+    float r1 = 1 / sqrt(t1 / float(L) + eps), r2 = 1 / sqrt(t2 / float(L) + eps), r3 = 1 / sqrt(t3 / float(L) + eps);
+    ulong c = shared ? 0 : ulong(e[row]);
+    float c0 = a[c * 3], c1 = a[c * 3 + 1], c2 = a[c * 3 + 2], bias = b[c];
+    for (uint i = lane; i < L; i += 32) {
+        float v = float(xr[i]), v2 = v * v, v3 = v2 * v;
+        float y = c0 * (v * r1);
+        y = y + c1 * (v2 * r2);
+        y = y + c2 * (v3 * r3);
+        out[ulong(row) * L + i] = bfloat(y + bias);
+    }
+}
+
 // GatedNorm's second half: (n * 2) * sigmoid(s) with the sigmoid rounded to bf16 (s: the gate's up projection), fp32;
 // and its bf16 copy, which is all the next layer's projections read.
 kernel void gated_norm_out(device const float4* n [[buffer(0)]],
@@ -737,6 +826,84 @@ kernel void moe_route_pack(device const ushort* logit [[buffer(0)]],  // [N, E] 
         total = simd_sum(mine);
     }
     if (lane < K) w[ulong(n) * K + lane] = mine / total;
+}
+
+// The simdgroup's best 16 of its lanes' lists (v, ix: 16 each, best first), best first, on every lane: 16 rounds of
+// the largest head across lanes (ties to the lower index), which its lane then pops by shifting its list up one.
+// Constant indices only, so the lists stay in registers.
+inline void top16_merge(thread float* v, thread uint* ix, thread float* ov, thread uint* oi) {
+    #pragma unroll
+    for (uint r = 0; r < 16; r++) {
+        float bv = simd_max(v[0]);
+        uint bi = simd_min(v[0] == bv ? ix[0] : 0xffffffffu);
+        if (v[0] == bv && ix[0] == bi) {
+            #pragma unroll
+            for (uint k = 0; k < 15; k++) {
+                v[k] = v[k + 1];
+                ix[k] = ix[k + 1];
+            }
+            v[15] = -INFINITY;
+            ix[15] = 0xffffffffu;
+        }
+        ov[r] = bv;
+        oi[r] = bi;
+    }
+}
+// LIFT's candidates (Model.lift_top): each row's 16 largest bf16 values, largest first and ties to the lower index,
+// as torch.topk orders them, column `skip` left out (CPLM's <copy>; V: none). A threadgroup of 128 a row: each lane
+// scans its quads in ascending order, keeping its best 16 sorted (an equal value never displaces an earlier index);
+// each simdgroup merges its lanes' lists, then the first simdgroup the four simdgroups'.
+kernel void row_top16(device const ushort4* x [[buffer(0)]],  // [R, V / 4] bf16 bits
+                      device long* out [[buffer(1)]],          // [R, 16]
+                      constant uint& V [[buffer(2)]],
+                      constant uint& skip [[buffer(3)]],
+                      uint row [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float tv[64];
+    threadgroup uint ti[64];
+    float v[16], mv[16];
+    uint ix[16], mi[16];
+    for (uint k = 0; k < 16; k++) {
+        v[k] = -INFINITY;
+        ix[k] = 0xffffffffu;
+    }
+    device const ushort4* p = x + ulong(row) * (V / 4);
+    for (uint q = tid; q < V / 4; q += 128) {
+        ushort4 w = p[q];
+        for (uint c = 0; c < 4; c++) {
+            uint j = q * 4 + c;
+            float a = as_type<float>(uint(w[c]) << 16);
+            if (j == skip || !(a > v[15])) continue;
+            v[15] = a;  // then up while larger (strictly: an equal value keeps its earlier index ahead)
+            ix[15] = j;
+            #pragma unroll
+            for (uint k = 15; k > 0; k--)
+                if (v[k] > v[k - 1]) {
+                    float tv_ = v[k];
+                    v[k] = v[k - 1];
+                    v[k - 1] = tv_;
+                    uint tj = ix[k];
+                    ix[k] = ix[k - 1];
+                    ix[k - 1] = tj;
+                }
+        }
+    }
+    top16_merge(v, ix, mv, mi);
+    if (lane == 0)
+        for (uint k = 0; k < 16; k++) {
+            tv[sg * 16 + k] = mv[k];
+            ti[sg * 16 + k] = mi[k];
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    for (uint k = 0; k < 16; k++) {
+        v[k] = lane < 4 ? tv[lane * 16 + k] : -INFINITY;
+        ix[k] = lane < 4 ? ti[lane * 16 + k] : 0xffffffffu;
+    }
+    top16_merge(v, ix, mv, mi);
+    if (lane < 16) out[ulong(row) * 16 + lane] = long(mi[lane]);
 }
 
 // LinearAttention._packed's per-head decay and beta, straight into the delta rule's chunk layout (lay): each a function
@@ -1066,6 +1233,189 @@ kernel void depth_attn_##G##_##NQ(device const bfloat* src [[buffer(0)]], device
 }
 DEPTH_ATTN_FIXED(6, 1)
 DEPTH_ATTN_FIXED(6, 2)
+
+// Dual Attention Residuals (kernels/reference.py: dar_attn, dar_layer, dar_read2, dar_write) over a pack's sources
+// stacked [S, N, 2, D] bf16 (a row's stream 0, then its stream 1), in fp32 as the CUDA path's Triton kernels compute
+// them (kernels/depth_attn.py). Output stream j of a query pair reads the sources' stream j, keyed by
+// q_j . RMSNorm(their stream 1 - j). D = 128 G; a lane holds 4 of every 128 values of each stream.
+inline float sigm(float x) { return 1.0f / (1.0f + exp(-x)); }
+
+template <typename T>
+inline void store4(device T* p, float4 v) { *(device vec<T, 4>*)p = vec<T, 4>(v); }
+
+// A branch's read of its attended pair (h0, h1) (kernels/reference.dar_read): z = pair_norm(h) w^T, w [4, 2D];
+// x = alpha_0 h0 + alpha_1 h1 written to xo, the write gates beta to bo. Every lane of the simdgroup calls it.
+template <uint G, typename T>
+inline void dar_read(thread const float4* h0, thread const float4* h1, device const float* w, device const float* ab,
+                     device const float* sc, device T* xo, device float* bo, float eps, uint lane) {
+    constexpr uint D = G * 128;
+    float e = 0, z0 = 0, z1 = 0, z2 = 0, z3 = 0;
+    device const float* wl = w + lane * 4;
+    for (uint g = 0; g < G; g++) {
+        e += dot(h0[g], h0[g]) + dot(h1[g], h1[g]);
+        z0 += dot(h0[g], *(device const float4*)(wl + g * 128)) + dot(h1[g], *(device const float4*)(wl + D + g * 128));
+        z1 += dot(h0[g], *(device const float4*)(wl + 2 * D + g * 128))
+            + dot(h1[g], *(device const float4*)(wl + 3 * D + g * 128));
+        z2 += dot(h0[g], *(device const float4*)(wl + 4 * D + g * 128))
+            + dot(h1[g], *(device const float4*)(wl + 5 * D + g * 128));
+        z3 += dot(h0[g], *(device const float4*)(wl + 6 * D + g * 128))
+            + dot(h1[g], *(device const float4*)(wl + 7 * D + g * 128));
+    }
+    float r = 1.0f / sqrt(simd_sum(e) / float(2 * D) + eps / float(2 * D));
+    float a0 = sigm(simd_sum(z0) * r * sc[0] + ab[0]), a1 = sigm(simd_sum(z1) * r * sc[0] + ab[1]);
+    float b0 = 2 * sigm(simd_sum(z2) * r * sc[1] + ab[2]), b1 = 2 * sigm(simd_sum(z3) * r * sc[1] + ab[3]);
+    for (uint g = 0; g < G; g++) store4(xo + g * 128 + lane * 4, a0 * h0[g] + a1 * h1[g]);
+    if (lane == 0) { bo[0] = b0; bo[1] = b1; }
+}
+
+// dar_attn for query pair q of row t: an online softmax over the S sources, each read once (a row's pairs are
+// neighbouring simdgroups, so the second pair's read comes from cache). READ (dar_layer): pair 0's attended pair goes
+// into the mixer's read (x, beta), never to memory; the other pairs' to out [pairs, N, 2, D], lse [pairs, N, 2].
+template <uint G, bool READ, typename T>
+inline void dar_attn_fixed(device const bfloat* src, device const float* qs, device T* out, device float* lse,
+                           device T* xo, device float* beta, device const float* w, device const float* ab,
+                           device const float* sc, uint S, uint N, float eps, uint t, uint q, uint lane) {
+    constexpr uint D = G * 128;
+    if (t >= N) return;
+    device const float* q0 = qs + 2 * q * D + lane * 4;  // stream 0's query (its keys: stream 1), then stream 1's
+    float4 a0[G], a1[G];
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0, l1 = 0;
+    for (uint g = 0; g < G; g++) { a0[g] = 0; a1[g] = 0; }
+    for (uint s = 0; s < S; s++) {
+        device const bfloat* x = src + (ulong(s) * N + t) * 2 * D + lane * 4;
+        float4 x0[G], x1[G];
+        float e0 = 0, e1 = 0, d0 = 0, d1 = 0;
+        for (uint g = 0; g < G; g++) {
+            x0[g] = float4(*(device const bfloat4*)(x + g * 128));
+            x1[g] = float4(*(device const bfloat4*)(x + D + g * 128));
+            e0 += dot(x0[g], x0[g]);
+            e1 += dot(x1[g], x1[g]);
+            d0 += dot(x1[g], *(device const float4*)(q0 + g * 128));
+            d1 += dot(x0[g], *(device const float4*)(q0 + D + g * 128));
+        }
+        float r0 = 1.0f / sqrt(simd_sum(e0) / float(D) + eps), r1 = 1.0f / sqrt(simd_sum(e1) / float(D) + eps);
+        float c = simd_sum(d0) * r1, mn = max(m0, c), a = exp(m0 - mn), b = exp(c - mn);
+        for (uint g = 0; g < G; g++) a0[g] = a0[g] * a + b * x0[g];
+        l0 = l0 * a + b;
+        m0 = mn;
+        c = simd_sum(d1) * r0; mn = max(m1, c); a = exp(m1 - mn); b = exp(c - mn);
+        for (uint g = 0; g < G; g++) a1[g] = a1[g] * a + b * x1[g];
+        l1 = l1 * a + b;
+        m1 = mn;
+    }
+    for (uint g = 0; g < G; g++) { a0[g] = a0[g] / l0; a1[g] = a1[g] / l1; }
+    if (READ && q == 0) {
+        dar_read<G, T>(a0, a1, w, ab, sc, xo + ulong(t) * D, beta + 2 * t, eps, lane);
+        return;
+    }
+    ulong o = (READ ? q - 1 : q) * ulong(N) + t;
+    for (uint g = 0; g < G; g++) {
+        store4(out + o * 2 * D + g * 128 + lane * 4, a0[g]);
+        store4(out + o * 2 * D + D + g * 128 + lane * 4, a1[g]);
+    }
+    if (lane == 0) { lse[2 * o] = m0 + log(l0); lse[2 * o + 1] = m1 + log(l1); }
+}
+
+#define DAR_ATTN(NAME, G, READ, T)                                                                                   \
+kernel void NAME(device const bfloat* src [[buffer(0)]], device const float* qs [[buffer(1)]],                       \
+                 device T* out [[buffer(2)]], device float* lse [[buffer(3)]], device T* xo [[buffer(4)]],           \
+                 device float* beta [[buffer(5)]], device const float* w [[buffer(6)]],                              \
+                 device const float* ab [[buffer(7)]], device const float* sc [[buffer(8)]],                         \
+                 constant uint& S [[buffer(9)]], constant uint& N [[buffer(10)]], constant uint& NQ [[buffer(11)]],  \
+                 constant float& eps [[buffer(12)]], uint tg [[threadgroup_position_in_grid]],                       \
+                 uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]],                \
+                 uint lane [[thread_index_in_simdgroup]]) {                                                          \
+    uint i = tg * nsg + sg;                                                                                          \
+    dar_attn_fixed<G, READ, T>(src, qs, out, lse, xo, beta, w, ab, sc, S, N, eps, i / NQ, i % NQ, lane);            \
+}
+DAR_ATTN(dar_attn_3, 3, false, float)
+DAR_ATTN(dar_attn_6, 6, false, float)
+DAR_ATTN(dar_layer_3, 3, true, bfloat)
+DAR_ATTN(dar_layer_6, 6, true, bfloat)
+
+// dar_read2 for row t, one simdgroup: the mixer's write p_j = bf16(y + beta_j u); the MLP pair's attention (out, lse)
+// with p folded in (kernels/reference.dar_merge); its read (x, beta2); p's keep rho = sigmoid(ks z + kb),
+// z = pair_norm(p) . kw.
+template <uint G>
+inline void dar_read2_fixed(device const bfloat* out, device const float* lse, device const bfloat* u,
+                            device const float* beta, device const bfloat* y, device const float* q,
+                            device const float* w, device const float* ab, device const float* sc,
+                            device const float* kw, device const float* kb, device const float* ks, device bfloat* xo,
+                            device float* beta2, device float* rho, uint N, uint has_y, float eps, uint t, uint lane) {
+    constexpr uint D = G * 128;
+    if (t >= N) return;
+    float b0 = beta[2 * t], b1 = beta[2 * t + 1];
+    float4 p0[G], p1[G], h0[G], h1[G];
+    float e0 = 0, e1 = 0, d0 = 0, d1 = 0, k = 0;
+    for (uint g = 0; g < G; g++) {
+        ulong at = ulong(t) * D + g * 128 + lane * 4;
+        float4 uv = float4(*(device const bfloat4*)(u + at)), yv = has_y ? float4(*(device const bfloat4*)(y + at)) : float4(0);
+        p0[g] = float4(bfloat4(yv + b0 * uv));
+        p1[g] = float4(bfloat4(yv + b1 * uv));
+        h0[g] = float4(*(device const bfloat4*)(out + ulong(t) * 2 * D + g * 128 + lane * 4));
+        h1[g] = float4(*(device const bfloat4*)(out + ulong(t) * 2 * D + D + g * 128 + lane * 4));
+        e0 += dot(p0[g], p0[g]);
+        e1 += dot(p1[g], p1[g]);
+        d0 += dot(p1[g], *(device const float4*)(q + g * 128 + lane * 4));
+        d1 += dot(p0[g], *(device const float4*)(q + D + g * 128 + lane * 4));
+        k += dot(p0[g], *(device const float4*)(kw + g * 128 + lane * 4))
+           + dot(p1[g], *(device const float4*)(kw + D + g * 128 + lane * 4));
+    }
+    e0 = simd_sum(e0);
+    e1 = simd_sum(e1);
+    float lp0 = simd_sum(d0) * (1.0f / sqrt(e1 / float(D) + eps)), lp1 = simd_sum(d1) * (1.0f / sqrt(e0 / float(D) + eps));
+    float l = lse[2 * t], m = max(l, lp0), wa = exp(l - m), wb = exp(lp0 - m);
+    for (uint g = 0; g < G; g++) h0[g] = (h0[g] * wa + p0[g] * wb) / (wa + wb);
+    l = lse[2 * t + 1]; m = max(l, lp1); wa = exp(l - m); wb = exp(lp1 - m);
+    for (uint g = 0; g < G; g++) h1[g] = (h1[g] * wa + p1[g] * wb) / (wa + wb);
+    dar_read<G, bfloat>(h0, h1, w, ab, sc, xo + ulong(t) * D, beta2 + 2 * t, eps, lane);
+    float r = 1.0f / sqrt((e0 + e1) / float(2 * D) + eps / float(2 * D));
+    k = simd_sum(k) * r;
+    if (lane == 0) rho[t] = sigm(k * ks[0] + kb[0]);
+}
+
+#define DAR_READ2(G)                                                                                                 \
+kernel void dar_read2_##G(device const bfloat* out [[buffer(0)]], device const float* lse [[buffer(1)]],            \
+                          device const bfloat* u [[buffer(2)]], device const float* beta [[buffer(3)]],             \
+                          device const bfloat* y [[buffer(4)]], device const float* q [[buffer(5)]],                \
+                          device const float* w [[buffer(6)]], device const float* ab [[buffer(7)]],                \
+                          device const float* sc [[buffer(8)]], device const float* kw [[buffer(9)]],               \
+                          device const float* kb [[buffer(10)]], device const float* ks [[buffer(11)]],             \
+                          device bfloat* xo [[buffer(12)]], device float* beta2 [[buffer(13)]],                     \
+                          device float* rho [[buffer(14)]], constant uint& N [[buffer(15)]],                        \
+                          constant uint& has_y [[buffer(16)]], constant float& eps [[buffer(17)]],                  \
+                          uint tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],     \
+                          uint nsg [[simdgroups_per_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {       \
+    dar_read2_fixed<G>(out, lse, u, beta, y, q, w, ab, sc, kw, kb, ks, xo, beta2, rho, N, has_y, eps, tg * nsg + sg, \
+                       lane);                                                                                        \
+}
+DAR_READ2(3)
+DAR_READ2(6)
+
+// dar_write (the layer's output pair, bf16): p_j = bf16(y + beta_j u) again, kept by rho, plus the MLP's output m
+// (bf16, or fp32 from the MoE's mix) written to stream j as beta2_j m. A thread does 4 values of both streams.
+template <typename TM>
+inline void dar_write_t(device const bfloat4* u, device const float* beta, device const bfloat4* y,
+                        device const float* rho, device const float* beta2, device const vec<TM, 4>* m,
+                        device bfloat4* out, uint D4, uint has_y, uint i) {
+    uint t = i / D4;
+    float4 uv = float4(u[i]), yv = has_y ? float4(y[i]) : float4(0), mv = float4(m[i]);
+    float4 p0 = float4(bfloat4(yv + beta[2 * t] * uv)), p1 = float4(bfloat4(yv + beta[2 * t + 1] * uv));
+    float r = rho[t];
+    out[i + t * D4] = bfloat4(r * p0 + (1 - r) * p1 + beta2[2 * t] * mv);
+    out[i + t * D4 + D4] = bfloat4(r * p1 + (1 - r) * p0 + beta2[2 * t + 1] * mv);
+}
+
+#define DAR_WRITE(NAME, TM)                                                                                          \
+kernel void NAME(device const bfloat4* u [[buffer(0)]], device const float* beta [[buffer(1)]],                      \
+                 device const bfloat4* y [[buffer(2)]], device const float* rho [[buffer(3)]],                      \
+                 device const float* beta2 [[buffer(4)]], device const vec<TM, 4>* m [[buffer(5)]],                  \
+                 device bfloat4* out [[buffer(6)]], constant uint& D4 [[buffer(7)]], constant uint& has_y [[buffer(8)]], \
+                 uint i [[thread_position_in_grid]]) {                                                               \
+    dar_write_t<TM>(u, beta, y, rho, beta2, m, out, D4, has_y, i);                                                   \
+}
+DAR_WRITE(dar_write_bf16, bfloat)
+DAR_WRITE(dar_write_f32, float)
 """
 
 _LIB = _EVAL_LIB = None
@@ -1143,23 +1493,28 @@ def _(q, k, v, pos, sink, use_sink):
 @torch.library.custom_op("chrysalis::gdn_decode", mutates_args=())
 def gdn_decode(x: torch.Tensor, u: torch.Tensor, wb: torch.Tensor, wa: torch.Tensor, conv_w: torch.Tensor,
                conv: torch.Tensor, state: torch.Tensor, A_log: torch.Tensor, dt_bias: torch.Tensor,
-               onorm_w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+               onorm_w: torch.Tensor, v1: torch.Tensor | None = None,
+               lam: torch.Tensor | None = None) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """A Gated DeltaNet layer's decoding step after its qkv projection: x [1, D] fp32, u = qkv(x) [1, 3 * H * 128]
     bf16, the beta and decay projections [H, D] bf16, the convolution's weight [3 * H * 128, 1, 4] fp32 and window
-    [3, 3 * H * 128] bf16, the state [H, 128, 128] fp32, A_log, dt_bias [H] and onorm's weight [128]. Returns (the
-    normalized output [1, H, 128] fp32, the next window, the next state)."""
+    [3, 3 * H * 128] bf16, the state [H, 128, 128] fp32, A_log, dt_bias [H] and onorm's weight [128]; for the value
+    residual, the first GDN layer's v [1, H, 128] (bf16 values) and lambda [2] fp32. Returns (the normalized output
+    [1, H, 128] fp32, the next window, the next state, this layer's v [1, H, 128] before any mix)."""
     H = state.shape[0]
     assert state.shape[1:] == (128, 128) and u.dtype == conv.dtype == wb.dtype == wa.dtype == torch.bfloat16
-    o = torch.empty(1, H, 128, device=x.device)
+    o, v = torch.empty(1, H, 128, device=x.device), torch.empty(1, H, 128, device=x.device)
     conv_next, state_next = torch.empty_like(conv), torch.empty_like(state)
+    mix = v1 is not None
     _lib().gdn_decode(x.contiguous(), u.contiguous(), wb, wa, conv_w, conv, state, A_log, dt_bias, onorm_w, o,
-                      conv_next, state_next, x.shape[-1], H, threads=H * 1024, group_size=1024)
-    return o, conv_next, state_next
+                      conv_next, state_next, x.shape[-1], H, v1.float().contiguous() if mix else v,
+                      lam.float().contiguous() if mix else A_log, v, int(mix), threads=H * 1024, group_size=1024)
+    return o, conv_next, state_next, v
 
 
 @gdn_decode.register_fake
-def _(x, u, wb, wa, conv_w, conv, state, A_log, dt_bias, onorm_w):
-    return x.new_empty(1, state.shape[0], 128), torch.empty_like(conv), torch.empty_like(state)
+def _(x, u, wb, wa, conv_w, conv, state, A_log, dt_bias, onorm_w, v1=None, lam=None):
+    o = x.new_empty(1, state.shape[0], 128)
+    return o, torch.empty_like(conv), torch.empty_like(state), torch.empty_like(o)
 
 
 def moe_combine(out, pos, w):
@@ -1272,6 +1627,36 @@ def moe_route_pack(logits, bias, k):
     return idx, w
 
 
+def polynorm_fits(L):
+    """Whether polynorm reproduces PyTorch's sums for rows of L: MPS sums rows of 128 and 256 by its chunked reduction
+    and these longer ones by its inner one (tests/test_metal.py); other widths keep the PyTorch ops."""
+    return L in (128, 256) or (L >= 384 and L % 128 == 0)
+
+
+def polynorm(x, a, b, e=None, eps=1e-6):
+    """chrysalis.model.polynorm(x, a[e], b[e]) in bf16, bit for bit, x [M, L] bf16: one pass over each row where the
+    PyTorch ops make ~20 over its fp32 copy (19 ms of a 128-expert MoE layer's 33 on a 16K pack). a [A, 3], b [A] fp32
+    coefficients; e [M] each row's (int64), or None: a [1, 3] and b [1] for every row."""
+    M, L = x.shape
+    assert x.dtype == torch.bfloat16 and polynorm_fits(L), (x.dtype, L)
+    out = torch.empty_like(x)
+    _eval_lib().polynorm(x.contiguous(), a.float().contiguous(), b.float().contiguous(),
+                         e if e is not None else a.new_zeros(1, dtype=torch.long), out, M, L, int(e is None), eps,
+                         threads=-(-M // 8) * 256, group_size=256)
+    return out
+
+
+def row_top16(x, skip):
+    """Each row's 16 largest of x [R, V] bf16, largest first and ties to the lower index (torch.topk's order), column
+    skip left out (V: none): int64 [R, 16]. One read of each row, where torch.topk on MPS sorts it (5 ms per [256,
+    65536]); LIFT's candidates (Model.lift_top)."""
+    R, V = x.shape
+    assert x.dtype == torch.bfloat16 and V % 4 == 0 and V >= 32, (x.dtype, V)  # 16 to take, besides `skip`
+    out = x.new_empty(R, 16, dtype=torch.long)
+    _eval_lib().row_top16(x.contiguous().view(torch.int16), out, V, skip, threads=R * 128, group_size=128)
+    return out
+
+
 def bf16_values(device):
     """Every bf16 value, by bit pattern [65536] (NaNs included): the inputs of a table of an elementwise function."""
     return torch.arange(1 << 16, dtype=torch.int32).to(torch.int16).view(torch.bfloat16).to(device)
@@ -1350,6 +1735,62 @@ def depth_attn(sources, qs, eps=1e-6):
         _eval_lib().depth_attn(sources.contiguous(), qs.float().contiguous(), out, lse, S, N, D, NQ, eps,
                                threads=-(-N // 8) * 256, group_size=256)
     return out, lse
+
+
+def dar_fits(x):
+    """Whether the DAR kernels handle x: bf16 on MPS, D (its last dimension) 384 or 768 (Chrysalis 6 before and after
+    its width growth)."""
+    return x.is_mps and x.dtype == torch.bfloat16 and x.shape[-1] in (384, 768)
+
+
+# Dual Attention Residuals for scoring packs and eager decoding on a Mac (a compiled decoding step fuses the PyTorch
+# math: these as custom ops cost more in host time per token than their fewer dispatches save, 261 against 290
+# tokens/s at rung B). The sources stacked [S, N, 2, D] bf16 by Model.trunk; every kernel in fp32 as the CUDA path's
+# Triton kernels compute it; 8 simdgroups a threadgroup, one per row and query pair, or per row.
+def dar_attn(sources, qs, eps):
+    """kernels/reference.dar_attn for query pairs qs [NQ, 2, D]: (out [NQ, N, 2, D], lse [NQ, N, 2]) fp32."""
+    S, N, _, D = sources.shape
+    NQ = qs.shape[0]
+    out, lse = sources.new_empty(NQ, N, 2, D, dtype=torch.float32), sources.new_empty(NQ, N, 2, dtype=torch.float32)
+    getattr(_eval_lib(), f"dar_attn_{D // 128}")(sources.contiguous(), qs.float().contiguous(), out, lse, out, lse, lse,
+                                                 lse, lse, S, N, NQ, eps, threads=-(-N * NQ // 8) * 256, group_size=256)
+    return out, lse
+
+
+def dar_layer(sources, qs, w, bias, scale, eps):
+    """kernels/reference.dar_layer for a block's two query pairs qs [2, 2, D] and its mixer's read (w [4, 2D], bias
+    [4], scale [2]), fused in: (x [N, D] bf16, beta [N, 2], out_1 [N, 2, D] bf16, lse_1 [N, 2])."""
+    S, N, _, D = sources.shape
+    x, beta = sources.new_empty(N, D), sources.new_empty(N, 2, dtype=torch.float32)
+    out, lse = sources.new_empty(N, 2, D), sources.new_empty(N, 2, dtype=torch.float32)
+    f = lambda t: t.float().contiguous()  # noqa: E731
+    getattr(_eval_lib(), f"dar_layer_{D // 128}")(sources.contiguous(), f(qs), out, lse, x, beta, f(w), f(bias),
+                                                  f(scale), S, N, 2, eps, threads=-(-N * 2 // 8) * 256, group_size=256)
+    return x, beta, out, lse
+
+
+def dar_read2(out, lse, u, beta, y, q, w, bias, scale, kw, kbias, kscale, eps):
+    """kernels/reference.dar_read2 for out [N, 2, D] and u, y [N, D] bf16: (x [N, D] bf16, beta [N, 2], rho [N])."""
+    N, _, D = out.shape
+    x, beta2, rho = u.new_empty(N, D), lse.new_empty(N, 2), lse.new_empty(N)
+    f = lambda t: t.float().contiguous()  # noqa: E731
+    getattr(_eval_lib(), f"dar_read2_{D // 128}")(out.contiguous(), f(lse), u.contiguous(), f(beta),
+                                                  u if y is None else y.contiguous(), f(q), f(w), f(bias), f(scale),
+                                                  f(kw), f(kbias), f(kscale), x, beta2, rho, N, int(y is not None), eps,
+                                                  threads=-(-N // 8) * 256, group_size=256)
+    return x, beta2, rho
+
+
+def dar_write(u, beta, y, rho, beta2, m):
+    """kernels/reference.dar_write into bf16 for u, y [N, D] bf16 and the MLP's output m [N, D] bf16 or fp32:
+    [N, 2, D]."""
+    N, D = u.shape
+    out = u.new_empty(N, 2, D)
+    f = lambda t: t.float().contiguous()  # noqa: E731
+    getattr(_eval_lib(), "dar_write_" + ("bf16" if m.dtype == torch.bfloat16 else "f32"))(
+        u.contiguous(), f(beta), u if y is None else y.contiguous(), f(rho), f(beta2), m.contiguous(), out, D // 4,
+        int(y is not None), threads=N * (D // 4), group_size=256)
+    return out
 
 
 def gdn_recurrence(w, u, qg, kd, P, gl, step_off, nch, src, S_in, o, keep=True):

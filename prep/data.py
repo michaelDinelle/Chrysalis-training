@@ -1,18 +1,24 @@
-"""Data prep, run on the GPU box: train the tokenizer, then tokenize each source into uint16 shards.
+"""Data prep, run on the GPU box: fetch each source's documents, train the tokenizer, then tokenize into uint16 shards.
 
+  python prep/data.py fetch climbmix --gb 7          # -> $CHRYSALIS_DATA/raw/climbmix/{val,train}_NNN.jsonl.zst
   python prep/data.py tokenizer --sample-gb 3        # -> $CHRYSALIS_DATA/tokenizer.json (+ bytes/token per source)
   python prep/data.py tokenize dclm --tokens 2e9     # -> $CHRYSALIS_DATA/tokens/dclm/{val,train}_NNN.bin
+  /root/vllm-venv/bin/python prep/data.py tpt --tokens 3.4e8  # -> $CHRYSALIS_DATA/docs/tpt/ (math documents + thoughts)
 
 Shards are raw uint16 token ids; every document starts with <|bos|>, which is how the loader finds boundaries.
-Sources are commercial-safe only (research/07). Nemotron-CC v2.1 sources need HF access (gated, manual approval).
-Every document is decontaminated against the 22 CORE tasks first (dirty()), so benchmark gains can't be leaked answers.
+Licenses: every data restriction was lifted on 2026-10-04 except decontamination. Nemotron-CC v2.1 needs HF access.
+Every document is decontaminated against the eval suite first (dirty(): CORE's 22 tasks, MMLU, GSM8K, MATH, HumanEval),
+so benchmark gains can't be leaked answers.
 """
 import argparse
+import ast
 import io
+import itertools
 import json
 import os
 import random
 import re
+import time
 import urllib.request
 import zipfile
 import zlib
@@ -58,6 +64,22 @@ def ew_hq(row):
     return row["text"] if ok else None
 
 
+def qa(question, answer):
+    """A question and its answer as plain text: no chat tokens (Olmo 3: chat special tokens in midtraining data took
+    GSM8K from 49 to 0)."""
+    return f"Question: {question.strip()}\nAnswer: {answer.strip()}" if question and answer else None
+
+
+def nemo_post(row):
+    """Nemotron post-training rows: the user's question and the assistant's final answer, without its <think> trace
+    (short worked answers; long traces truncate in 4K rows and train weaker than diverse short ones, 2510.03264)."""
+    msgs = row["messages"]
+    msgs = ast.literal_eval(msgs) if isinstance(msgs, str) else msgs
+    user = next((m["content"] for m in msgs if m["role"] == "user"), None)
+    reply = next((m["content"] for m in msgs if m["role"] == "assistant"), "")
+    return qa(user, reply.split("</think>")[-1])
+
+
 # name: (repo, file prefix, file suffix, columns to read, row -> text)
 SOURCES = {
     "dclm": ("mlfoundations/dclm-baseline-1.0", "global-shard_", ".jsonl.zst", None, lambda r: r["text"]),
@@ -79,6 +101,19 @@ SOURCES = {
                   ["text"], lambda r: r["text"]),  # multiple-choice fact QA, CC-BY-4.0
     "nemo_mc": ("nvidia/Nemotron-Pretraining-Specialized-v1.2", "Nemotron-Pretraining-Multiple-Choice/", ".parquet",
                 ["text"], lambda r: r["text"]),
+    "nemo_gen": ("nvidia/Nemotron-Pretraining-Specialized-v1.2", "Nemotron-Pretraining-Generative/", ".parquet",
+                 ["text"], lambda r: r["text"]),  # task-seeded open QA (seeded from benchmarks' train splits)
+    # Chrysalis 6 (research/10x/2026-10-05): the web base, the fourth structured FinePhrase format, and diverse short
+    # worked Q&A (math, STEM, code)
+    "climbmix": ("karpathy/climbmix-400b-shuffle", "shard_", ".parquet", ["text"], lambda r: r["text"]),
+    "finephrase_math": ("HuggingFaceFW/finephrase", "math/", ".parquet", ["rollout_results"], finephrase_text),
+    "reason_omi2": ("nvidia/OpenMathInstruct-2", "data/", ".parquet", ["problem", "generated_solution"],
+                    lambda r: qa(r["problem"], r["generated_solution"])),
+    "reason_web": ("TIGER-Lab/WebInstructSub", "data/", ".parquet", ["question", "answer"],
+                   lambda r: qa(r["question"], r["answer"])),
+    "reason_stem": ("nvidia/Nemotron-Post-Training-Dataset-v1", "data/stem-", ".parquet", ["messages"], nemo_post),
+    "reason_nmath": ("nvidia/Nemotron-Post-Training-Dataset-v1", "data/math-", ".parquet", ["messages"], nemo_post),
+    "reason_ncode": ("nvidia/Nemotron-Post-Training-Dataset-v1", "data/code-", ".parquet", ["messages"], nemo_post),
     "reason_math_qwen": ("IFM/Math-Reasoning", "math-thinking-qwen/", ".parquet", ["text"], lambda r: r["text"]),  # Apache-2.0
     "reason_math_oss": ("IFM/Math-Reasoning", "math-thinking-oss/", ".parquet", ["text"], lambda r: r["text"]),
     "reason_code": ("nvidia/OpenCodeReasoning", "split_0/", ".parquet", ["input", "output"],  # CC-BY-4.0, DeepSeek-R1
@@ -92,6 +127,8 @@ SOURCES = {
 
 
 BUNDLE_URL = "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip"  # as in eval/core.py
+SUITE = ["world_knowledge/mmlu.jsonl", "symbolic_problem_solving/gsm8k.jsonl", "symbolic_problem_solving/math.jsonl",
+         "programming/human_eval.jsonl"]  # eval/core.py's suite beyond CORE
 WORD, N = re.compile(r"[a-z0-9]+"), 13  # decontamination: 13-grams of lowercased alphanumeric words
 
 
@@ -118,9 +155,9 @@ def strings(x):
 
 
 def eval_ngrams(max_rows=50):
-    """Sorted hashes of the 13-grams in every row of the 22 CORE tasks, all fields. A 13-gram found in more than
-    max_rows rows is prompt boilerplate (coqa's, dyck's and cs_algorithms' instructions), not content, and is left out
-    so it can't flag innocent documents. SQuAD and CoQA repeat a passage across at most ~20 questions."""
+    """Sorted hashes of the 13-grams in every row of the 22 CORE tasks and the SUITE files, all fields. A 13-gram found
+    in more than max_rows rows is prompt boilerplate (coqa's, dyck's and cs_algorithms' instructions), not content, and
+    is left out so it can't flag innocent documents. SQuAD and CoQA repeat a passage across at most ~20 questions."""
     import yaml
 
     bundle = f"{DATA}/eval_bundle"
@@ -129,7 +166,7 @@ def eval_ngrams(max_rows=50):
         with zipfile.ZipFile(f"{DATA}/eval_bundle.zip") as z:
             z.extractall(DATA)
     per_row = []
-    for uri in sorted({t["dataset_uri"] for t in yaml.safe_load(open(f"{bundle}/core.yaml"))["icl_tasks"]}):
+    for uri in sorted({t["dataset_uri"] for t in yaml.safe_load(open(f"{bundle}/core.yaml"))["icl_tasks"]} | set(SUITE)):
         for line in open(f"{bundle}/eval_data/{uri}"):
             per_row.append(np.unique(np.concatenate([ngrams(t) for t in strings(json.loads(line))] or [np.empty(0, np.uint64)])))
     h, rows = np.unique(np.concatenate(per_row), return_counts=True)
@@ -140,7 +177,7 @@ EVAL = None
 
 
 def dirty(text):
-    """True if text shares any 13-word sequence with a CORE task."""
+    """True if text shares any 13-word sequence with a CORE or SUITE task."""
     global EVAL
     if EVAL is None:
         EVAL = eval_ngrams()
@@ -162,9 +199,15 @@ def fetch(name, f):
     return hf_hub_download(SOURCES[name][0], f, repo_type="dataset", local_dir=f"{DATA}/raw/{name}")
 
 
-def texts(name, files):
-    """Yield document texts, downloading the next file while the current one is read, deleting each after."""
+URLS = {"dclm", "finepdfs", "finephrase", "finephrase_faq", "finephrase_table", "finephrase_tutorial", "finephrase_math"}
+
+
+def texts(name, files, urls=False):
+    """Yield document texts, downloading the next file while the current one is read, deleting each after. urls:
+    (text, url) pairs instead, the url "" for sources without one (metadata conditioning prefixes the domain)."""
     _, _, suffix, columns, extract = SOURCES[name]
+    if urls and columns and name in URLS:
+        columns = [*columns, "url"]
     with ThreadPoolExecutor(1) as pool:
         nxt = pool.submit(fetch, name, files[0])
         path = None
@@ -181,12 +224,169 @@ def texts(name, files):
                 for r in rows:
                     t = extract(r)
                     if t:
-                        yield t
+                        yield (t, r.get("url") or "") if urls else t
                 os.remove(path)
         finally:  # the consumer usually stops mid-file: delete the current and the prefetched file too
             for p in (path, nxt.result() if not nxt.cancelled() else None):
                 if p and os.path.exists(p):
                     os.remove(p)
+
+
+def save_docs(name, gb, val_gb=0.1, out=None, part=(0, 1)):
+    """A source's decontaminated documents with their urls, as zstd JSON lines {"t": text, "u": url}:
+    $DATA/docs/<out or name>/{val,train}_NNN.jsonl.zst, ~1 GB of text per shard. Budgets are bytes of text, since the
+    tokenizer trains on these; selection and the teacher passes read them too (read_docs). part (i, n): this process
+    takes every n-th file from the i-th (its shards are named train_p<i>_NNN), so n processes split a big source;
+    part 0 keeps the held-out split."""
+    i, n = part
+    out = f"{DATA}/docs/{out or name}"
+    os.makedirs(out, exist_ok=True)
+    val_file, train_files = files_of(name)
+    one_file = not train_files  # a single-file source: its first documents are held out, the rest are train
+    tag = f"_p{i}" if n > 1 else ""
+    counts = {}
+    splits = (("val", [val_file], val_gb * 1e9),) if i == 0 else ()
+    for split, files, limit in splits + (("train", [val_file] if one_file else train_files[i::n], gb * 1e9),):
+        f, shard, size, total, docs, removed = None, 0, 0, 0, 0, 0
+        skip = counts.get("val", {}).get("seen", 0) if one_file and split == "train" else 0
+        for t, u in texts(name, files, urls=True):
+            if skip:
+                skip -= 1
+                continue
+            if dirty(t):
+                removed += 1
+                continue
+            if f is None or size >= 1e9:
+                if f is not None:
+                    f.close()
+                f = zstandard.ZstdCompressor(level=3).stream_writer(open(f"{out}/{split}{tag}_{shard:03d}.jsonl.zst", "wb"))
+                shard, size = shard + 1, 0
+            f.write(json.dumps({"t": t, "u": u}, ensure_ascii=False).encode() + b"\n")
+            n = len(t.encode())
+            size, total, docs = size + n, total + n, docs + 1
+            if total >= limit:
+                break
+        if f is not None:
+            f.close()
+        counts[split] = dict(bytes=total, docs=docs, decontaminated_docs=removed, shards=shard, seen=docs + removed)
+        print(f"{name}{tag} {split}: {total / 1e9:.2f} GB, {docs} documents in {shard} shard(s), {removed} removed as "
+              f"eval overlap", flush=True)
+    with open(f"{out}/meta{tag}.json", "w") as fh:
+        json.dump(counts, fh)
+
+
+def doc_files(name, split="train"):
+    """A source's saved document files (save_docs), in read_docs order."""
+    import glob
+
+    return sorted(glob.glob(f"{DATA}/docs/{name}/{split}_*.jsonl.zst"))
+
+
+def read_file(path):
+    """Yield (text, url) from one saved document file, in order."""
+    with open(path, "rb") as fh:
+        for line in io.TextIOWrapper(zstandard.ZstdDecompressor().stream_reader(fh), encoding="utf-8"):
+            d = json.loads(line)
+            yield d["t"], d["u"]
+
+
+def read_docs(name, split="train"):
+    """Yield (text, url) from a source's saved documents (save_docs), in order."""
+    for path in doc_files(name, split):
+        yield from read_file(path)
+
+
+# Thinking-augmented math (TPT, arXiv 2509.20186): each document followed by an expert's thought about it, written by
+# DeepSeek-R1-Distill-Qwen-1.5B (MIT), a better TPT generator than its 7B sibling (Table 4: higher on 6 of 8
+# benchmarks). The paper's prompt and sampling. In place of its 2k-token documents and 8k-token thoughts, a prompt and
+# its thought fit TPT_LEN generator tokens, so a document and its thought share one 4,096-token row (our tokenizer takes
+# ~0.96x the tokens): the thought trains in its document's context.
+TPT_MODEL = "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"
+TPT_ASK = ("Simulate an expert's in-depth thought process as they analyze the above context, focusing on complex and "
+           "informative aspects. Skip trivial details. Use Feynman technique whenever possible to ensure a deep "
+           "understanding.")
+TPT_LEN = 4096
+
+
+def thoughts(llm, docs):
+    """Each document's thought as (text, tokens generated), from llm (a vllm.LLM of TPT_MODEL). text is None for a
+    thought that ran out of room before </think>, and for a prompt over half of TPT_LEN, which isn't sent (0 tokens)."""
+    from vllm import SamplingParams
+
+    tok = llm.get_tokenizer()
+    prompts = tok([tok.apply_chat_template([{"role": "user", "content": f"{d}\n## End of the context\n\n{TPT_ASK}"}],
+                                           tokenize=False, add_generation_prompt=True) for d in docs],
+                  add_special_tokens=False)["input_ids"]  # the template ends in "<｜Assistant｜><think>\n"
+    send = [i for i, p in enumerate(prompts) if len(p) <= TPT_LEN // 2]
+    outs = llm.generate([{"prompt_token_ids": prompts[i]} for i in send],
+                        [SamplingParams(temperature=0.6, top_p=0.9, max_tokens=TPT_LEN - len(prompts[i]),
+                                        stop=["</think>"]) for i in send], use_tqdm=False)
+    res = [(None, 0)] * len(docs)
+    for i, o in zip(send, outs):
+        c = o.outputs[0]
+        res[i] = (c.text.strip() if c.stop_reason == "</think>" else None, len(c.token_ids))
+    return res
+
+
+def tpt(tokens, gpu_memory, val_tokens=1e6):
+    """The tpt source: the math and finephrase_math documents MiniPLM keeps (prep/selection.py; for val, every held-out
+    one), alternately, each followed by a blank line and its thought, in save_docs' format ({"t", "u": the document's
+    url}), until `tokens` thought tokens (val_tokens for val). Thoughts that ran out of room are dropped, and every text
+    is decontaminated. Shards of a fixed number of documents, so a rerun resumes after the last one finished
+    (meta.json). Runs in /root/vllm-venv (vLLM pins its own torch); vLLM takes gpu_memory of the GPU's memory."""
+    os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"  # the engine in this process: a kill can't orphan its GPU memory
+    from vllm import LLM
+
+    import selection  # prep/selection.py
+
+    kept = {s: selection.keep(s) for s in ("math", "finephrase_math")}
+    for s, k in kept.items():
+        assert k is not None, f"{s}: MiniPLM's scores aren't complete (prep/teacher.py score, prep/selection.py ref)"
+        kept[s] = set(k.tolist())
+
+    def pool(s, split):
+        return read_docs(s, split) if split == "val" else (d for i, d in enumerate(read_docs(s)) if i in kept[s])
+
+    out = f"{DATA}/docs/tpt"
+    os.makedirs(out, exist_ok=True)
+    counts = json.load(open(f"{out}/meta.json")) if os.path.exists(f"{out}/meta.json") else {}
+    llm = LLM(TPT_MODEL, gpu_memory_utilization=gpu_memory, max_model_len=TPT_LEN, seed=0)
+    for split, size, limit in (("val", 512, val_tokens), ("train", 4096, tokens)):
+        c = counts.setdefault(split, dict(bytes=0, docs=0, decontaminated_docs=0, unfinished=0, thought_tokens=0,
+                                          generated_tokens=0, shards=0, seen=0))
+        docs = itertools.chain.from_iterable(zip(*(pool(s, split) for s in kept)))
+        for chunk in itertools.batched(itertools.islice(docs, c["seen"], None), size):
+            if c["thought_tokens"] >= limit:
+                break
+            t0, n0, g0 = time.time(), c["thought_tokens"], c["generated_tokens"]
+            res = thoughts(llm, [d for d, _ in chunk])
+            path = f"{out}/{split}_{c['shards']:03d}.jsonl.zst"
+            with zstandard.ZstdCompressor(level=3).stream_writer(open(path + ".tmp", "wb")) as f:
+                for (d, u), (t, n) in zip(chunk, res):
+                    c["generated_tokens"] += n
+                    c["unfinished"] += t is None and n > 0
+                    if not t:
+                        continue
+                    t = f"{d.rstrip()}\n\n{t}"
+                    if dirty(t):
+                        c["decontaminated_docs"] += 1
+                        continue
+                    f.write(json.dumps({"t": t, "u": u}, ensure_ascii=False).encode() + b"\n")
+                    c["bytes"] += len(t.encode())
+                    c["docs"] += 1
+                    c["thought_tokens"] += n
+            os.replace(path + ".tmp", path)
+            c["shards"] += 1
+            c["seen"] += len(chunk)
+            with open(f"{out}/meta.tmp", "w") as fh:
+                json.dump(counts, fh)
+            os.replace(f"{out}/meta.tmp", f"{out}/meta.json")
+            secs = time.time() - t0
+            rate = max(c["thought_tokens"] - n0, 1) / secs  # kept thought tokens per second
+            print(f"{time.strftime('%H:%M:%S')} tpt {path.split('/')[-1]}: {c['docs']:,} documents, "
+                  f"{c['thought_tokens'] / 1e6:,.1f}M of {limit / 1e6:,.0f}M thought tokens; {rate:,.0f} kept and "
+                  f"{(c['generated_tokens'] - g0) / secs:,.0f} generated tokens/s, "
+                  f"{max(limit - c['thought_tokens'], 0) / rate / 3600:.1f} h to go", flush=True)
 
 
 def train_tokenizer(sample_gb):
@@ -283,14 +483,26 @@ def tokenize(name, max_tokens, val_tokens=20_000_000, out=None):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
+    d = sub.add_parser("docs")
+    d.add_argument("source", choices=list(SOURCES))
+    d.add_argument("--gb", type=float, required=True, help="GB of text to keep (train split)")
+    d.add_argument("--out", help="folder under docs/ (default: the source's name)")
+    d.add_argument("--part", default="0/1", help="i/n: every n-th file from the i-th, so n processes split a source")
     t = sub.add_parser("tokenizer")
     t.add_argument("--sample-gb", type=float, default=3)
     k = sub.add_parser("tokenize")
     k.add_argument("source", choices=list(SOURCES))
     k.add_argument("--tokens", type=float, required=True)
     k.add_argument("--out", help="pool folder under tokens/ (default: the source's name)")
+    p = sub.add_parser("tpt")
+    p.add_argument("--tokens", type=float, required=True, help="thought tokens to generate (train split)")
+    p.add_argument("--gpu-memory-utilization", type=float, default=0.85, help="vLLM's share of the GPU's memory")
     a = ap.parse_args()
-    if a.cmd == "tokenizer":
+    if a.cmd == "docs":
+        save_docs(a.source, a.gb, out=a.out, part=tuple(int(x) for x in a.part.split("/")))
+    elif a.cmd == "tokenizer":
         train_tokenizer(a.sample_gb)
+    elif a.cmd == "tpt":
+        tpt(a.tokens, a.gpu_memory_utilization)
     else:
         tokenize(a.source, int(a.tokens), out=a.out)

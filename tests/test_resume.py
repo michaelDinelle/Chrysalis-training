@@ -1,9 +1,11 @@
 """Resume and extension tests for the training harness. GPU box: python tests/test_resume.py
 
 - Exact resume: run A trains 8 steps straight, checkpointing at step 4. Run B starts from A's step-4 checkpoint and
-  trains steps 4-7. The first resumed step must reproduce A's loss bitwise (same weights, optimizer state, data and
-  RNG); later steps must track within a tolerance that covers non-deterministic backward kernels (atomics in flash
-  attention's backward). Also checks the checkpoint layout, safetensors contents, pruning and the pre-decay copy.
+  trains steps 4-7, with empty Triton and Inductor caches (a resume on a new box, or after the caches were pruned):
+  every kernel's autotuning is timed afresh. The first resumed step must reproduce A's loss bitwise (same weights,
+  optimizer state, data and RNG); later steps must track within a tolerance that covers non-deterministic backward
+  kernels (atomics in flash attention's backward). Also checks the checkpoint layout, safetensors contents, pruning and
+  the pre-decay copy.
 - Settings: resuming with no flags trains with the run's own settings; a conflicting flag is refused.
 - Extension: a finished 20-step run extended to 30 steps is archived whole and continues from the last state before
   its decay, with exactly the learning rates and the data batches of a run planned for 30 steps from the start.
@@ -12,7 +14,13 @@
 - Preemption: SIGTERM checkpoints synchronously and exits cleanly.
 - Training procedures (research/10): a run with token superposition and depth growth logs both, grows 8 -> 12 layers,
   and resumes bitwise from inside the bag phase and from just before the growth; --init-from starts a new run from
-  another run's state with its own decay mix.
+  another run's state with its own decay mix. With KHA, ExoFormer's anchors and the value residual on: growth copies
+  their parameters and moments by name like every other's, and the first GDN layer, whose values the later ones mix
+  in, stays block 0.
+- Procedural pre-pretraining (--dyck): k-Shuffle Dyck steps before step 0, then fresh optimizer moments and the run's
+  own schedule exactly; a run stopped inside the phase resumes bitwise and carries on through the reset.
+- Width growth inside the depth growth (--grow-width): the narrow model before it (half the hidden, FFN and expert widths,
+  the final heads), the grown one after; resumes bitwise from the growth step and from inside the copies' re-warm.
 """
 import json
 import math
@@ -24,24 +32,36 @@ import sys
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 TMP = "/root/data/test_resume"
-# 61 steps with --decay-frac 0.9: the decay-phase data mix switches at step 6, inside the resumed window (4-7).
+# 61 steps with --decay-frac 0.9: the decay-phase data mix switches at step 6, inside the resumed window (4-7). Math and
+# code: the token shards a Chrysalis 6 box holds.
 COMMON = ["--rung", "A", "--tokens", "4e6", "--batch-tokens", "65536", "--micro-tokens", "16384", "--warmup", "2", "--decay-frac", "0.9",
-          "--eval-every", "1000", "--eval-batches", "1", "--save-every", "4", "--log-every", "1", "--keep", "2"]
+          "--eval-every", "1000", "--eval-batches", "1", "--save-every", "4", "--log-every", "1", "--keep", "2",
+          "--mix", "math=0.7,code=0.3", "--decay-mix", "math=0.3,code=0.7"]
 
 
-def run(out, *extra, common=True, ok=True):
+def run(out, *extra, common=True, ok=True, env=None):
     r = subprocess.run([sys.executable, "train.py", "--out", out, *(COMMON if common else []), *extra], cwd=REPO,
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, env={**os.environ, **(env or {})})
     if not ok:
         return r
     assert r.returncode == 0, r.stderr[-3000:]
     return {rec["step"]: rec["loss"] for rec in map(json.loads, open(f"{out}/log.jsonl")) if "loss" in rec}
 
 
+def resume_dir(src, name, dst):
+    """dst as a resume of run src from its checkpoint `name` sees it: the checkpoint as LATEST, and the run's tuned GEMM
+    choices (tunableop.csv), which train.py loads before a resumed first step, as a resume in src's own directory does."""
+    os.makedirs(f"{dst}/ckpt")
+    shutil.copytree(f"{src}/ckpt/{name}", f"{dst}/ckpt/{name}")
+    open(f"{dst}/ckpt/LATEST", "w").write(name)
+    if os.path.exists(f"{src}/tunableop.csv"):
+        shutil.copy(f"{src}/tunableop.csv", dst)
+
+
 def main():
     shutil.rmtree(TMP, ignore_errors=True)
     try:
-        for check in (exact_resume, settings, extension, keep_decay, preemption, procedures):
+        for check in (exact_resume, settings, extension, keep_decay, preemption, procedures, dyck, width):
             check()
             shutil.rmtree(TMP, ignore_errors=True)  # each check's runs go once it passes: even tiny runs' checkpoints
     finally:  # take gigabytes
@@ -62,16 +82,15 @@ def exact_resume():
     # the last state before the decay (step 6), kept whole and apart from LATEST and rotation, to branch extensions from
     assert sorted(os.listdir(f"{a}/ckpt/pre_decay")) == files and json.load(open(f"{a}/ckpt/pre_decay/meta.json"))["step"] == 6
 
-    os.makedirs(f"{b}/ckpt")
-    shutil.copytree(f"{a}/ckpt/step_0000004", f"{b}/ckpt/step_0000004")
-    open(f"{b}/ckpt/LATEST", "w").write("step_0000004")
-    losses_b = run(b, "--max-steps", "4")
+    resume_dir(a, "step_0000004", b)
+    cold = {"TRITON_CACHE_DIR": f"{TMP}/cache/triton", "TORCHINDUCTOR_CACHE_DIR": f"{TMP}/cache/inductor"}
+    losses_b = run(b, "--max-steps", "4", env=cold)
     assert sorted(losses_b) == [4, 5, 6, 7], sorted(losses_b)
     assert losses_b[4] == losses_a[4], (losses_a[4], losses_b[4])
     drift = max(abs(losses_b[s] - losses_a[s]) / losses_a[s] for s in (5, 6, 7))
     assert drift < 2e-3, {s: (losses_a[s], losses_b[s]) for s in (4, 5, 6, 7)}
-    print(f"ok  exact resume: step-4 loss bitwise equal ({losses_a[4]:.6f}); steps 5-7 (across the decay-mix switch "
-          f"at step 6) within {drift:.1e}; safetensors layout, pruning and the pre-decay checkpoint ok")
+    print(f"ok  exact resume with empty kernel caches: step-4 loss bitwise equal ({losses_a[4]:.6f}); steps 5-7 (across "
+          f"the decay-mix switch at step 6) within {drift:.1e}; safetensors layout, pruning and the pre-decay checkpoint ok")
 
 
 def settings():
@@ -158,8 +177,8 @@ def preemption():
 
 
 def procedures():
-    flags = ["--set", "layers=12", "--steps", "16", "--decay-frac", "0.25", "--tst-frac", "0.25", "--tst-bag", "4",
-             "--grow-at", "0.5", "--save-every", "2", "--keep", "20"]
+    flags = ["--set", "layers=12,kha=1,exo=1,value_residual=1", "--steps", "16", "--decay-frac", "0.25", "--tst-frac",
+             "0.25", "--tst-bag", "4", "--grow-at", "0.5", "--save-every", "2", "--keep", "20"]
     a = f"{TMP}/p"
     la = run(a, *flags)
     events = [(e["event"], e["step"]) for e in map(json.loads, open(f"{a}/log.jsonl")) if "event" in e]
@@ -169,9 +188,7 @@ def procedures():
     assert all(math.isfinite(la[k]) for k in la), la
     for k in (2, 8):  # inside the bag phase; the step that grows
         b = f"{TMP}/q{k}"
-        os.makedirs(f"{b}/ckpt")
-        shutil.copytree(f"{a}/ckpt/step_{k:07d}", f"{b}/ckpt/step_{k:07d}")
-        open(f"{b}/ckpt/LATEST", "w").write(f"step_{k:07d}")
+        resume_dir(a, f"step_{k:07d}", b)
         lb = run(b, *flags, "--max-steps", "2")
         assert lb[k] == la[k], (k, la[k], lb[k])
     c = f"{TMP}/r"  # a decay-phase variant of run a, from its state at the decay
@@ -181,6 +198,78 @@ def procedures():
     assert ev[1]["mix"] == {"math": 1.0} and sorted(lc) == [12, 13, 14, 15], (ev, sorted(lc))
     print(f"ok  token superposition and depth growth: events logged, 8 -> 12 layers (loss {la[7]:.3f} -> {la[8]:.3f} "
           f"across the growth), bitwise resume inside the bag phase and at the growth step; --init-from ok")
+
+
+def dyck():
+    """--dyck 0.25 of a 16-step run: steps -4 to -1 on prep/selection.py's k-Shuffle Dyck rows, warming up as the run
+    does; at step 0 the optimizer moments start fresh (AdamW's step counts restart) and the learning rate and phases are
+    a 16-step run's exactly. A run stopped inside the phase resumes from its checkpoint bitwise, through the reset."""
+    import numpy as np
+    from safetensors import safe_open
+
+    from chrysalis.optim import wsd
+    sys.path.insert(0, os.path.join(REPO, "prep"))
+    from selection import dyck_rows
+
+    root, seq, val = f"{TMP}/data", 4096, "/root/data/tokens/math/val_000.bin"
+    text = np.fromfile(val, dtype=np.uint16)[: 256 * (seq + 1)].reshape(256, seq + 1)  # rows for the run's phases
+    files = {("dyck", "dyck"): dyck_rows(64, seq + 1), **{("math", ph): text for ph in ("tok", "decay_meta", "decay")}}
+    for (name, ph), rows in files.items():
+        os.makedirs(f"{root}/c6/{name}", exist_ok=True)
+        rows.tofile(f"{root}/c6/{name}/{ph}.bin")
+    os.makedirs(f"{root}/tokens/math")
+    os.symlink(val, f"{root}/tokens/math/val_000.bin")
+    flags = ["--packed", "--data", root, "--mix", "math=1", "--decay-mix", "math=1", "--rung", "A", "--set",
+             "layers=4,d=256,d_ff=704,moe_experts=8,engram_rows=0", "--steps", "16", "--dyck", "0.25", "--warmup", "2",
+             "--decay-frac", "0.25", "--batch-tokens", "65536", "--micro-tokens", "4096", "--eval-every", "1000",
+             "--eval-batches", "1", "--log-every", "1", "--no-compile"]
+    p, q = f"{TMP}/dyck", f"{TMP}/dyck_copy"
+    run(p, *flags, "--max-steps", "2", common=False)  # steps -4 and -3: stopped inside the phase
+    assert open(f"{p}/ckpt/LATEST").read() == "step_-000002"
+    resume_dir(p, "step_-000002", q)
+    lp = run(p, common=False)  # resumed with its own settings, to the end
+    lq = run(q, *flags, "--max-steps", "4", common=False)  # its copy: steps -2 to 1, through the reset
+    assert lq[-2] == lp[-2], (lp[-2], lq[-2])
+    drift = max(abs(lq[s] - lp[s]) / lp[s] for s in (-1, 0, 1))
+    assert drift < 2e-3, {s: (lp[s], lq[s]) for s in (-2, -1, 0, 1)}
+    recs = [json.loads(line) for line in open(f"{p}/log.jsonl")]
+    events = [(r["event"], r["step"]) for r in recs if "event" in r]
+    assert events == [("start", -4), ("done", -2), ("resume", -2), ("dyck_end", 0), ("decay_mix", 12),
+                      ("done", 16)], events
+    lr = {r["step"]: r["lr"] for r in recs if "lr" in r}
+    assert all(lr[s] == 0.008 * wsd(s + 4 if s < 0 else s, 16, 2, 0.25) for s in range(-4, 16)), lr
+    assert lr[-4] == lr[0] == 0.004 and recs[-1]["tokens_seen"] == 20 * 65536, (lr, recs[-1])
+    with safe_open(f"{q}/ckpt/step_0000002/optim.safetensors", "pt") as f:  # after steps 0 and 1
+        counts = {f.get_tensor(k).item() for k in f.keys() if k.endswith(".step")}
+    assert counts == {2.0}, counts  # 6 if the moments had carried over the reset
+    print(f"ok  procedural pre-pretraining: Dyck steps -4 to -1 (loss {lp[-4]:.3f} -> {lp[-1]:.3f}), at step 0 fresh "
+          f"optimizer moments and the 16-step schedule exactly (text loss {lp[0]:.3f} -> {lp[15]:.3f}); bitwise resume "
+          f"from step -2, through the reset")
+
+
+def width():
+    """--grow-width with --grow-at 0.5 of a 16-step run: steps 0-7 train 8 layers at d 128 (FFN and experts half wide, the
+    final 2 heads of 128), step 8 grows to 12 layers at d 256 and logs it, and the checkpoints hold each model's config.
+    Resumed from the checkpoint at the growth step (which grows again, as the uninterrupted run did) and from step 10
+    (the grown model, its copies' learning rate re-warming), the first step's loss is bitwise the uninterrupted run's,
+    GEMM tuning on: the resumed session loads the run's tuned choices (tunableop.csv) before its first step."""
+    flags = ["--set", "layers=12,d=256,d_ff=704,engram_rows=1009,moe_experts=8", "--mix", "math=1", "--decay-mix", "math=1",
+             "--steps", "16", "--decay-frac", "0.25", "--grow-at", "0.5", "--grow-width", "--save-every", "2", "--keep", "20"]
+    a = f"{TMP}/w"
+    la = run(a, *flags, "--max-steps", "12")
+    events = [(e["event"], e["step"]) for e in map(json.loads, open(f"{a}/log.jsonl")) if "event" in e]
+    assert events == [("start", 0), ("grow", 8), ("done", 12)], events
+    shapes = {k: {f: json.load(open(f"{a}/ckpt/step_{k:07d}/meta.json"))["config"][f]
+                  for f in ("layers", "d", "d_ff", "heads")} for k in (8, 10)}
+    assert shapes == {8: dict(layers=8, d=128, d_ff=352, heads=2), 10: dict(layers=12, d=256, d_ff=704, heads=2)}, shapes
+    assert all(math.isfinite(la[k]) for k in la), la
+    for k in (8, 10):  # the step that grows; inside the re-warm
+        b = f"{TMP}/w{k}"
+        resume_dir(a, f"step_{k:07d}", b)
+        lb = run(b, *flags, "--max-steps", "2")
+        assert lb[k] == la[k], (k, la[k], lb[k])
+    print(f"ok  width growth: 8 layers at d 128 -> 12 at d 256 (heads 2 throughout) at step 8 (loss {la[7]:.3f} -> "
+          f"{la[8]:.3f} across it), bitwise resume at the growth step and inside the re-warm")
 
 
 if __name__ == "__main__":

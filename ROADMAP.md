@@ -4,6 +4,87 @@ Build order for Project Chrysalis. Every item comes from the research in [resear
 
 Legend: ✅ done · ▶ in progress · ☐ next
 
+## Chrysalis 6: every counted lever at once (started 2026-10-05)
+
+The user's go: implement every lever of [research/10x/locked.md](research/10x/locked.md) that the 80× stack counts, at
+Chrysalis 4's geometry and wall-clock on one RTX 5090. Build order: the data path first (its GPU passes are the long
+pole), then the model, optimizer, objectives, schedule and kernels, then a full-stack smoke run, then the run.
+
+**1. Data** (prep/; the GPU box)
+- ✅ Documents: [prep/docs.sh](prep/docs.sh), every source at twice what the run reads, decontaminated against CORE and
+  the suite (MMLU, GSM8K, MATH, HumanEval). Mix: ClimbMix and benchmark-ranked DCLM as the web base; FinePhrase's four
+  structured formats; Ultra-FineWeb Q&A; FinePDFs; math and code up to 25% stable / 30% decay; short worked Q&A
+  (OpenMathInstruct-2, WebInstruct, Nemotron post-training STEM, math and code answers); Nemotron multiple-choice,
+  generative and fact-seeking QA in the decay.
+- ✅ Tokenizer: Scaffold-BPE, right-aligned 3-digit groups, no newlines in punctuation tokens (chrysalis/tok.py).
+- ▶ Selection (its scoring passes run on the box): MiniPLM (Qwen3-0.6B-Base against Chrysalis 4, prep/teacher.py and
+  prep/selection.py) keeps the better half per source. ✅ Benchmark-targeted ranking, evaluation-blind (prep/betr.py:
+  20 benchmarks outside our suite, Qwen3-Embedding labels, fastText over all 3.9M DCLM documents) keeps DCLM's top 15%
+  of bytes.
+- ✅ Packing code (it runs after selection): best-fit rows from a fixed permutation (each document read once),
+  easy-to-hard order early, metadata prefixes (loss-masked, dropped for the last 15%), context-ramp windows at load
+  time.
+- ✅ Teacher targets (prep/teacher.py kd; the pass runs after packing): ~12 sampled tokens per position from
+  post-trained Qwen3-0.6B, mapped onto our tokens at shared byte boundaries, and inside a teacher token by its
+  prefix-consistent tokens: 93.9% of targets covered.
+- ✅ Thinking-augmented math (DeepSeek-R1-Distill-Qwen-1.5B on MiniPLM's kept math, for the token rows only; its run
+  is queued on the box), procedural pre-pretraining (k-Shuffle Dyck, then an optimizer and schedule reset), Memory
+  Grafting tables (prep/graft.py: our top 1M 2–4-grams, 80% hit rate held out; Qwen3-4B-Base states queued).
+
+**2. Model** (chrysalis/model.py; every piece with a PyTorch path for the Mac and a numerics test)
+- ✅ MoE: 128 experts in alternating MoE layers (64 per layer's worth, at equal total and active parameters), routed
+  scale ×2.5, per-expert PolyNorm, MXFP8 experts on Blackwell (the MoE layer 0.91× bf16's time).
+- ✅ Canon convolutions (MoE outputs, attention keys), learned GDN initial state, the KHA value MLP, ExoFormer's
+  Q/K/gate anchors and the value residual into the GDN layers. The attention sink's gradient is now exact (torch's
+  varlen_attn dropped the log-sum-exp's: q and k were ~9.5% off in every run before).
+- ✗ Dropped on measurement: Gated DeltaNet-2 (its best sm_120 kernels run 1.63× GDN's time, +7% step for a 1.05×
+  row) and DCMHA (fused, 2.1–2.7% of a micro-batch for 1.02×). Their work is kept as patches.
+- ✅ Residual and memory: Dual Attention Residuals (fused two-stream kernels, +10% over Block AttnRes's GPU time), the
+  mimetic V–O init, MoME doubled with its rows paired by a contextual embedding, the Engram-lite bigram table (record
+  #360's lean Adam), the Memory Grafting module (Qwen3-4B-Base donor states at blocks 1 and 6, the hashed Engram on
+  misses). The KHA value MLP runs as a fused kernel.
+- ✅ Width growth (hidden 384 → 768 and experts 256 → 512) inside the depth growth (SPARKLING: copies at half fan-in,
+  their optimizer state zeroed, their LR re-warmed to 1.3×): the first 40% runs at 0.47–0.59× the step time.
+- ✅ The `chrysalis6` preset (chrysalis/model.py ARCHS; train.py --arch chrysalis6): every merged lever at
+  rung B.
+
+**3. Optimizer** (chrysalis/optim.py)
+- ✅ Muon's own weight decay (0.35), AttnRes query LR, momentum warmup to 0.98.
+- ✅ Muon-VS, EMA-Nesterov lookahead, the micro-batch meta-gradient, learnable row/column multipliers, the PC layer
+  (off on the routed experts, where it costs more than it gains; 35 ms per optimizer step in all).
+
+**4. Objectives** (K1 in kernels/linear_ce.py)
+- ✅ SimReg, weighted targets (distillation), row weights, MiLe entropy weighting (normalized), prefix-token target,
+  sampled-softmax head (stable phase), FP8 head (decay), the copy-pointer mixture (training, scoring and sampling),
+  LIFT (the teacher's states in training; the model's own, refined once, in scoring and generation). LIFT's
+  adaptation phase is dropped: ~5% of the run's wall-clock for the last quarter of its gain.
+
+**5. Schedule and systems**
+- ✅ Growth at 40%, decay over the last 45%, context ramp, easy-to-hard order, terminal shrinkage averaging (`--tsa`;
+  it replaces the weight EMA, which scored worse than raw at rung A and is deleted). ▶ Procedural pre-pretraining
+  (k-Shuffle Dyck, then an optimizer and schedule reset).
+- ✅ Fitting the stack in 32 GB: 8k-token micro-batches with CUDA graphs (29.6 GB reserved, projected at 128 experts;
+  the full-stack smoke run on the box confirms it), the MoME tables and bigram table on lean per-row Adam, the experts'
+  meta-gradient move kept in their MXFP8 copies, fp16 lookahead, expert recompute, a 16,381-row Engram fallback.
+- ✅ CUDA graphs for the micro-batch (no host sync in a training micro-batch), sampled-softmax candidates in fixed
+  buckets, resume bitwise even on cold kernel caches (one FLA kernel's autotune pinned).
+- ✅ TunableOp tunes after the first optimizer step, per run (zero-initialized weights made its check vacuous).
+
+**6. The run**
+- ▶ The box's GPU queue (/root/queue, one job at a time): the MiniPLM reference pass, a second full-stack smoke run,
+  TPT, the grafting states, cleanup, packing (5,900 steps), the documents' train shards freed, then KD targets.
+- ☐ Launch. 5,900 steps take ~3.8 h of steps at the smoke run's measured speed (232k tok/s before the growth, 84–88k
+  after) plus ~10 min of compiles, evaluations and checkpoints: the Chrysalis 4 rerun's 4.0 h. Scored on the Mac as it
+  trains (eval/follow.py). The mixes are packing's (50-pack.sh): stable and bags code + math 27%, decay 34%.
+  ```
+  rental/launch.sh chrysalis-6 --rung B --arch chrysalis6 --packed --data /root/data --graft /root/data/graft \
+    --steps 5900 --batch-tokens 262144 --micro-tokens 8192 --seq-len 4096 --lr 0.004 --warmup 100 --embed-lr 0.1 \
+    --query-lr 0.0004 --muon-wd 0.35 --momentum 0.98 --momentum-warmup 400 --muon-vs --lookahead 0.99 --meta-step 0.3 \
+    --tst-frac 0.2 --tst-bag 8 --dyck 0.01 --ramp 0.6 --grow-at 0.4 --grow-width --decay-frac 0.45 --meta-until 0.85 \
+    --kd 12 --kd-alpha 0.8 --kd-hard 2.0 --prefix-lambda 0.1 --mile 1.0 --sampled 12288 --fp8-head --tsa \
+    --mix $MIX --bag-mix $BAG_MIX --decay-mix $DECAY_MIX --eval-every 250 --save-every 500 --keep 2
+  ```
+
 ## Path to a trained model (as of 2026-09-30 05:25 UTC)
 
 GPU wall-clock on one RTX 5090. Throughput is measured for rungs A (243k tok/s) and C (89k tok/s); B, D and E are estimates until measured.

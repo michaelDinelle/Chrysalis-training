@@ -3,7 +3,6 @@ and head h, slots a[n, h, t] of the token's table row (a bag of tokens: the mean
 empty); the backward adds each picked slot's gradient g[n, h, t] into gacc[row, a[n, h, t]] (divided by the bag's
 token count first, as autograd divides), one atomic add per value, as Inductor's own scatter for table[rows] does. So
 only the order of the fp32 adds differs from autograd's, as it does between two runs of Inductor's scatter."""
-import torch
 import triton
 import triton.language as tl
 

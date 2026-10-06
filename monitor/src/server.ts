@@ -2,7 +2,7 @@
 // (mimo.xiaomi.com/rl). Runs on the GPU box next to the trainer and only reads files.
 //
 //   bun run src/server.ts [--runs ../runs] [--port 8686] [--host 127.0.0.1] [--price 0.885]
-//   monitor/open.sh PORT USER@HOST     # from the Mac: starts this on the box and tunnels it to localhost:8686
+//   monitor/open.sh PORT USER@HOST     # from the Mac: starts this on the box and tunnels it to the Mac's port 8686
 import { parseArgs } from "node:util";
 import { join } from "node:path";
 import index from "./web/index.html";

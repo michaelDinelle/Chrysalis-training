@@ -2,7 +2,7 @@
 compare directly (prompt templates, few-shot sampling seeds, answer spans, random-baseline centering).
 Runs on the GPU box, or on a Mac (MPS, the model's PyTorch and Metal paths: the same scores within near-ties).
 
-  python eval/core.py runs/a-chrysalis [--ema] [--max-per-task 500]    # a run dir (its latest checkpoint) or a checkpoint dir
+  python eval/core.py runs/a-chrysalis [--max-per-task 500]            # a run dir (its latest checkpoint) or a checkpoint dir
   python eval/core.py runs/a-chrysalis --watch 1000 --max-per-task 500  # next to train.py: every 1000 steps as it trains
 
 Scores of checkpoints inside a run land in RUN/evals.jsonl, which the dashboard (monitor/) charts over training. The
@@ -43,6 +43,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from chrysalis.generate import device  # noqa: E402
 from chrysalis import model as cm  # noqa: E402  (cm.FAST_EVAL, read when scoring)
 from chrysalis.model import Config, Model, MoE, Seq  # noqa: E402
+from chrysalis.tok import load as load_tokenizer  # noqa: E402
 
 DEVICE = device()  # CUDA on the GPU box; on a Mac the model's PyTorch paths on MPS (same scores, slower)
 PEAK = [0]  # a Mac: the most the device held in the current task
@@ -156,7 +157,10 @@ def forward_packed(model, pack, chunk=1024, prefix=None):
     the rows that score something, `chunk` at a time, so the [tokens, vocab] logits never exist at once and the
     evaluation fits on the GPU next to a training run. Off CUDA, the stream is padded to a multiple of 256 tokens
     and the rows to a multiple of `chunk` (a document and rows that are never read): MPS builds its kernels per
-    tensor shape, and fixed shapes let it reuse them from pack to pack."""
+    tensor shape, and fixed shapes let it reuse them from pack to pack. A CPLM model's mixture holds a few [chunk,
+    vocab] tensors at once: 256 rows a time keeps it within load()'s guard."""
+    cplm = getattr(model, "pointer", None) is not None
+    chunk = 256 if cplm else chunk
     tokens, rows, targets, cu, pos, parent = pack.tokens, pack.rows, pack.targets, pack.cu, pack.pos, pack.parent
     if DEVICE.type != "cuda":
         pad, extra = -len(tokens) % 256, -len(rows) % chunk
@@ -167,19 +171,25 @@ def forward_packed(model, pack, chunk=1024, prefix=None):
               cu_cpu=cu, parent=parent if pack.share else None, prefix=prefix)
     head = getattr(model, "logits", None)  # None for the HF wrapper, which returns logits directly
     with torch.autocast(DEVICE.type, dtype=torch.bfloat16):
+        if getattr(model, "lift", None) is not None:  # LIFT scores refined once: its own states (Model.refine)
+            model.refine(idx, seq)
         h = model.trunk(idx, seq) if head else model(idx, seq)
+    # CPLM: the copy-pointer mixture's log-probabilities, which the loss and argmax below take as they take logits
+    mix = model.mixture(h, idx, seq) if cplm else None
     rows, targets = torch.tensor(rows, device=DEVICE), torch.tensor(targets, device=DEVICE)
     losses, hits = [], []
     for a in range(0, len(rows), chunk):
         with torch.autocast(DEVICE.type, dtype=torch.bfloat16):
             logits = head(h[rows[a:a + chunk]]) if head else h[rows[a:a + chunk]]
+        if mix is not None:
+            logits = mix(logits, rows[a:a + chunk])
         t = targets[a:a + chunk]
         losses.append(F.cross_entropy(logits, t, reduction="none"))
         hits.append(logits.argmax(-1) == t)
     n = sum(pack.sizes)
     losses, hits = torch.cat(losses)[:n].cpu().split(pack.sizes), torch.cat(hits)[:n].cpu().split(pack.sizes)
     if DEVICE.type == "mps":  # hand back the pack's heaps: MPS counts cached heaps against load()'s guard, and heaps
-        del h, seq, logits    # that one live tensor pins would otherwise pile up from pack to pack
+        del h, seq, logits, mix  # that one live tensor pins would otherwise pile up from pack to pack
         PEAK[0] = max(PEAK[0], torch.mps.driver_allocated_memory())
         torch.mps.empty_cache()
     return [x.mean().item() for x in losses], [bool(x.all()) for x in hits]
@@ -197,7 +207,10 @@ def prompt_cache(model, toks):
     seq = Seq(cu.int().to(DEVICE), cu.to(DEVICE), torch.tensor(pack.pos + list(range(pad)), device=DEVICE),
               int((cu[1:] - cu[:-1]).max()), cu_cpu=cu, parent=pack.parent + [-1] * bool(pad), capture={"n": len(toks)})
     with torch.autocast(DEVICE.type, dtype=torch.bfloat16):
-        model.trunk(torch.tensor(tokens, device=DEVICE), seq)
+        idx = torch.tensor(tokens, device=DEVICE)
+        if model.lift is not None:  # LIFT: both passes' states (Model.refine)
+            model.refine(idx, seq)
+        model.trunk(idx, seq)
     del seq.capture["n"]
     return seq.capture
 
@@ -487,7 +500,12 @@ def suite(model, tok, bundle, max_len=MAX_LEN, budget=None):
     return dict(bench=bench, tasks=tasks)
 
 
-def load(model, path, ema=False):
+def tokenizer(model):
+    """A checkpoint's own tokenizer: its config stores the path relative to the repo (Chrysalis 6 moved to a new one)."""
+    return load_tokenizer(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), model.c.tokenizer))
+
+
+def load(model, path):
     """A checkpoint's weights, in `model` if it has the checkpoint's architecture, else in a model built from the
     checkpoint's config (a run can change shape mid-way: depth growth). Returns (model, meta)."""
     from safetensors.torch import load_file
@@ -498,7 +516,8 @@ def load(model, path, ema=False):
     # built and loaded on the CPU, so the device only ever holds what scoring reads: the MoE experts' bf16 copies, not
     # their fp32 weights (the scorer shares the GPU with a trainer)
     model = Model(cfg).eval()
-    model.load_state_dict(load_file(os.path.join(path, "ema.safetensors" if ema else "model.safetensors")))
+    model.load_state_dict(load_file(os.path.join(path, "model.safetensors")))
+    model.merge()  # learnable multipliers and the PC layer, into their matrices (before the experts drop their masters)
     for m in model.modules():
         if isinstance(m, MoE):
             m.drop_masters()
@@ -524,7 +543,7 @@ def record(run, meta, scores, per_task, started):
         f.write(json.dumps(rec) + "\n")
 
 
-def watch(run, every, tok, bundle, args):
+def watch(run, every, bundle, args):
     """Scores each checkpoint whose step is a multiple of `every` as the trainer saves it, until the run finishes.
     Shares the GPU with the trainer, so it caps its own memory: measured at 5.3 GiB for the whole process on the
     635M-parameter model's largest packs, leaving the trainer's 22.6 GiB plus 3.6 GiB free on a 32 GB card."""
@@ -555,7 +574,7 @@ def watch(run, every, tok, bundle, args):
                 try:  # the trainer keeps only its last few checkpoints; hard links keep every scored one's weights
                     kept = os.path.join(run, "scored", os.path.basename(path))  # for evaluations added later
                     os.makedirs(kept, exist_ok=True)
-                    for f in ["model.safetensors", "meta.json"] + (["ema.safetensors"] if args.ema else []):
+                    for f in ["model.safetensors", "meta.json"]:
                         src, dst = os.path.join(path, f), os.path.join(kept, f)
                         if os.path.exists(dst) and not os.path.samefile(src, dst):  # a copy from another branch
                             os.remove(dst)
@@ -565,14 +584,15 @@ def watch(run, every, tok, bundle, args):
                     print(f"step {step}: checkpoint gone before it was read ({e})", flush=True)
                     continue
                 try:
-                    model, meta = load(model, kept, args.ema)
+                    model, meta = load(model, kept)
                 except Exception as e:  # anything else is a real failure: say so, and try this step again next poll
                     print(f"step {step}: FAILED to load ({type(e).__name__}: {e}); retrying", flush=True)
                     seen.discard(step)
                     model = None
                     continue
                 print(f"== step {step}", flush=True)
-                record(run, meta, core(model, tok, MAX_LEN, bundle, args.max_per_task, args.budget), args.max_per_task, started)
+                record(run, meta, core(model, tokenizer(model), MAX_LEN, bundle, args.max_per_task, args.budget),
+                       args.max_per_task, started)
             finally:
                 os.remove(marker)
         if done:
@@ -583,7 +603,6 @@ def watch(run, every, tok, bundle, args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("ckpt", help="run dir, checkpoint dir, or hf:NAME (e.g. hf:openai-community/gpt2) to validate the harness")
-    ap.add_argument("--ema", action="store_true", help="score the decay-phase EMA weights")
     ap.add_argument("--max-per-task", type=int, default=-1, help="fast proxy: first N examples per task")
     ap.add_argument("--budget", type=int, default=16384, help="tokens per packed forward pass")
     ap.add_argument("--tasks", default="", help="comma-separated task labels to run (default: all 22)")
@@ -598,9 +617,8 @@ def main():
         urllib.request.urlretrieve(BUNDLE_URL, zpath)
         with zipfile.ZipFile(zpath) as z:
             z.extractall(args.data)
-    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     if args.watch:
-        return watch(args.ckpt, args.watch, Tokenizer.from_file(f"{repo}/tokenizer/tokenizer.json"), bundle, args)
+        return watch(args.ckpt, args.watch, bundle, args)
     run = None
     if args.ckpt.startswith("hf:"):
         from tokenizers.processors import TemplateProcessing
@@ -614,8 +632,8 @@ def main():
         path = args.ckpt
         if os.path.exists(os.path.join(path, "ckpt", "LATEST")):
             path = os.path.join(path, "ckpt", open(os.path.join(path, "ckpt", "LATEST")).read().strip())
-        model, meta = load(None, path, args.ema)
-        tok, max_len, out_dir = Tokenizer.from_file(f"{repo}/tokenizer/tokenizer.json"), MAX_LEN, path
+        model, meta = load(None, path)
+        tok, max_len, out_dir = tokenizer(model), MAX_LEN, path
         parent = os.path.dirname(os.path.abspath(path))
         run = os.path.dirname(parent) if os.path.basename(parent) in ("ckpt", "scored") else None
 
@@ -623,10 +641,9 @@ def main():
     scores = core(model, tok, max_len, bundle, args.max_per_task, args.budget, only)
     if only:  # a subset of the tasks isn't CORE: printed only
         return
-    out = os.path.join(out_dir, f"core{'_ema' if args.ema else ''}"
-                       f"{'' if args.max_per_task < 0 else f'_{args.max_per_task}'}.json")
+    out = os.path.join(out_dir, f"core{'' if args.max_per_task < 0 else f'_{args.max_per_task}'}.json")
     json.dump(scores, open(out, "w"), indent=1)
-    if run and not args.ema:
+    if run:
         record(run, meta, scores, args.max_per_task, started)
 
 

@@ -11,10 +11,10 @@ import time
 from dataclasses import dataclass, field
 
 import torch
+import torch.nn.functional as F
 from safetensors.torch import load_file
-from tokenizers import Tokenizer
 
-from chrysalis.model import Cache, Config, Model
+from chrysalis.model import Cache, Config, Model, Seq
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -24,14 +24,16 @@ def device():
 
 
 def load(path, dev=None):
-    """(model, meta) from a checkpoint directory (meta.json + model.safetensors), ready to generate. The linear layers'
-    weights are stored in bf16: they only ever enter bf16 matmuls under autocast, so the outputs are the same as with
-    the fp32 masters, without casting every weight at every step. Everything else stays fp32."""
+    """(model, meta) from a checkpoint directory (meta.json + model.safetensors), ready to generate. Learnable
+    multipliers and the PC layer merge into their matrices (Model.merge). The linear layers' weights are stored in bf16:
+    they only ever enter bf16 matmuls under autocast, so the outputs are the same as with the fp32 masters, without
+    casting every weight at every step. Everything else stays fp32."""
     meta = json.load(open(os.path.join(path, "meta.json")))
     cfg = {k: tuple(v) if isinstance(v, list) else v for k, v in meta["config"].items()}
     cfg["tokenizer"] = os.path.join(ROOT, cfg["tokenizer"])  # the checkpoint stores it relative to the repo
     model = Model(Config(**cfg))
     model.load_state_dict(load_file(os.path.join(path, "model.safetensors")))
+    model.merge()
     for m in model.modules():
         if isinstance(m, torch.nn.Linear):
             m.weight.data = m.weight.data.to(torch.bfloat16)
@@ -55,15 +57,28 @@ def compiled(model):
     return model._compiled
 
 
-def prefill(chunk, ids, cache):
+def prefill(chunk, ids, cache, model=None):
     """The prompt in fixed-size chunks: 256 tokens while more than 128 remain, then 64 (one shape per size, so each is
-    compiled once), the last one padded. Returns the logits after the prompt's last token."""
-    s, dev = 0, ids.device
+    compiled once), the last one padded. Returns the logits after the prompt's last token. A LIFT model prefills as it
+    scores, refined once (Model.refine): a first pass over the whole prompt gives each row's prediction, which the
+    chunks read; decoding then feeds each step's own (Cache.lift), from these logits on."""
+    s, dev, preds = 0, ids.device, None
+    if model is not None and model.lift is not None:
+        cu = torch.tensor([0, len(ids)], device=dev)
+        seq = Seq(cu.int(), cu, torch.arange(len(ids), device=dev), len(ids), cu_cpu=cu.cpu())
+        model.refine(ids, seq)
+        preds, cache.lift = seq.lift, tuple(t.new_zeros(1, t.shape[1]) for t in seq.lift)
     while s < len(ids):
         C = 256 if len(ids) - s > 128 else 64
         n = min(C, len(ids) - s)
         x = torch.cat([ids[s:s + n], ids.new_zeros(C - n)])
-        logits = chunk(x, torch.arange(cache.pos, cache.pos + C, device=dev), torch.tensor([n], device=dev), cache)
+        lift = None
+        if preds is not None:  # the first pass's, also across chunks (a chunk leaves its own last prediction)
+            for a, t in zip(cache.lift, preds):
+                a.copy_(t[s - 1:s] if s else torch.zeros_like(a))
+            lift = tuple(F.pad(t[s:s + n], (0, 0, 0, C - n)) for t in preds)
+        pos = torch.arange(cache.pos, cache.pos + C, device=dev)
+        logits = chunk(x, pos, torch.tensor([n], device=dev), cache, lift)
         cache.pos, s = cache.pos + n, s + n
     return logits[-1]
 
@@ -78,8 +93,12 @@ def warm(model, tok=None):
             pass
 
 
-def tokenizer():
-    return Tokenizer.from_file(os.path.join(ROOT, "tokenizer/tokenizer.json"))  # adds <|bos|> in front, as in training
+def tokenizer(path=None):
+    """A checkpoint's tokenizer (its config's path, e.g. model.c.tokenizer), by default Chrysalis 1-4's; it adds
+    <|bos|> in front, as in training."""
+    from chrysalis.tok import load
+
+    return load(path or os.path.join(ROOT, "tokenizer/tokenizer.json"))
 
 
 @dataclass
@@ -254,7 +273,7 @@ def generate(model, tok, prompt, s: Sampling):
     state = (params(s, V, dev), torch.zeros(V, device=dev), ctx, torch.tensor(len(ids), device=dev), breakers(tok, dev))
     bos, reader = tok.token_to_id("<|bos|>"), Reader(dev)
     with torch.no_grad(), torch.autocast(dev.type, dtype=torch.bfloat16):
-        logits = prefill(chunk, ctx[:len(ids)], cache).float()
+        logits = prefill(chunk, ctx[:len(ids)], cache, model).float()
         r, t, at = first(logits, *state, torch.rand(V, generator=rng, device=dev))
         reader.put(r)
         for i in range(s.max_tokens):
