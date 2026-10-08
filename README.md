@@ -24,3 +24,11 @@ There is one model. The code at the last commit is the champion, and `champion.j
 ```bash
 ./box.sh root@HOST PORT
 ```
+
+## Playground
+
+```bash
+bun run playground/src/server.ts
+```
+
+It opens at http://localhost:8688 and serves every checkpoint in `runs/` with `serve.py` on Metal.
