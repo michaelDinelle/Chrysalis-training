@@ -1,8 +1,3 @@
-"""K8: the gradient of MoME's memory read added straight into the table's .grad (Triton). The read picks, per token n
-and head h, slots a[n, h, t] of the token's table row (a bag of tokens: the mean of its tokens' rows, idx [N, s], -1
-empty); the backward adds each picked slot's gradient g[n, h, t] into gacc[row, a[n, h, t]] (divided by the bag's
-token count first, as autograd divides), one atomic add per value, as Inductor's own scatter for table[rows] does. So
-only the order of the fp32 adds differs from autograd's, as it does between two runs of Inductor's scatter."""
 import triton
 import triton.language as tl
 
@@ -19,7 +14,7 @@ def _add_rows_kernel(G, IDX, SLOT, GACC, NROWS, NSLOT, HD, P: tl.constexpr, S: t
         for s in tl.static_range(S):
             count += tl.where(tl.load(IDX + n * S + s) >= 0, 1.0, 0.0)
         count = tl.maximum(count, 1.0)
-    for p in tl.static_range(P):  # each picked (head, slot) of this token
+    for p in tl.static_range(P):
         g = tl.load(G + (n * P + p) * HD + cols, mask=m, other=0.0)
         if BAG:
             g = g / count
@@ -31,8 +26,6 @@ def _add_rows_kernel(G, IDX, SLOT, GACC, NROWS, NSLOT, HD, P: tl.constexpr, S: t
 
 
 def add_rows(gacc, idx, slot, g):
-    """gacc [rows, slots, hd] += the picked slots' gradients g [N, ..., hd] at slot ids slot [N, ...] of row idx % rows
-    (idx [N]), or spread over a bag's rows as the mean's gradient (idx [N, s], -1 empty)."""
     rows, nslot, hd = gacc.shape
     s = idx.shape[1] if idx.dim() == 2 else 1
     p = slot[0].numel()

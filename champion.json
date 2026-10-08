@@ -1,0 +1,53 @@
+{
+ "wall_clock_min": 122.04,
+ "scores": {
+  "1000": {
+   "CORE": 0.09992405417255111,
+   "CORE answer loss": 3.8630681185440285,
+   "MMLU": 0.259,
+   "MMLU bits per byte": 1.306201350687672,
+   "GSM8K bits per byte": 1.3273730530974615,
+   "MATH bits per byte": 0.9987384841274909,
+   "HumanEval bits per byte": 0.7316231677697816,
+   "Long recall+ICL 32K": 0.06999999999999999
+  },
+  "2000": {
+   "CORE": 0.13415913392907766,
+   "CORE answer loss": 3.3469992676156903,
+   "MMLU": 0.269,
+   "MMLU bits per byte": 1.1665961007438097,
+   "GSM8K bits per byte": 1.0954663750007776,
+   "MATH bits per byte": 0.8343934561329621,
+   "HumanEval bits per byte": 0.5485098807766002,
+   "Long recall+ICL 32K": 0.10958333333333332
+  },
+  "3000": {
+   "CORE": 0.1535141274204348,
+   "CORE answer loss": 2.967690544135731,
+   "MMLU": 0.275,
+   "MMLU bits per byte": 1.0870964450550331,
+   "GSM8K bits per byte": 0.8996701228972975,
+   "MATH bits per byte": 0.674264138596657,
+   "HumanEval bits per byte": 0.44180154703277064,
+   "Long recall+ICL 32K": 0.13083333333333333
+  },
+  "4000": {
+   "CORE": 0.16539723397066963,
+   "CORE answer loss": 2.793182507034677,
+   "MMLU": 0.268,
+   "MMLU bits per byte": 1.1152984374759625,
+   "GSM8K bits per byte": 0.8525979740882482,
+   "MATH bits per byte": 0.6174797641981862,
+   "HumanEval bits per byte": 0.4035969034095729,
+   "Long recall+ICL 32K": 0.1729166666666667
+  }
+ },
+ "final": {
+  "CORE": 0.16539723397066963,
+  "MMLU bits per byte": 1.1152984374759625,
+  "GSM8K bits per byte": 0.8525979740882482,
+  "MATH bits per byte": 0.6174797641981862,
+  "HumanEval bits per byte": 0.4035969034095729,
+  "Long recall+ICL 32K": 0.1729166666666667
+ }
+}

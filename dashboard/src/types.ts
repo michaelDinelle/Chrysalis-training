@@ -1,0 +1,114 @@
+export type Status = "running" | "done" | "stopped";
+export type Level = "info" | "note" | "warn" | "alert";
+
+export interface TrainPoint {
+  step: number;
+  t: number | null;
+  tokens: number | null;
+  loss: number | null;
+  lr: number | null;
+  gnorm: number | null;
+  tokS: number | null;
+  mfu: number | null;
+  mem: number | null;
+  moe: number | null;
+}
+
+export type ValPoint = { step: number; t: number | null; tokens: number } & Record<string, number | null>;
+
+export interface EvalPoint {
+  step: number;
+  tokens: number;
+  t: number | null;
+  bench: Record<string, number | null>;
+}
+
+export interface Source {
+  key: string;
+  name: string;
+  category: string;
+  stable: number;
+  decay: number;
+  pool: number | null;
+  drawn: number;
+  epochs: number | null;
+  val: number | null;
+}
+
+export interface Schedule {
+  steps: number;
+  batch: number;
+  bag: number;
+  bagEnd: number;
+  decayStart: number;
+  growStep: number | null;
+  layers: number;
+  grownLayers: number;
+  fpt: number;
+  fptGrown: number;
+}
+
+export type Pt = { step: number; tokens: number | null; t: number | null };
+
+export const bagAt = (s: Schedule, step: number) => (step < s.bagEnd ? s.bag : 1);
+export const tokensRead = (s: Schedule, from: number, to: number) =>
+  (Math.max(0, to - from) + (s.bag - 1) * Math.max(0, Math.min(to, s.bagEnd) - from)) * s.batch;
+export const flopsRead = (s: Schedule, from: number, to: number) => (Math.max(0, to - from) * s.fpt +
+  (s.growStep == null ? 0 : Math.max(0, to - Math.max(from, s.growStep)) * (s.fptGrown - s.fpt))) * s.batch;
+export const bagLabel = (s: Schedule) => `bag phase · bags of ${s.bag}`;
+
+export interface Run {
+  name: string;
+  title: string;
+  status: Status;
+  step: number;
+  steps: number;
+  tokens: number;
+  target: number;
+  tokS: number;
+  eta: number | null;
+  started: number | null;
+  last: number;
+  gpuHours: number;
+  cost: number;
+  params: number | null;
+  active: number | null;
+  train: TrainPoint[];
+  val: ValPoint[];
+  evals: EvalPoint[];
+  evaluating: { step: number; started: number } | null;
+  schedule: Schedule;
+  bagPhase: { from: Pt; to: Pt } | null;
+  sources: Source[];
+  config: Record<string, any>;
+  args: Record<string, any>;
+}
+
+export interface GpuSample {
+  time: number;
+  power: number | null;
+  powerLimit: number | null;
+  smClock: number | null;
+  smClockMax: number | null;
+  temp: number | null;
+  util: number | null;
+  memUsed: number | null;
+  memTotal: number | null;
+  powerCapped: boolean;
+}
+
+export interface Notice {
+  time: number;
+  level: Level;
+  text: string;
+  run: string;
+}
+
+export interface State {
+  now: number;
+  gpu: string;
+  price: number;
+  runs: Run[];
+  notices: Notice[];
+  telemetry: GpuSample[];
+}
