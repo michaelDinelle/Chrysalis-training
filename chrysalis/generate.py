@@ -44,7 +44,7 @@ class Engine:
         self.model, self.dev, self.D = model, dev, D
         self.F = next((b.mlp.up.weight.shape[0] for b in model.blocks if isinstance(b.mlp, MLP)), D)
         self.EH = next((b.mlp.hid for b in model.blocks if isinstance(b.mlp, MoE)), D)
-        self.lib = metal.decode_lib(D, self.F, self.EH, L + 1, VOCAB, -(-(VOCAB + 256) // 32))
+        self.lib = metal.decode_lib(D, self.F, self.EH, L + 1, VOCAB, -(-(VOCAB + 256) // 32), HEADS, KV_HEADS)
         self.embed, self.bigram = model.embed.weight.float().contiguous(), model.bigram.table
         self.lam, self.rows = float(model.bigram.lam), model.bigram.table.shape[0]
         self.blocks = []
@@ -83,7 +83,7 @@ class Engine:
         self.st = list(z(L, 8, dtype=f))
         self.P = z(max(k["win"].shape[0] for k in self.blocks))
         self.hid, self.eh, self.qo = z(max(self.F, 128 + self.EH)), z(3 * self.EH), z(HEADS * HEAD_DIM)
-        self.hs, self.apart, self.logits = self.hid[128:], z(MAX_LEN // 256 * 6 * 132, dtype=f), z(VOCAB + 256, dtype=f)
+        self.hs, self.apart, self.logits = self.hid[128:], z(MAX_LEN // 256 * HEADS * 132, dtype=f), z(VOCAB + 256, dtype=f)
         self.pcopy, self.asink, self.drym = z(VOCAB, dtype=f), z(1, dtype=f), z(VOCAB, dtype=torch.int32)
         self.cnt, self.zp, self.ab = z(4, dtype=torch.int32), z(-(-(VOCAB + 256) // 32), dtype=f), z(D // 8, dtype=f)
         self.xs, self.fs, self.spart = z(VOCAB, dtype=f), z(VOCAB, dtype=f), z(64 * 20, dtype=f)

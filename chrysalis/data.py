@@ -36,8 +36,8 @@ FLA_CHUNKS = _fla_chunk_cache()
 
 class Rows:
     def __init__(self, root, phases, seq_len, rows, seed=0, bag=8, window=None, kd=0, sampled=None, prefix=None,
-                 vocab=65536, copy=None, long=None):
-        self.phases, self.window, self.kd, self.long = phases, window, kd, long
+                 vocab=65536, copy=None):
+        self.phases, self.window, self.kd = phases, window, kd
         self.sampled, self.prefix, self.vocab, self.copy = sampled, prefix, vocab, copy
         self.names = list(dict.fromkeys(n for _, _, w in phases for n in w))
         self.seq_len, self.rows, self.bag = seq_len, rows, bag
@@ -51,11 +51,6 @@ class Rows:
                 if kd and ph != "bag" and os.path.exists(f"{root}/{n}/{ph}.kd.bin"):
                     self.kd_files[n, ph] = np.memmap(f"{root}/{n}/{ph}.kd.bin", dtype=np.uint8, mode="r").reshape(
                         -1, width, 3 * kd)
-        if long:
-            self.long_len, self.long_slots = long["len"], long["slots"]
-            for n in long["mix"]:
-                self.files[n, "long"] = np.memmap(f"{root}/{n}/long.bin", dtype=np.uint16, mode="r").reshape(
-                    -1, self.long_len + 1)
 
     def phase(self, b):
         return next((ph, w) for start, ph, w in reversed(self.phases) if b >= start)
@@ -77,19 +72,6 @@ class Rows:
         blank = np.zeros_like(next(k for k in kd if k is not None))
         return np.stack(rows), np.stack([blank if k is None else k for k in kd]), ph
 
-    def long_batch(self):
-        w = self.long["mix"]
-        names = list(w)
-        p = np.array([w[n] for n in names], dtype=np.float64)
-        n = names[self.rng.choice(len(names), p=p / p.sum())]
-        i = self.cursor.get((n, "long"), 0)
-        self.cursor[n, "long"] = i + 1
-        row = np.asarray(self.files[n, "long"][i], dtype=np.int64)
-        b = self.count
-        self.count += self.long_slots
-        x, y = row[:-1], np.where(row == PAD, -1, row)[1:]
-        return self.finish(x, y, np.flatnonzero(x == BOS), None, b, self.long_len)
-
     def bagged(self, rows, s):
         b = rows.reshape(rows.shape[0], self.seq_len + 1, s)
         bos = b == BOS
@@ -102,8 +84,6 @@ class Rows:
         return x, y, has[:, :-1].reshape(-1)
 
     def cpu_batch(self):
-        if self.long and self.long["at"](self.count):
-            return self.long_batch()
         rows, kd, ph = self.sample_rows()
         bag = self.bag if ph == "bag" else 1
         meta = (np.cumsum(rows == META_OPEN, 1) - np.cumsum(rows == META_CLOSE, 1) > 0) | (rows == META_CLOSE)

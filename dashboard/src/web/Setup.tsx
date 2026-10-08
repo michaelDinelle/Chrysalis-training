@@ -82,9 +82,10 @@ export function HowItWorks({ price }: { price: number }) {
           5 seconds, and never writes to a run.</li>
         <li>Runs: <code>runs/champion</code>, the code at the last commit, and <code>runs/challenger</code>, the working tree
           being trained.</li>
-        <li>Benchmarks: CORE, the DCLM paper's 22 tasks scored the way nanochat scores them; MMLU, GSM8K, MATH and HumanEval;
-          long recall and many-shot ICL at 32K tokens. Each 1,000-step checkpoint is scored on the Mac with Metal, never on
-          the training GPU. Reference lines: GPT-2 as measured, GPT-3 as estimated, both from nanochat.</li>
+        <li>Benchmarks: CORE, the DCLM paper's 22 tasks scored the way nanochat scores them, and the loss on their correct
+          answers; bits per byte on MMLU, GSM8K, MATH and HumanEval answers and on held-out rows of every training source.
+          The checkpoint at each quarter of the run is scored on the Mac with Metal, never on the training GPU. Reference
+          lines: GPT-2 as measured, GPT-3 as estimated, both from nanochat.</li>
         <li>Notices: trainer events, benchmark results, loss spikes (above the median + 6 MADs of the previous 20 windows),
           slowdowns (two or more windows under 80% of the rate before), and notes written to
           <code>runs/&lt;run&gt;/notices.jsonl</code>.</li>

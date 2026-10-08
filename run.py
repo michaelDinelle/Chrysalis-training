@@ -11,16 +11,14 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 RUNS = os.path.join(ROOT, "runs")
 CHAMPION, CHALLENGER, RECORD = os.path.join(RUNS, "champion"), os.path.join(RUNS, "challenger"), "champion.json"
 CODE = ("chrysalis", "kernels", "tokenizer", "train.py")
-CHECKPOINTS = (1000, 2000, 3000, 4000)
-NUMBERS = ("CORE", "MMLU bits per byte", "GSM8K bits per byte", "MATH bits per byte", "HumanEval bits per byte",
-           "Long recall+ICL 32K")
-HIGHER = ("CORE", "Long recall+ICL 32K")
-BOX_FREE_GB, MAC_FREE_GB, RETRIES = 17, 25, 10
+CHECKPOINTS = (190, 380, 570, 760)
+NUMBERS = ("CORE answer loss", "MMLU bits per byte", "GSM8K bits per byte", "MATH bits per byte",
+           "HumanEval bits per byte", "Validation bits per byte")
+BOX_FREE_GB, MAC_FREE_GB, RETRIES = 8, 10, 10
 
 
 def wins(new, old):
-    better = lambda k: new["final"][k] > old["final"][k] if k in HIGHER else new["final"][k] < old["final"][k]
-    return all(better(k) for k in NUMBERS) and new["wall_clock_min"] < old["wall_clock_min"]
+    return all(new["final"][k] < old["final"][k] for k in NUMBERS) and new["wall_clock_min"] < old["wall_clock_min"]
 
 
 def table(new, old):
@@ -101,13 +99,13 @@ def constants(path):
 
 def settings(box):
     m, t, o = constants("chrysalis/model.py"), constants("train.py"), constants("chrysalis/optim.py")
-    (d, layers, d_ff), grown_d = m["NARROW"], m["WIDE"][0]
+    d, layers, d_ff = m["CONFIG"]
     mix = lambda x: ",".join(f"{k}={v}" for k, v in x.items())
     pools = {}
     for line in box.ssh("cd chrysalis/data/train && find -L . -name '*.bin' ! -name '*.kd.bin' ! -name val.bin -printf '%h %s\\n'").splitlines():
         name, size = line.split()
         pools[name[2:]] = pools.get(name[2:], 0) + int(size) // 2
-    return dict(config=dict(d=d, grown_d=grown_d, layers=layers, d_ff=d_ff, vocab=m["VOCAB"], heads=m["HEADS"], head_dim=m["HEAD_DIM"], kv_heads=m["KV_HEADS"],
+    return dict(config=dict(d=d, layers=layers, d_ff=d_ff, vocab=m["VOCAB"], heads=m["HEADS"], head_dim=m["HEAD_DIM"], kv_heads=m["KV_HEADS"],
                             attn_every=m["ATTN_EVERY"], rope_frac=m["ROPE_FRAC"], attn_gate=True, sink=True, gated_norm=True,
                             softcap=m["SOFTCAP"], moe_experts=m["EXPERTS"], moe_topk=m["TOPK"], moe_shared=1, moe_every=2,
                             mome_rows=m["MOME_ROWS"], mome_slots=m["MOME_SLOTS"], residual="dar"),
@@ -121,8 +119,7 @@ def launch(box):
         src = os.path.join(ROOT, d)
         slash = "/" if os.path.isdir(src) else ""
         box.rsync("--delete", "--exclude", "__pycache__", src + slash, f"{box.host}:chrysalis/{d}{slash}")
-    box.ssh("rm -rf /tmp/torchinductor_$(id -un) ~/.triton/cache && cd chrysalis && "
-            "(setsid nohup .venv/bin/python train.py > train.out 2>&1 < /dev/null &)")
+    box.ssh("cd chrysalis && (setsid nohup .venv/bin/python train.py > train.out 2>&1 < /dev/null &)")
 
 
 def log_records():

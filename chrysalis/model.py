@@ -1,11 +1,9 @@
 import math
-import re
 from dataclasses import dataclass, field
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import torch.utils.checkpoint
 
 from kernels.reference import copy_mix
 from kernels import fp8, metal
@@ -64,7 +62,7 @@ def fast_mps(x):
             and torch.get_autocast_dtype("mps") == torch.bfloat16 and not torch.compiler.is_compiling())
 
 
-VOCAB, HEADS, HEAD_DIM, KV_HEADS, ATTN_EVERY = 65536, 6, 128, 2, 4
+VOCAB, HEADS, HEAD_DIM, KV_HEADS, ATTN_EVERY = 65536, 4, 128, 2, 4
 ROPE_FRAC, ROPE_THETA, SOFTCAP = 0.5, 100_000.0, 10.0
 EXPERTS, TOPK, MOE_SCALE, COPY_ID = 128, 3, 2.5, 1
 MOME_ROWS, MOME_SLOTS, MOME_GROUP = 32768, 24, 2
@@ -78,7 +76,7 @@ class Config:
     d_ff: int
 
 
-WIDE, NARROW = Config(768, 12, 2048), Config(384, 8, 1024)
+CONFIG = Config(256, 8, 640)
 
 
 def saved_config(c):
@@ -97,7 +95,6 @@ class Seq:
     capture: dict | None = None
     plans: dict = field(default_factory=dict, repr=False)
     chunks: torch.Tensor | None = None
-    recompute: bool = False
 
 
 def _segments(seq):
@@ -1140,8 +1137,6 @@ class Model(nn.Module):
         else:
             x = self.embed(idx)
         x = x + self.bigram(idx, seq)
-        ck = seq.recompute and self.training and torch.is_grad_enabled()
-        run = (lambda b, *a: torch.utils.checkpoint.checkpoint(b, *a, use_reentrant=False)) if ck else (lambda b, *a: b(*a))
         dt = torch.bfloat16
         dev = x.device.type
         act = torch.get_autocast_dtype(dev) if torch.is_autocast_enabled(dev) else x.dtype
@@ -1159,7 +1154,7 @@ class Model(nn.Module):
         for i, b in enumerate(self.blocks):
             d = self._blocks[i].dar1
             x, beta, o, lse, sources = dar_layer(sources, qs[i], d.w, d.bias, d.scale, act)
-            x = run(b, x, seq, idx, (beta, o, lse, qs[i][1], dt))
+            x = b(x, seq, idx, (beta, o, lse, qs[i][1], dt))
             sources = add(sources, x)
         o, lse, _ = dar_attn(sources, qs[-1])
         h = self.tail(o)
@@ -1204,60 +1199,6 @@ def matmul_params(model, blocks_only=False):
 def flops_per_token(model, seq_len):
     n_full = sum(isinstance(b.mix, Attention) for b in model.blocks)
     return 6 * matmul_params(model) + 6 * n_full * HEADS * HEAD_DIM * seq_len
-
-
-WIDEN_ROWS = ("embed.weight", "bigram.table", "canon.w")
-
-
-def width_axes(name, old, new, c):
-    axes = [a for a in range(len(new)) if new[a] != old[a]]
-    assert len(new) == len(old) and all(new[a] == 2 * old[a] for a in axes), (name, old, new)
-    mult = re.fullmatch(r"(.*)\.mult(_gu|_down)?\.([rcuv])", name)
-    out = []
-    for a in axes:
-        if mult:
-            mat = mult[1] + (f".w{mult[2]}" if mult[2] else ".qk" if mult[1].endswith("pointer") else ".weight")
-            at, fan_in = -2 if mult[3] in "ru" else -1, False
-        else:
-            mat, at = name, a - len(new)
-            fan_in = (name.endswith((".query", ".keep_w")) if len(new) == 1
-                      else at == -1 and not name.endswith(WIDEN_ROWS))
-        blocks = 2 if at == -1 and mat.endswith((".dar1.w", ".dar2.w", ".keep_w")) else 1
-        out.append((a, blocks, fan_in))
-    return out
-
-
-def widen(name, t, shape, c, fresh=False):
-    axes = width_axes(name, t.shape, shape, c)
-    for a, b, fan_in in axes:
-        s = list(t.shape)
-        h = t.reshape(s[:a] + [b, 1, s[a] // b] + s[a + 1:])
-        h = h / 2 if fan_in and not fresh else h
-        t = torch.cat([h, torch.zeros_like(h) if fresh else h], a + 1).reshape(s[:a] + [2 * s[a]] + s[a + 1:])
-    if axes and not fresh and re.search(r"\.mult\.[uv]$", name):
-        t = t * 2**-0.5
-    return t
-
-
-def widen_state(state, name, old, new, c):
-    return {k: (widen(name, v, new, c, fresh=True) if v.shape == old != new else v.clone()) if torch.is_tensor(v) else v
-            for k, v in state.items()}
-
-
-def widened_views(t, axes):
-    shape, at = [], {}
-    for i, n in enumerate(t.shape):
-        b = dict(axes).get(i)
-        at[i] = len(shape) + (b is not None and b > 1)
-        shape += [n] if b is None else [2, n // 2] if b == 1 else [b, 2, n // (2 * b)]
-    v, out = t.view(shape), []
-    for a, _ in axes:
-        idx = [slice(None)] * len(shape)
-        for i, _ in axes:
-            if i <= a:
-                idx[at[i]] = int(i == a)
-        out.append(v[tuple(idx)])
-    return out
 
 
 FP8_MIN_ELEMS = 512 * 1024

@@ -8,9 +8,9 @@ import random
 import sys
 import threading
 import urllib.request
-import uuid
 import zipfile
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 import yaml
@@ -20,16 +20,12 @@ from chrysalis.model import TOKENIZER, Model, MoE, Seq, saved_config
 from chrysalis.tok import load as load_tokenizer
 
 DEVICE = torch.device("mps")
-BUNDLE, LONG = "data/eval_bundle", "data/long_eval"
+BUNDLE, TRAIN = "data/eval_bundle", "data/train"
 BUNDLE_URL = "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip"
-MAX_LEN, BUDGET, LONG_LEN = 4096, 16384, 32768
+MAX_LEN, BUDGET, SEQ = 4096, 16384, 2048
 CORE_N = dict(squad=100, coqa=100, arc_easy=150, lambada_openai=150, bigbench_qa_wikidata=150, bigbench_operators=150,
               piqa=250, openbook_qa=300, hellaswag=300, hellaswag_zeroshot=300, boolq=300, commonsense_qa=300,
               bigbench_language_identification=200)
-WORDS = ("amber brave calm dusty eager fancy gentle hollow icy jolly keen lucky misty noble proud quiet rapid silky "
-         "tidy vivid witty zesty bold crisp faint grand apple badger cedar dragon ember falcon garden harbor island "
-         "jaguar kettle lantern meadow needle orchid parrot quarry river saddle tiger valley walrus zebra anchor basket "
-         "comet desert engine").split()
 MC = """
 {%- for example in fewshot_examples -%}
 {{ example.query }}{{ continuation_delimiter }}{{ example.choices[example.gold] }}
@@ -248,139 +244,6 @@ def _bpb(model, tok, pairs):
     return nats / math.log(2) / sum(u[2] for u in units)
 
 
-@torch.no_grad()
-def _spans(model, ids, spans):
-    pack = Pack(False)
-    pack.doc(list(ids), 0, -1)
-    for s, e in spans:
-        pack.rows += range(s - 1, e - 1)
-        pack.targets += ids[s:e]
-        pack.sizes.append(e - s)
-    return forward_packed(model, pack)
-
-
-def _assemble(tok, parts):
-    text, marks = "", []
-    for piece, scored in parts:
-        if scored:
-            marks.append((len(text), len(text) + len(piece)))
-        text += piece
-    enc = tok.encode(text)
-    starts = [a for a, _ in enc.offsets]
-    at = lambda c: next((i for i in range(1, len(starts)) if starts[i] >= c), len(starts))
-    return enc.ids, [(at(a), at(b)) for a, b in marks]
-
-
-def _fill(paras, rng, budget, inserts):
-    chosen, used = [], 0
-    for i in rng.sample(range(len(paras)), len(paras)):
-        if used + paras[i][1] > budget:
-            break
-        chosen.append(paras[i][0])
-        used += paras[i][1]
-    for s in inserts:
-        chosen.insert(rng.randint(0, len(chosen)), s)
-    return "\n".join(chosen)
-
-
-def _fit(tok, build, length):
-    budget = length
-    while True:
-        ids, spans = _assemble(tok, build(budget))
-        if len(ids) <= length:
-            return ids, spans
-        budget -= len(ids) - length + 64
-
-
-def _recall_items(tok, paras, task, rng, haystacks=8, queries=5):
-    out = []
-    for _ in range(haystacks):
-        seed = rng.getrandbits(64)
-
-        def build(budget):
-            r = random.Random(seed)
-            keys = r.sample([f"{a}-{b}" for a in WORDS for b in WORDS if a != b], 24)
-            number = lambda: str(r.randint(1000000, 9999999))
-            uid = lambda: str(uuid.UUID(int=r.getrandbits(128), version=4))
-            if task == "json_kv":
-                pairs, size = [], 0
-                while size < budget - 64 * queries - 64:
-                    k, v = uid(), uid()
-                    pairs.append((k, v))
-                    size += len(tok.encode(f'"{k}": "{v}", ').ids) - 1
-                parts = [("Extract the value corresponding to the specified key in the JSON object below.\n\n"
-                          + json.dumps(dict(pairs)) + "\n", False)]
-                for k, v in r.sample(pairs, queries):
-                    parts += [(f'\nKey: "{k}"\nCorresponding value:', False), (f" {v}", True), ("\n", False)]
-                return parts
-            kind = "uuid" if task == "mk_uuid" else "number"
-            values = {k: [number() for _ in range(4)] if task == "mv" and i < queries else
-                      [uid() if kind == "uuid" else number()] for i, k in enumerate(keys)}
-            needles = [f"One of the special magic {kind}s for {k} is: {v}." for k in keys for v in values[k]]
-            r.shuffle(needles)
-            hay = _fill(paras, r, budget - 80 * queries - (36 if kind == "uuid" else 20) * len(needles), needles)
-            parts = [(f"Some special magic {kind}s are hidden within the following text. Make sure to memorize it. "
-                      f"I will quiz you about the {kind}s afterwards.\n{hay}\n", False)]
-            for k in keys[:queries]:
-                vs = sorted(values[k], key=hay.index)
-                if task == "mv":
-                    parts += [(f"\nWhat are all the special magic {kind}s for {k} mentioned in the provided text? The "
-                               f"special magic {kind}s for {k} mentioned in the provided text are", False)]
-                    for i, v in enumerate(vs):
-                        parts += [(" " + v, True), ("," if i < len(vs) - 1 else ".", False)]
-                else:
-                    parts += [(f"\nWhat is the special magic {kind} for {k} mentioned in the provided text? The special "
-                               f"magic {kind} for {k} mentioned in the provided text is", False), (" " + vs[0], True),
-                              (".", False)]
-            return parts
-
-        out.append(_fit(tok, build, LONG_LEN))
-    return out
-
-
-def _icl_items(tok, rows, rng, tests=50):
-    seed = rng.getrandbits(64)
-    labels = sorted({x["label"] for x in rows["train"]})
-
-    def build(budget):
-        r = random.Random(seed)
-        ids = dict(zip(labels, r.sample(range(len(labels)), len(labels))))
-        by = {lab: r.sample([x for x in rows["train"] if x["label"] == lab], len([x for x in rows["train"] if x["label"] == lab]))
-              for lab in labels}
-        demos, used, k = [], 0, 0
-        while used < budget - 48 * tests - 64 and any(by.values()):
-            lab = labels[k % len(labels)]
-            k += 1
-            if by[lab]:
-                x = by[lab].pop()
-                t = f"{x['text']}\nlabel: {ids[lab]}\n\n"
-                demos.append(t)
-                used += len(tok.encode(t).ids) - 1
-        r.shuffle(demos)
-        parts = [("".join(demos), False)]
-        for x in r.sample(rows["test"], tests):
-            parts += [(f"{x['text']}\nlabel:", False), (f" {ids[x['label']]}", True), ("\n\n", False)]
-        return parts
-
-    return _fit(tok, build, LONG_LEN)
-
-
-def long_context(model, tok):
-    paras = [(p, len(tok.encode(p).ids) - 1) for p in json.load(open(f"{LONG}/filler.json"))]
-    rng, accs = random.Random(LONG_LEN), []
-    for task in ("json_kv", "mk_needle", "mk_uuid", "mv"):
-        hit, n = 0, 0
-        for ids, spans in _recall_items(tok, paras, task, rng):
-            _, ok = _spans(model, ids, spans)
-            hit, n = hit + sum(ok), n + len(ok)
-        accs.append(hit / n)
-    for name in ("trec", "banking77"):
-        ids, spans = _icl_items(tok, json.load(open(f"{LONG}/{name}.json")), rng)
-        _, ok = _spans(model, ids, spans)
-        accs.append(sum(ok) / len(ok))
-    return sum(accs) / len(accs)
-
-
 def eval_data():
     if not os.path.exists(BUNDLE):
         os.makedirs("data", exist_ok=True)
@@ -388,25 +251,35 @@ def eval_data():
         with zipfile.ZipFile("data/eval_bundle.zip") as z:
             z.extractall("data")
         os.remove("data/eval_bundle.zip")
-    if not os.path.exists(f"{LONG}/banking77.json"):
-        import pyarrow.parquet as pq
-        from huggingface_hub import HfApi, hf_hub_download
 
-        os.makedirs(LONG, exist_ok=True)
-        paras = set()
-        for line in open(f"{BUNDLE}/eval_data/language_understanding/lambada_openai.jsonl"):
-            d = json.loads(line)
-            paras.add(d["context"] + " " + d["continuation"] + ".")
-        json.dump(sorted(paras), open(f"{LONG}/filler.json", "w"))
-        for name, repo, rev, label in (("trec", "CogComp/trec", "refs/convert/parquet", "coarse_label"),
-                                       ("banking77", "legacy-datasets/banking77", "main", "label")):
-            split = {}
-            for s in ("train", "test"):
-                files = [f for f in HfApi().list_repo_files(repo, repo_type="dataset", revision=rev)
-                         if f.endswith(".parquet") and (f"/{s}/" in f or f"/{s}-" in f)]
-                split[s] = [dict(text=r["text"].strip(), label=int(r[label])) for f in files
-                            for r in pq.read_table(hf_hub_download(repo, f, repo_type="dataset", revision=rev)).to_pylist()]
-            json.dump(split, open(f"{LONG}/{name}.json", "w"))
+
+def validation(model, tok):
+    from chrysalis.data import BOS, META_CLOSE, META_OPEN, PAD
+
+    per_source = []
+    for src in sorted(os.listdir(TRAIN)):
+        rows = np.fromfile(f"{TRAIN}/{src}/val.bin", np.uint16).reshape(-1, SEQ + 1).astype(np.int64)
+        nats, nbytes, pack = 0.0, 0, Pack(False)
+        for k, r in enumerate(rows):
+            meta = (np.cumsum(r == META_OPEN) - np.cumsum(r == META_CLOSE) > 0) | (r == META_CLOSE)
+            x, y = r[:-1], np.where(meta | (r == PAD), -1, r)[1:]
+            starts = np.union1d([0], np.flatnonzero(x == BOS))
+            count = 0
+            for a, b in zip(starts, np.append(starts[1:], len(x))):
+                keep = np.flatnonzero(y[a:b] >= 0)
+                at = pack.doc(x[a:b].tolist(), 0, -1)
+                pack.rows += (at + keep).tolist()
+                pack.targets += y[a:b][keep].tolist()
+                count += len(keep)
+            if count:
+                pack.sizes.append(count)
+            if pack.size >= BUDGET or k == len(rows) - 1:
+                losses, _ = forward_packed(model, pack)
+                nats += sum(loss * n for loss, n in zip(losses, pack.sizes))
+                nbytes += int(tok.nbytes[pack.targets].sum())
+                pack = Pack(False)
+        per_source.append(nats / math.log(2) / nbytes)
+    return sum(per_source) / len(per_source)
 
 
 def load(path):
@@ -469,7 +342,7 @@ def score(path):
                                                      for d in math_[:500]])
     bench["HumanEval bits per byte"] = _bpb(model, tok, [(d["prompt"], d["canonical_solution"])
                                                          for d in ev("programming/human_eval.jsonl")])
-    bench["Long recall+ICL 32K"] = long_context(model, tok)
+    bench["Validation bits per byte"] = validation(model, tok)
     return dict(step=meta["step"], tokens=meta["tokens_seen"], bench=bench)
 
 

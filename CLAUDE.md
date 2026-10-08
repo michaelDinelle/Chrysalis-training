@@ -2,7 +2,7 @@ Read README.md first. The user is casual and direct and wants verdicts, not surv
 
 ## Rules
 
-- **A change is a challenger.** It trains on exactly the champion's budget and protocol: 4,000 steps × 262,144 tokens,
+- **A change is a challenger.** It trains on exactly the champion's budget and protocol: 760 steps × 262,144 tokens,
   with the same data, teacher and scorer. Changing the budget or protocol is the user's decision alone, and the
   champion reruns under it first.
 - **Only a challenger that beats the champion on every score and on wall-clock replaces it.** A loser's files are

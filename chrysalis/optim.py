@@ -1,7 +1,7 @@
 import torch
 
 from kernels import muon
-from .model import MoE, Proj, mult_ids, widened_views
+from .model import MoE, Proj, mult_ids
 
 LR, WD, BETAS, EMBED_LR, MUON_WD, QUERY_LR, MOMENTUM = 0.004, 0.1, (0.9, 0.95), 0.1, 0.35, 0.0004, 0.98
 NS_STEPS = [(8.156554524902461, -22.48329292557795, 15.878769915207462),
@@ -107,11 +107,7 @@ class Muon(torch.optim.Optimizer):
                 st["m"], st["v"], st["t"] = torch.zeros_like(p, dtype=torch.bfloat16), torch.zeros_like(p, dtype=torch.bfloat16), 0
             st["t"] += 1
             muon.muon_pre(p.grad, st["m"], xs, mom, st["v"], st["t"])
-        g = self.param_groups[0]
         for p, o in zip(params, orthogonalize(x).contiguous().split(counts)):
-            if hasattr(p, "widened") and g.get("widened", 1.0) != 1:
-                for v in widened_views(o.view(p.shape), p.widened):
-                    v.mul_(g["widened"])
             muon.muon_post(p, o, 0.18 * max(shape) ** 0.5, lr, decay)
 
 
@@ -140,25 +136,14 @@ class AdamW(torch.optim.AdamW):
                 wd = (g["lr"] ** 2 * g["weight_decay"], 0.0) if g.get("cautious") else (0.0, g["lr"] * g["weight_decay"])
                 _rows_step(p.view(-1, n), p.grad.view(-1, n), st["exp_avg_sq"], size,
                            *(torch.full((), x, device=p.device) for x in wd), beta2, g["eps"])
-                if hasattr(p, "widened") and g.get("widened", 1.0) != 1:
-                    for w, gw in zip(*(widened_views(t, p.widened) for t in (p.data, p.grad))):
-                        w.sub_(gw / (st["exp_avg_sq"].sqrt() + g["eps"]) * (size * (g["widened"] - 1)))
                 stepped.append((p, p.grad))
                 p.grad = None
         super().step()
-        for g in self.param_groups:
-            for p in g["params"] if g.get("widened", 1.0) != 1 else ():
-                if hasattr(p, "widened") and p.grad is not None:
-                    st, (b1, b2) = self.state[p], g["betas"]
-                    views = (widened_views(t, p.widened) for t in (p.data, st["exp_avg"], st["exp_avg_sq"]))
-                    for w, m, v in zip(*views):
-                        w.sub_(m / (1 - b1 ** st["step"]) / ((v / (1 - b2 ** st["step"])).sqrt() + g["eps"])
-                               * (g["lr"] * (g["widened"] - 1)))
         for p, grad in stepped:
             p.grad = grad
 
 
-def build(model, muon_lr):
+def build(model):
     lr, weight_decay, betas, embed_lr, query_lr = LR, WD, BETAS, EMBED_LR, QUERY_LR
     projs = [(m.weight, (m.weight.shape[0] // m.heads, m.weight.shape[1])) for m in model.modules() if isinstance(m, Proj)]
     for m in model.modules():
@@ -206,13 +191,13 @@ def build(model, muon_lr):
     adamw = AdamW([g for g in groups if g["params"]], lr=lr, betas=betas, eps=1e-10, fused=True)
     for g in adamw.param_groups:
         g["lr"] = g["lr_max"]
-    return Muon(projs, muon_lr), adamw
+    return Muon(projs, LR), adamw
 
 
-def set_lr(opts, frac, widened=1.0):
+def set_lr(opts, frac):
     for opt in opts:
         for g in opt.param_groups:
-            g["lr"], g["widened"] = g["lr_max"] * frac, widened
+            g["lr"] = g["lr_max"] * frac
 
 
 def wsd(step, total, warmup, decay_frac, start=None):

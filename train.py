@@ -1,5 +1,4 @@
 import dataclasses
-import gc
 import json
 import math
 import os
@@ -13,21 +12,19 @@ from safetensors.torch import save_file
 from torch._inductor import config as inductor_config
 
 from chrysalis.data import Prefetcher, Rows, prefix_tokens
-from chrysalis.model import (ATTN_EVERY, COPY_ID, NARROW, TOKENIZER, VOCAB, WIDE, Model, MoE, compile_blocks,
-                             flops_per_token, matmul_params, mults, pull_backs, soft_targets, to_fp8, tune_gemms, widen,
-                             widen_state, width_axes)
+from chrysalis.model import (CONFIG, COPY_ID, TOKENIZER, VOCAB, Model, MoE, compile_blocks, flops_per_token,
+                             matmul_params, mults, pull_backs, soft_targets, to_fp8, tune_gemms)
 from chrysalis.optim import LR, SmallGrads, build, clip_grads, set_lr, wsd, zero_grads
 from kernels import fp8
 from kernels.grouped_gemm import wgrad_mode
 
 DATA, OUT = "data/train", "run"
-STEPS, BATCH, MICRO, SEQ = 4000, 262144, 8192, 4096
-WARMUP, DECAY_FRAC, CLIP, MUON_LR, MOMENTUM, MOMENTUM_WARMUP = 100, 0.45, 0.5, 0.002, 0.98, 400
-BAGS, BAG, GROW_AT, WIDE_RHO, WIDE_WARMUP = 0.2, 8, 0.5, 1.3, 250
+STEPS, BATCH, MICRO, SEQ = 760, 262144, 32768, 2048
+WARMUP, DECAY_FRAC, CLIP, MOMENTUM, MOMENTUM_WARMUP = 19, 0.45, 0.5, 0.98, 76
+BAGS, BAG = 0.2, 8
 META_UNTIL, RAMP, RAMP_START = 0.85, 0.6, 8
 KD, KD_ALPHA, PREFIX_LAMBDA, PREFIX_UNTIL, SAMPLED = 12, 0.8, 0.25, 0.667, 12288
-LONG_FROM, LONG_RATE, LONG_LEN = 0.4, (2, 0.5), 32768
-EVAL_EVERY, EVAL_BATCHES, LOG_EVERY, SAVE_EVERY = 250, 8, 10, 1000
+EVAL_EVERY, EVAL_BATCHES, LOG_EVERY, SAVE_EVERY = 190, 2, 10, 190
 TSA_FLOOR, PEAK_BF16 = 0.05, 209.5e12
 MIX = dict(climbmix=0.2, dclm=0.16, finephrase_faq=0.04, finephrase_tutorial=0.04, finephrase_table=0.05,
            finephrase_math=0.05, ufw_qa=0.07, finepdfs=0.07, math=0.08, tpt=0.04, code_py=0.08, code=0.07,
@@ -39,83 +36,29 @@ DECAY_MIX = dict(climbmix=0.1, dclm=0.1, finephrase_faq=0.03, finephrase_tutoria
                  finephrase_math=0.04, ufw_qa=0.05, finepdfs=0.1, math=0.1, code_py=0.10, code=0.08, tpt=0.06,
                  reason_web=0.03, reason_omi2=0.03, reason_stem=0.02, reason_nmath=0.02, reason_ncode=0.02,
                  nemo_mc=0.02, nemo_gen=0.02, nemo_fact=0.02)
-LONG_MIX = dict(pdf_long=0.4, rex=0.17, repo_code=0.26, pg19=0.17)
-WEB = ("climbmix", "dclm", "finepdfs")
 
 torch.manual_seed(0)
 torch.backends.cuda.matmul.allow_tf32 = True
 shutil.rmtree(OUT, ignore_errors=True)
 os.makedirs(OUT)
 rows, accum = MICRO // SEQ, BATCH // MICRO
-tst_step, grow_step = int(BAGS * STEPS), int(GROW_AT * STEPS)
+tst_step = int(BAGS * STEPS)
 decay_step = int(STEPS * (1 - DECAY_FRAC))
-sample_end, long_step, slots = int(0.85 * STEPS), int(LONG_FROM * STEPS), LONG_LEN // MICRO
-
-
-def source(name):
-    parts, core = name.split("."), NARROW.layers - ATTN_EVERY
-    if parts[0] == "blocks" and int(parts[1]) >= ATTN_EVERY + core:
-        if parts[2] in ("dar1", "dar2"):
-            return None
-        parts[1] = str(int(parts[1]) - core)
-    return ".".join(parts)
-
-
-with torch.device("meta"):
-    wide = Model(WIDE)
-    non_embed = matmul_params(wide, blocks_only=True)
-    grown_fpt = flops_per_token(wide, SEQ)
-    narrow = {k: v.shape for k, v in Model(NARROW).state_dict().items()}
-    widened = {n: [(a, b) for a, b, _ in width_axes(n, narrow[source(n)], p.shape, WIDE)]
-               for n, p in wide.named_parameters() if source(n) is not None}
-    del wide
-
-
-def make(c):
-    m = Model(c).cuda()
-    table = torch.from_numpy(np.load(os.path.join(TOKENIZER, "mome_rows.npy")).astype(np.int64))
-    for mome in m.momes:
-        mome.row_of.copy_(table)
-    if c is WIDE:
-        for n, p in m.named_parameters():
-            if widened.get(n):
-                p.widened = widened[n]
-    mu, ad = build(m, MUON_LR if c is WIDE else LR)
-    to_fp8(m)
-    return m, mu, ad
-
-
-cfg = NARROW
-model, muon, adamw = make(cfg)
-opts = (muon, adamw)
-fpt = flops_per_token(model, SEQ)
-
-
-def long_rate(step):
-    return 0 if step < long_step else LONG_RATE[0] if step < grow_step else LONG_RATE[1]
-
-
-def long_at(b):
-    step, k = divmod(b, accum)
-    rate = long_rate(step)
-    return k % slots == 0 and k // slots < int((step + 1) * rate) - int(step * rate)
-
-
-def displaced(m, step):
-    f = long_rate(step) * LONG_LEN / BATCH
-    total = sum(m.values())
-    web = sum(v for k, v in m.items() if k in WEB) / total
-    if not f or web <= f:
-        return m
-    return {k: v / total * (1 - f / web if k in WEB else 1) / (1 - f) for k, v in m.items()}
+sample_end = int(0.85 * STEPS)
+model = Model(CONFIG).cuda()
+for mome in model.momes:
+    mome.row_of.copy_(torch.from_numpy(np.load(os.path.join(TOKENIZER, "mome_rows.npy")).astype(np.int64)))
+muon, adamw = build(model)
+to_fp8(model)
+opts, non_embed, fpt = (muon, adamw), matmul_params(model, blocks_only=True), flops_per_token(model, SEQ)
 
 
 base = [(0, "bag", BAG_MIX), (tst_step, "tok", MIX), (decay_step, "decay_meta", DECAY_MIX),
         (max(decay_step, int(META_UNTIL * STEPS)), "decay", DECAY_MIX)]
 phases = []
-for cut in sorted({s for s, _, _ in base} | {long_step, grow_step}):
+for cut in sorted({s for s, _, _ in base}):
     _, ph, mix = next(e for e in reversed(base) if e[0] <= cut)
-    phases.append((cut * accum, ph, displaced(mix, cut)))
+    phases.append((cut * accum, ph, mix))
 ramp_steps = RAMP * STEPS
 window = lambda b: None if b / accum >= ramp_steps else int(RAMP_START + (SEQ - RAMP_START) * b / accum / ramp_steps)
 prefix_table = prefix_tokens(TOKENIZER)
@@ -130,7 +73,7 @@ def sampled(b):
 
 
 loader = Rows(DATA, phases, SEQ, rows, bag=BAG, window=window, kd=KD, sampled=sampled, prefix=prefix_table.numpy(),
-              vocab=VOCAB, copy=COPY_ID, long=dict(mix=LONG_MIX, len=LONG_LEN, slots=slots, at=long_at))
+              vocab=VOCAB, copy=COPY_ID)
 prefix_table = prefix_table.cuda()
 val = {}
 for n in loader.names:
@@ -140,39 +83,6 @@ train = Prefetcher(loader)
 moes = [m for m in model.modules() if isinstance(m, MoE)]
 compile_blocks(model, graphs=True)
 log = open(f"{OUT}/log.jsonl", "w")
-
-
-def grow():
-    global cfg, model, muon, adamw, opts, moes, fpt, loss, o, m, pairs
-    plain = lambda n: n.replace("._orig_mod", "")
-    host = lambda st: {k: v.cpu() if torch.is_tensor(v) else v for k, v in st.items()}
-    old = host({plain(k): v for k, v in model.state_dict().items()})
-    shapes = {plain(n): p.shape for n, p in model.named_parameters()}
-    states = {plain(n): [host(o_old.state[p]) if p in o_old.state else None for o_old in (muon, adamw)]
-              for n, p in model.named_parameters()}
-    model = muon = adamw = opts = moes = loss = o = m = pairs = None
-    torch._dynamo.reset()
-    gc.collect()
-    torch.cuda.empty_cache()
-    new, mu, ad = make(WIDE)
-    with torch.no_grad():
-        for k, v in new.state_dict().items():
-            if source(k) is not None:
-                v.copy_(widen(k, old[source(k)].to(v.device), v.shape, WIDE))
-    for n, p in new.named_parameters():
-        if source(n) is None:
-            continue
-        for st, o_new in zip(states[source(n)], (mu, ad)):
-            if st is not None:
-                st = {k: v.to(p.device) if torch.is_tensor(v) else v for k, v in st.items()}
-                o_new.state[p] = widen_state(st, n, shapes[source(n)], p.shape, WIDE)
-    cfg, model, muon, adamw = WIDE, new, mu, ad
-    opts, moes, fpt = (muon, adamw), [m for m in model.modules() if isinstance(m, MoE)], flops_per_token(model, SEQ)
-    del new, mu, ad, old, shapes, states, st, p
-    gc.collect()
-    torch.cuda.empty_cache()
-    torch.cuda.reset_peak_memory_stats()
-    compile_blocks(model, graphs=False)
 
 
 def emit(**rec):
@@ -214,7 +124,7 @@ def save(step, blocking=False):
         pinned[k].copy_(v, non_blocking=True)
         tensors[k] = pinned[k]
     torch.cuda.synchronize()
-    meta = dict(step=step, tokens_seen=tokens_seen, config=dataclasses.asdict(cfg))
+    meta = dict(step=step, tokens_seen=tokens_seen, config=dataclasses.asdict(CONFIG))
     name = f"step_{step:07d}"
 
     def write():
@@ -268,28 +178,26 @@ def terminal_average(step):
         fp8._steps[0] += 1
 
 
-tuned = f"{OUT}/tunableop.csv"
+tuned = ".cache/tunableop.csv"
+os.makedirs(".cache", exist_ok=True)
 inductor_config.triton.force_cudagraphs_warmup = True
 tokens_seen, skipped = 0, 0
 emit(event="start", step=0, params=sum(p.numel() for p in model.parameters()), active_non_embed=non_embed,
      tokens=STEPS * BATCH, steps=STEPS, accum=accum, flops_per_token=fpt, decay_start=decay_step,
-     schedule=dict(batch_tokens=BATCH, tst_frac=BAGS, tst_bag=BAG, grow_at=GROW_AT, decay_frac=DECAY_FRAC,
-                   eval_every=EVAL_EVERY, layers=NARROW.layers, grown_layers=WIDE.layers, grown_flops_per_token=grown_fpt))
+     schedule=dict(batch_tokens=BATCH, tst_frac=BAGS, tst_bag=BAG, decay_frac=DECAY_FRAC, eval_every=EVAL_EVERY,
+                   layers=CONFIG.layers))
 t0, tok_window, pos_window = time.time(), 0, 0
 for step in range(STEPS):
-    if step == grow_step:
-        grow()
-        emit(event="grow", step=step, layers=cfg.layers, params=sum(p.numel() for p in model.parameters()), flops_per_token=fpt)
     if step == tst_step:
         emit(event="tst_end", step=step)
     frac = wsd(step, STEPS, WARMUP, DECAY_FRAC, decay_step)
     if step >= decay_step:
         frac = TSA_FLOOR + (1 - TSA_FLOOR) * frac
-    set_lr(opts, frac, 1 + (WIDE_RHO - 1) * min(1.0, (step - grow_step) / WIDE_WARMUP) if step >= grow_step else 1.0)
+    set_lr(opts, frac)
     muon.param_groups[0]["momentum"] = 0.85 + (MOMENTUM - 0.85) * min(1.0, step / MOMENTUM_WARMUP)
     if step == decay_step:
         emit(event="decay_mix", step=step, mix=DECAY_MIX)
-    total, small = torch.zeros((), device="cuda"), SmallGrads(model) if cfg is NARROW else None
+    total, small = torch.zeros((), device="cuda"), SmallGrads(model)
     kd_alpha = (KD_ALPHA * min(1.0, (step - tst_step + 1) / max(1, int(0.015 * STEPS)))
                 * (frac if step >= decay_step else 1.0) if step >= tst_step else 0.0)
     pairs, got, lam, micro = mults(model), 0, prefix_lam(step), 0
@@ -298,7 +206,6 @@ for step in range(STEPS):
         wgrad_mode(micro, got + len(x) >= BATCH)
         micro += 1
         targets = y
-        seq.recompute = seq.max_len > SEQ and cfg is WIDE
         if y.dim() == 1 and (kd_alpha or lam):
             ids, w = soft_targets(y, extra.get("kd_ids"), extra.get("kd_cnt"), kd_alpha, prefix_table, lam)
             targets = dict(ids=ids, weights=w, y=y)
@@ -311,13 +218,11 @@ for step in range(STEPS):
             loss = model(x, seq, targets) * (len(x) / BATCH)
         got += len(x)
         loss.backward()
-        if small:
-            small.collect()
+        small.collect()
         for m in moes:
             m.commit()
         total += loss.detach()
-    if small:
-        small.release()
+    small.release()
     pull_backs(pairs)
     unclipped = {id(p) for _, mult in pairs for p in mult.parameters()}
     gnorm = clip_grads([p for p in model.parameters() if id(p) not in unclipped], CLIP)

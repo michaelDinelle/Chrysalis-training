@@ -33,8 +33,8 @@ const BENCH: Record<string, { sub: string; hint: string; y: string; core?: boole
     hint: "loss on the reference solutions to competition math problems, per byte" },
   "HumanEval bits per byte": { sub: "lower is better", y: "bits per byte",
     hint: "loss on the reference Python solutions to 164 programming problems, per byte" },
-  "Long recall+ICL 32K": { sub: "recall and many-shot ICL in 32K tokens", y: "accuracy",
-    hint: "key-value, needle, UUID and multi-value recall plus TREC and BANKING77 many-shot classification, inside 32K tokens; higher is better" },
+  "Validation bits per byte": { sub: "lower is better", y: "bits per byte",
+    hint: "loss on held-out rows from every training source, per byte; the mean over sources" },
 };
 
 export function Overview({ state, colors, view, setView, theme }: {
@@ -145,7 +145,7 @@ function Benchmarks({ state, colors, view, theme }: { state: State; colors: stri
           ))}
         </div>
       ) : (
-        <div className="card muted">No benchmark results yet. The Mac scores each checkpoint at 1,000, 2,000, 3,000 and 4,000 steps as the run trains.</div>
+        <div className="card muted">No benchmark results yet. The Mac scores the checkpoint at each quarter of the run as it trains.</div>
       )}
     </>
   );
