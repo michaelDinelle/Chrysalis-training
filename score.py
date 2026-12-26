@@ -32,7 +32,7 @@ class Pack:
 
 
 @torch.no_grad()
-def forward_packed(model, pack, prefix=None, chunk=256):
+def forward_packed(model, pack, prefix=None, chunk=256, *, track_hits=True):
     tokens, rows, targets, cu, pos, parent = (
         pack.tokens,
         pack.rows,
@@ -70,11 +70,13 @@ def forward_packed(model, pack, prefix=None, chunk=256):
         logits = mix(logits, rows[a : a + chunk])
         t = targets[a : a + chunk]
         losses.append(F.cross_entropy(logits, t, reduction="none"))
-        hits.append(logits.argmax(-1) == t)
+        if track_hits:
+            hits.append(logits.argmax(-1) == t)
     n = sum(pack.sizes)
-    losses, hits = torch.cat(losses)[:n].cpu().split(pack.sizes), torch.cat(hits)[:n].cpu().split(pack.sizes)
+    losses = torch.cat(losses)[:n].cpu().split(pack.sizes)
+    hit_flags = [bool(x.all()) for x in torch.cat(hits)[:n].cpu().split(pack.sizes)] if track_hits else [None] * len(losses)
     del h, seq, logits, mix
-    return [x.mean().item() for x in losses], [bool(x.all()) for x in hits]
+    return [x.mean().item() for x in losses], hit_flags
 
 
 def validation(model, tok):

@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 COLUMNS = {
-    "core": "CORE", "core_answer_loss": "CORE answer loss", "mmlu_accuracy": "MMLU",
+    "core": "CORE", "core_answer_loss": "CORE answer loss",
     "mmlu_bpb": "MMLU bits per byte", "gsm8k_bpb": "GSM8K bits per byte",
     "math_bpb": "MATH bits per byte", "humaneval_bpb": "HumanEval bits per byte",
 }

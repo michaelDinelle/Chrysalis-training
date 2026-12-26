@@ -84,11 +84,26 @@ class History(unittest.TestCase):
             svg=progress.chart(state)
             self.assertEqual(svg,progress.chart(state))
             tree=ET.fromstring(svg)
-            for i in range(8):
+            self.assertGreaterEqual(int(tree.get("width")), 2*int(tree.get("height")))
+            labels = [t.text for t in tree.findall(".//{*}text")]
+            self.assertEqual(labels.count("MMLU"), int(count > 0))
+            self.assertNotIn("%", svg)
+            for i in range(7):
                 panel=tree.find(f".//{{*}}g[@id='metric-{i}']")
                 dots=panel.findall('{*}circle')
                 self.assertEqual(len(dots), count-int(count>11)-int(i>0 and count>10))
-                self.assertTrue(all(120<=float(dot.get('cx'))<=440 and 90<=float(dot.get('cy'))<=201 for dot in dots))
+                key = progress.PANELS[i][0]
+                expected = [r for r in state["rows"] if key in r["bench"]]
+                for dot, row in zip(dots, expected):
+                    self.assertEqual(float(dot.get("data-value")), row["bench"][key])
+                    self.assertEqual(dot.get("fill"), progress.GREEN if row["status"]=="keep" else progress.OTHER)
+                    self.assertTrue(27 <= float(dot.get("cx")) <= (207 if i else 429))
+                    if len(dots)>1:
+                        self.assertTrue(146 <= float(dot.get("cy")) <= 178)
+                    else:
+                        self.assertEqual(float(dot.get("cy")), 72 if i else 87)
+                if count <= 1:
+                    self.assertFalse(panel.findall("{*}path"))
             self.assertEqual('id="record"' in svg,count>1)
             self.assertNotIn('NaN',svg)
             if count==2:

@@ -23,8 +23,6 @@ const BENCH: Record<string, { sub: string; hint: string; y: string; core?: boole
     hint: "DCLM's 22-task suite, each task's few-shot examples fixed and computed once (the standard draws them per question and reads lower); 0 = chance, 1 = perfect; higher is better" },
   "CORE answer loss": { sub: "lower is better", y: "nats per token",
     hint: "loss on the correct answers of the same 22 tasks; moves smoothly even while accuracy is near chance" },
-  MMLU: { sub: "57 subjects, 0-shot", y: "accuracy",
-    hint: "the answer whose text the model finds likeliest, of 4; chance is 0.25; higher is better" },
   "MMLU bits per byte": { sub: "lower is better", y: "bits per byte",
     hint: "loss on the correct answer's text, per byte; moves while accuracy is still near chance" },
   "GSM8K bits per byte": { sub: "lower is better", y: "bits per byte",

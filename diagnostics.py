@@ -1,4 +1,4 @@
-"""Original c7a5620 diagnostic suite, evaluated on independent complete CUDA prompts."""
+"""Diagnostic suite adapted from c7a5620, evaluated on independent complete CUDA prompts."""
 import csv
 import json
 import math
@@ -70,12 +70,12 @@ def build(item, kind, delim, shots, tok):
 
 
 
-def _score(model, units):
+def _score(model, units, *, track_hits=True):
     # CUDA needs the full context for each choice. Preserve the original answer spans.
     pack, pending, out = Pack(False), [], []
 
     def flush():
-        loss, hit = forward_packed(model, pack)
+        loss, hit = forward_packed(model, pack, track_hits=track_hits)
         assert len(loss) == len(hit) == len(pack.sizes) == sum(pending)
         values = iter(zip(loss, hit, pack.sizes))
         out.extend([[next(values) for _ in range(n)] for n in pending])
@@ -129,6 +129,24 @@ def _bpb(model, tok, pairs):
     return nats / math.log(2) / sum(u[2] for u in units)
 
 
+def _mmlu_bpb(model, tok, questions):
+    random.Random(1337).shuffle(questions)
+    assert len(questions) >= 1000
+    units, nbytes = [], 0
+    for d in questions[:1000]:
+        q, opts = d["query"].split("\nChoices\n")
+        item = dict(query=q + "\nAnswer:", choices=[o[3:] for o in opts.split("\n")], gold=d["gold"])
+        # All options determine the common token prefix. Only the gold span goes to CUDA.
+        toks, spans = build(item, "multiple_choice", " ", [], tok)
+        gold = d["gold"]
+        t, (start, end) = toks[gold], spans[gold]
+        units.append(([t], [(start, end)]))
+        nbytes += len(tok.decode(t[start:end]).encode())
+    results = _score(model, units, track_hits=False)
+    nats = sum(r[0][0] * r[0][2] for r in results)
+    return nats / math.log(2) / nbytes
+
+
 def score(path):
     model, meta = load(path)
     tok = load_tokenizer(TOKENIZER)
@@ -144,21 +162,7 @@ def score(path):
         print(len(answer), t["label"], round(time.monotonic()-start, 1), file=sys.stderr, flush=True)
     assert len(answer) == 22
     bench = {"CORE": sum(centered) / len(centered), "CORE answer loss": sum(answer) / len(answer)}
-    mmlu = ev("world_knowledge/mmlu.jsonl")
-    random.Random(1337).shuffle(mmlu)
-    units, meta_q = [], []
-    for d in mmlu[:1000]:
-        q, opts = d["query"].split("\nChoices\n")
-        item = dict(query=q + "\nAnswer:", choices=[o[3:] for o in opts.split("\n")], gold=d["gold"])
-        toks, spans = build(item, "multiple_choice", " ", [], tok)
-        units.append((toks, spans))
-        meta_q.append((d["gold"], [len(tok.decode(x[s:e]).encode()) for x, (s, e) in zip(toks, spans)]))
-    hits, nats, nbytes = 0, 0.0, 0
-    for (gold, nb), r in zip(meta_q, _score(model, units)):
-        per_byte = [x[0] * x[2] / max(b, 1) for x, b in zip(r, nb)]
-        hits += int(per_byte.index(min(per_byte)) == gold)
-        nats, nbytes = nats + r[gold][0] * r[gold][2], nbytes + nb[gold]
-    bench["MMLU"], bench["MMLU bits per byte"] = hits / len(meta_q), nats / math.log(2) / nbytes
+    bench["MMLU bits per byte"] = _mmlu_bpb(model, tok, ev("world_knowledge/mmlu.jsonl"))
     print("MMLU", round(time.monotonic()-start,1), file=sys.stderr, flush=True)
     gsm = ev("symbolic_problem_solving/gsm8k.jsonl")
     random.Random(1337).shuffle(gsm)
@@ -170,7 +174,7 @@ def score(path):
                                                      for d in math_[:500]])
     bench["HumanEval bits per byte"] = _bpb(model, tok, [(d["prompt"], d["canonical_solution"])
                                                          for d in ev("programming/human_eval.jsonl")])
-    assert len(meta_q) == 1000 and len(gsm) >= 500 and len(math_) >= 500
+    assert len(gsm) >= 500 and len(math_) >= 500
     return dict(step=meta["step"], tokens=meta["tokens_seen"], bench=bench)
 
 

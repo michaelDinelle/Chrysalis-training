@@ -13,7 +13,7 @@ import progress
 import run
 import series
 
-KEYS = {"CORE", "CORE answer loss", "MMLU", "MMLU bits per byte",
+KEYS = {"CORE", "CORE answer loss", "MMLU bits per byte",
         "GSM8K bits per byte", "MATH bits per byte", "HumanEval bits per byte",
         "Validation bits per byte"}
 
@@ -24,7 +24,7 @@ class Evaluation(unittest.TestCase):
             state = json.load(response)
         self.assertEqual(Path("progress.svg").read_text(),progress.chart(series.snapshot()))
         panels=ET.parse("progress.svg").findall(".//{*}g[@id]")
-        self.assertEqual(len(panels),8)
+        self.assertEqual(len(panels),7)
         rows = series.history()
         self.assertEqual(state["champion"], (series.champion() or {}).get("run"))
         self.assertEqual(state["history"], [
