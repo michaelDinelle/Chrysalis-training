@@ -280,3 +280,4 @@ if (import.meta.main) {
     closeSync(fd); renameSync(tmp,path);
   }catch(err){try{closeSync(fd);unlinkSync(tmp);}catch{}throw err;}
 }
+
