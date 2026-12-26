@@ -2,7 +2,7 @@ import torch
 import triton
 import triton.language as tl
 
-from kernels.reference import (dar_attn as dar_reference, dar_layer as dar_layer_reference,
+from chrysalis.kernels.reference import (dar_attn as dar_reference, dar_layer as dar_layer_reference,
                                dar_read2 as dar_read2_reference, dar_write as dar_write_reference)
 
 

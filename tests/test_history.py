@@ -1,4 +1,4 @@
-"""Isolated ledger-only checkout, real backend adapter and deterministic SVG tests."""
+"""Dashboard, README and results.tsv agreement. Only the live check reads the running server."""
 import fcntl
 import json
 import os
@@ -8,11 +8,45 @@ import subprocess
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
+import urllib.request
 
 import progress
 import series
 from delete_run import delete_run
 
+
+KEYS = {"CORE", "MMLU bits per byte",
+        "GSM8K bits per byte", "MATH bits per byte", "HumanEval bits per byte",
+        "Validation bits per byte"}
+
+
+class LiveDashboard(unittest.TestCase):
+    def test_live(self):
+        with urllib.request.urlopen("http://127.0.0.1:8686/api/state", timeout=10) as response:
+            state = json.load(response)
+        self.assertEqual(Path("progress.svg").read_text(),progress.chart(series.snapshot()))
+        panels=ET.parse("progress.svg").findall(".//{*}g[@id]")
+        self.assertEqual(len(panels),len(KEYS))
+        self.assertEqual({key for key, *_ in progress.PANELS}, KEYS)
+        rows = series.history()
+        self.assertEqual(state["champion"], (series.champion() or {}).get("run"))
+        self.assertEqual(state["history"], [
+            dict(experiment=i, bpb=float(r["val_bpb"])) for i,r in enumerate(rows,1) if r["val_bpb"]])
+        cards = {r["name"]: r for r in state["runs"]}
+        for i,row in enumerate(rows,1):
+            if not row["val_bpb"]:
+                self.assertFalse(cards.get(row["run"], {}).get("evals"))
+                continue
+            point, = cards[row["run"]]["evals"]
+            self.assertEqual(point["diagnostics"], "complete")
+            self.assertEqual(point["step"], int(row["steps"]))
+            self.assertEqual(point["tokens"], int(row["tokens"]))
+            self.assertEqual(set(point["bench"]), KEYS)
+            for panel, (key,*_) in zip(panels,progress.PANELS,strict=True):
+                dot, = panel.findall(f'{{*}}circle[@data-experiment="{i}"]')
+                self.assertEqual(float(dot.get("data-value")),point["bench"][key])
+            self.assertEqual(point["bench"], {**series.diagnostics(row),
+                                              "Validation bits per byte": float(row["val_bpb"])})
 
 class History(unittest.TestCase):
     def setUp(self):

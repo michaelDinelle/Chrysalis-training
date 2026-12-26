@@ -9,8 +9,6 @@ import zipfile
 import zlib
 from pathlib import Path
 
-import numpy as np
-
 
 def finephrase_text(row):
     """FinePhrase keeps the source doc in `text`; the synthetic rephrase is in rollout_results."""
@@ -142,18 +140,19 @@ SOURCES = {
 }
 
 
-BUNDLE_URL = "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip"  # as in eval/core.py
+BUNDLE_URL = "https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip"
 SUITE = [
     "world_knowledge/mmlu.jsonl",
     "symbolic_problem_solving/gsm8k.jsonl",
     "symbolic_problem_solving/math.jsonl",
     "programming/human_eval.jsonl",
-]  # eval/core.py's suite beyond CORE
+]
 WORD, N = re.compile(r"[a-z0-9]+"), 13  # decontamination: 13-grams of lowercased alphanumeric words
 
 
 def ngrams(text):
     """64-bit hashes of every 13-word window of text (none if it has fewer than 13 words)."""
+    import numpy as np
     words = WORD.findall(text.lower())
     n = len(words) - N + 1
     if n <= 0:
@@ -178,6 +177,7 @@ def eval_ngrams(max_rows=50):
     """Sorted hashes of the 13-grams in every row of the 22 CORE tasks and the SUITE files, all fields. A 13-gram found
     in more than max_rows rows is prompt boilerplate (coqa's, dyck's and cs_algorithms' instructions), not content, and
     is left out so it can't flag innocent documents. SQuAD and CoQA repeat a passage across at most ~20 questions."""
+    import numpy as np
     import yaml
 
     bundle = Path("data/eval_bundle")
@@ -206,14 +206,42 @@ def eval_ngrams(max_rows=50):
     return h[rows <= max_rows]
 
 
-EVAL = None
-
-
-def dirty(text):
+def dirty(text, overlap):
     """True if text shares any 13-word sequence with a CORE or SUITE task."""
-    global EVAL
-    if EVAL is None:
-        EVAL = eval_ngrams()
+    import numpy as np
     h = ngrams(text)
-    i = np.searchsorted(EVAL, h).clip(max=len(EVAL) - 1)
-    return bool((EVAL[i] == h).any())
+    i = np.searchsorted(overlap, h).clip(max=len(overlap) - 1)
+    return bool((overlap[i] == h).any())
+
+
+def nonempty(path):
+    if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+        raise ValueError(f"Missing, linked or empty file: {path}")
+
+
+def inputs(root, train=None):
+    train = train or root / "data/train"
+    for name in ("tokenizer.json", "mome_rows.npy", "scaffold.npz"):
+        nonempty(root / "tokenizer" / name)
+    bundle = root / "data/eval_bundle"
+    for name in ("core.yaml", "eval_meta_data.csv"):
+        nonempty(bundle / name)
+    tasks = [line.split(":", 1)[1].strip() for line in (bundle / "core.yaml").read_text().splitlines()
+             if line.strip().startswith("dataset_uri:")]
+    if len(tasks) != 22:
+        raise ValueError("Expected 22 CORE tasks")
+    for task in tasks + SUITE:
+        nonempty(bundle / "eval_data" / task)
+    if train.is_symlink() or not train.is_dir() or {p.name for p in train.iterdir()} != set(SOURCES):
+        raise ValueError("Expected 20 source pools")
+    for folder in train.iterdir():
+        if folder.is_symlink() or not folder.is_dir():
+            raise ValueError(f"Unexpected pool: {folder}")
+        nonempty(folder / "val.bin")
+        for path in folder.iterdir():
+            nonempty(path)
+            width = 2049 * 2 * (8 if path.name == "bag.bin" else 1)
+            if path.stat().st_size % width or path.name == "val.bin" and path.stat().st_size != 32 * width:
+                raise ValueError(f"Incorrect row size: {path}")
+    if len(list(train.glob("*/*.bin"))) != 92:
+        raise ValueError("Expected 92 prepared files")

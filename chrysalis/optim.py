@@ -1,6 +1,6 @@
 import torch
 
-from kernels import muon
+from chrysalis.kernels import muon
 from .model import MoE, Proj, mult_ids
 
 LR, WD, BETAS, EMBED_LR, MUON_WD, QUERY_LR, MOMENTUM = 0.004, 0.1, (0.9, 0.95), 0.1, 0.35, 0.0004, 0.98

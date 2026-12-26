@@ -103,7 +103,7 @@ class Rows:
                    chunks=pin(chunk_indices(cu)), max_len=max_len)
         count = self.sampled(b) if self.sampled else 0
         if count:
-            from kernels.linear_ce import sampled_candidates
+            from chrysalis.kernels.linear_ce import sampled_candidates
 
             labels = [y.ravel()]
             if self.prefix is not None:

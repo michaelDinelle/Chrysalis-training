@@ -1,56 +1,22 @@
-"""Read-only live checks plus isolated CPU regression tests. Never starts a trial."""
+"""Final scoring, missing diagnostics and retry. Real tokenizer, CPU stand-ins for GPU work."""
 import contextlib
 import io
 import json
 import xml.etree.ElementTree as ET
 import tempfile
 import unittest
-import urllib.request
+import math
+import random
 from pathlib import Path
 from unittest.mock import patch
 
-import progress
 import run
+import score as scoring
 import series
-
-KEYS = {"CORE", "MMLU bits per byte",
-        "GSM8K bits per byte", "MATH bits per byte", "HumanEval bits per byte",
-        "Validation bits per byte"}
 
 
 class Evaluation(unittest.TestCase):
-    def test_live(self):
-        with urllib.request.urlopen("http://127.0.0.1:8686/api/state", timeout=10) as response:
-            state = json.load(response)
-        self.assertEqual(Path("progress.svg").read_text(),progress.chart(series.snapshot()))
-        panels=ET.parse("progress.svg").findall(".//{*}g[@id]")
-        self.assertEqual(len(panels),len(KEYS))
-        self.assertEqual({key for key, *_ in progress.PANELS}, KEYS)
-        rows = series.history()
-        self.assertEqual(state["champion"], (series.champion() or {}).get("run"))
-        self.assertEqual(state["history"], [
-            dict(experiment=i, bpb=float(r["val_bpb"])) for i,r in enumerate(rows,1) if r["val_bpb"]])
-        cards = {r["name"]: r for r in state["runs"]}
-        for i,row in enumerate(rows,1):
-            if not row["val_bpb"]:
-                self.assertFalse(cards.get(row["run"], {}).get("evals"))
-                continue
-            point, = cards[row["run"]]["evals"]
-            self.assertEqual(point["diagnostics"], "complete")
-            self.assertEqual(point["step"], int(row["steps"]))
-            self.assertEqual(point["tokens"], int(row["tokens"]))
-            self.assertEqual(set(point["bench"]), KEYS)
-            for panel, (key,*_) in zip(panels,progress.PANELS,strict=True):
-                dot, = panel.findall(f'{{*}}circle[@data-experiment="{i}"]')
-                self.assertEqual(float(dot.get("data-value")),point["bench"][key])
-            self.assertEqual(point["bench"], {**series.diagnostics(row),
-                                              "Validation bits per byte": float(row["val_bpb"])})
-
     def test_core_accuracy(self):
-        try:
-            import diagnostics as d
-        except ModuleNotFoundError as exc:
-            self.skipTest(f"Use the rental .venv for the CORE test ({exc})")
         items = [dict(gold=1), dict(gold=0)]
         # A tie goes to the first choice. Language modeling requires an exact match.
         choices = [[(.3, None, 1), (.1, None, 1)], [(.2, None, 1), (.2, None, 1)]]
@@ -58,8 +24,8 @@ class Evaluation(unittest.TestCase):
         for kind in ("multiple_choice", "schema", "language_modeling"):
             exact = kind == "language_modeling"
             task = dict(num_fewshot=[0], icl_task_type=kind)
-            with self.subTest(kind=kind), patch.object(d, "_score", return_value=completions if exact else choices) as score:
-                self.assertEqual(d._core_task(None, None, items, task, 2), .5 if exact else 1.)
+            with self.subTest(kind=kind), patch.object(scoring, "_score", return_value=completions if exact else choices) as score:
+                self.assertEqual(scoring._core_task(None, None, items, task, 2), .5 if exact else 1.)
                 self.assertEqual(score.call_args.kwargs["track_hits"], exact)
 
     def test_ranking_and_retry(self):
@@ -75,7 +41,6 @@ class Evaluation(unittest.TestCase):
             out = root / "runs" / loser["run"]
             (out / "final").mkdir(parents=True)
             series.write_rows(root,[winner,loser])
-            progress.render(root)
             def primary():
                 return ET.tostring(ET.parse(root / "progress.svg").find(".//{*}g[@id='metric-0']"))
             graph = primary()
@@ -84,7 +49,6 @@ class Evaluation(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), patch.object(run,"check_snapshot",return_value=out), \
                  patch.object(run,"device",return_value=winner["gpu"]), \
                  patch.object(run,"child") as invoke:
-                (root / "diagnostics.py").write_text("# isolated")
                 scored = dict(step=int(loser["steps"]), tokens=int(loser["tokens"]),
                               bench={k: 0.1 for k in series.METRICS})
                 for bad in [dict(scored, bench={"CORE":1}), dict(scored,step=0),
@@ -102,15 +66,53 @@ class Evaluation(unittest.TestCase):
             self.assertEqual(run.pending(root),[])
             self.assertEqual(len(series.history(root)),2)
             self.assertEqual(series.champion(root)["run"],winner["run"])
-            progress.render(root)
             self.assertEqual(primary(),graph)
             rows = series.history(root)
             rows[0].update({k:0.9 for k in series.COLUMNS})
             series.write_rows(root,rows)
-            progress.render(root)
             self.assertEqual(series.champion(root)["run"],winner["run"])
             self.assertEqual(primary(),graph)
 
 
-if __name__ == "__main__":
-    unittest.main()
+class MMLU(unittest.TestCase):
+    def test_gold_only(self):
+        path = Path(scoring.BUNDLE) / "eval_data/world_knowledge/mmlu.jsonl"
+        tok = scoring.load_tokenizer(scoring.TOKENIZER)
+        with path.open() as f:
+            data = [json.loads(line) for line in f]
+        ordered = data.copy()
+        random.Random(1337).shuffle(ordered)
+        expected, nats, nbytes, options = [], 0., 0, 0
+
+        def loss(targets):
+            return sum(targets) / max(1, len(targets)) / 10000
+
+        for question in ordered[:1000]:
+            query, opts = question["query"].split("\nChoices\n")
+            gold = question["gold"]
+            item = dict(query=query + "\nAnswer:", choices=[o[3:] for o in opts.split("\n")], gold=gold)
+            toks, spans = scoring.build(item, "multiple_choice", " ", [], tok)
+            options += len(toks)
+            start, end = spans[gold]
+            targets = toks[gold][start:end]
+            expected.append((toks[gold], list(range(start-1, end-1)), targets))
+            nats += loss(targets) * len(targets)
+            nbytes += len(tok.decode(targets).encode())
+
+        seen = []
+
+        def forward(model, pack, *, track_hits):
+            self.assertFalse(track_hits)
+            offset, losses = 0, []
+            for a, b, size in zip(pack.cu, pack.cu[1:], pack.sizes):
+                targets = pack.targets[offset:offset+size]
+                seen.append((pack.tokens[a:b], [r-a for r in pack.rows[offset:offset+size]], targets))
+                losses.append(loss(targets))
+                offset += size
+            return losses, [None] * len(losses)
+
+        with patch.object(scoring, "forward_packed", forward):
+            actual = scoring._mmlu_bpb(None, tok, data)
+        self.assertEqual((options, len(seen)), (4000, 1000))
+        self.assertEqual(seen, expected)
+        self.assertEqual(actual, nats / math.log(2) / nbytes)

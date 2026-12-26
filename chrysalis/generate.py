@@ -1,10 +1,9 @@
 """CUDA inference for rental checkpoints. Recompute the prompt at each step."""
 
-import os, time
+import os
 from dataclasses import dataclass, field
 import torch
 from chrysalis.model import TOKENIZER, VOCAB, Seq
-from score import load
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MAX_LEN = 4096

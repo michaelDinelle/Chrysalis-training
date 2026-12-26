@@ -12,7 +12,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from series import checkpoints, current
-from chrysalis.generate import ALTERNATIVES, PRESETS, Sampling, device, generate, load, tokenizer, warm
+from score import load
+from chrysalis.generate import ALTERNATIVES, PRESETS, Sampling, device, generate, tokenizer, warm
 
 
 RUNS, HOST, PORT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runs"), "127.0.0.1", 8687

@@ -72,8 +72,9 @@ class Scaffolded:
     def encode_batch(self, texts, add_special_tokens=True):
         return self._encoded(self.hf.encode_batch(texts, add_special_tokens=add_special_tokens), texts)
 
-    def encode_batch_fast(self, texts, add_special_tokens=True):
-        return self._encoded(self.hf.encode_batch_fast(texts, add_special_tokens=add_special_tokens))
+    def encode_np(self, texts):
+        ids, sizes = self._flat(self.hf.encode_batch_fast(texts, add_special_tokens=True))
+        return ids.astype(np.uint16), sizes
 
     def decode(self, ids, skip_special_tokens=True):
         return self.hf.decode(self.to_hf[np.asarray(ids, np.int64)].tolist(), skip_special_tokens=skip_special_tokens)

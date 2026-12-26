@@ -1,32 +1,86 @@
-import hashlib, io, json, os, sys, time, zlib
-from urllib.parse import quote
+"""Stream, filter and pack the training and validation pools."""
+import bisect
+from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
+import hashlib, io, json, time, zlib
+from multiprocessing import get_context
+from tempfile import TemporaryDirectory
 from pathlib import Path
+from urllib.parse import quote, urlparse
 
 import numpy as np
-import pyarrow.parquet as pq
-import requests
-import zstandard
 
-from prep import data
-from prep.plan import plan
+from chrysalis.recipe import MIXES, phase
 from chrysalis.tok import load
-from prep.selection import pieces, best_fit
+from prep import sources
 
 tok = load("./tokenizer")
 
 
-def encode(ts):
-    a, b = tok._flat(tok.hf.encode_batch_fast(ts, add_special_tokens=True))
-    return a.astype(np.uint16), b
+def plan():
+    """Size each fixed pool from the original 760-update schedule with 4% headroom."""
+    rng = np.random.default_rng(0)
+    need = Counter()
+    for step in range(760):
+        ph = phase(step / 760)
+        w = MIXES[ph]
+        p = np.array(list(w.values()), float)
+        for _ in range(8):
+            for i in rng.choice(len(p), 16, p=p / p.sum()):
+                need[list(w)[i], ph] += 1
+    return {
+        n: {"val": 32, **{k: int(np.ceil(v * 1.04)) for (s, k), v in need.items() if s == n}}
+        for n in sorted({n for n, _ in need})
+    }
 
 
-tok.encode_np = encode
-assert encode(["test"])[0][0] == 0
+def best_fit(lengths, width):
+    """Pack long documents first, filling the tightest bin that still fits."""
+    free, by_free, bins = [], {}, []
+    for i in np.argsort(-np.asarray(lengths), kind="stable"):
+        n = int(lengths[i])
+        j = bisect.bisect_left(free, n)
+        if j < len(free):
+            space = free[j]
+            b = by_free[space].pop()
+            if not by_free[space]:
+                del by_free[space]
+                free.pop(j)
+        else:
+            space, b = width, len(bins)
+            bins.append([])
+        bins[b].append(i)
+        left = space - n
+        if left > 0:
+            if left not in by_free:
+                bisect.insort(free, left)
+                by_free[left] = []
+            by_free[left].append(b)
+    return bins
 
+
+def pieces(tok, texts, urls, source, width, meta):
+    """Repeat BOS and optional source metadata on each piece of a long document."""
+    flat, lens = tok.encode_np(texts)
+    if meta:
+        tags, tag_lens = tok.encode_np([f"{source} {urlparse(u).netloc if u else ''}".strip() for u in urls])
+        tag_at = np.concatenate([[0], np.cumsum(tag_lens)])
+    out, at = [], 0
+    for k, n in enumerate(lens):
+        ids = flat[at : at + n]
+        at += n
+        head = ids[:1]
+        if meta:  # 3, 4: <|reserved_0|>, <|reserved_1|>; the tag without its own <|bos|>
+            head = np.concatenate([head, [3], tags[tag_at[k] + 1 : tag_at[k + 1]], [4]]).astype(np.uint16)
+        body, step = ids[1:], width - len(head)
+        out.extend(np.concatenate([head, body[s : s + step]]) for s in range(0, max(1, len(body)), step))
+    return out
 
 
 class Range(io.RawIOBase):
     def __init__(self, u):
+        import requests
+
         self.u = u
         self.pos = 0
         self.s = requests.Session()
@@ -83,8 +137,11 @@ class Range(io.RawIOBase):
 
 
 def stream(name, val):
-    r, columns, extract, files = data.SOURCES[name]
-    rev = data.REVISIONS[r]
+    import pyarrow.parquet as pq
+    import zstandard
+
+    r, columns, extract, files = sources.SOURCES[name]
+    rev = sources.REVISIONS[r]
     for f in files[:1] if val or len(files) == 1 else files[1:]:
         print(name, "reading", f, flush=True)
         fh = Range(f"https://huggingface.co/datasets/{r}/resolve/{rev}/{quote(f)}")
@@ -101,8 +158,9 @@ def stream(name, val):
                 yield t, row.get("url") or ""
 
 
-def build(name, sizes, destination):
-    folder = destination / name
+def build(name, sizes, scratch):
+    overlap = np.load(scratch / "overlap.npy", mmap_mode="r")
+    folder = scratch / "train" / name
     folder.mkdir(parents=True)
     rng = np.random.default_rng(0)
     seen = set()
@@ -123,7 +181,7 @@ def build(name, sizes, destination):
                     if h in seen:
                         continue
                     seen.add(h)
-                    if data.dirty(t):
+                    if sources.dirty(t, overlap):
                         continue
                     chunk.append((t, u))
                     sz += len(t)
@@ -159,8 +217,22 @@ def build(name, sizes, destination):
 
 
 if __name__ == "__main__":
-    scratch = Path(os.environ["PACK_DIR"])
-    data.EVAL = np.load(scratch / "overlap.npy", mmap_mode="r")
-    sizes = plan()
-    for name in sys.argv[1:]:
-        build(name, sizes[name], scratch / "train")
+    root = Path.cwd()
+    target = root / "data/train"
+    if target.exists():
+        raise FileExistsError(target)
+    assert tok.encode_np(["test"])[0][0] == 0
+    with TemporaryDirectory(dir=root / "data") as tmp:
+        scratch = Path(tmp)
+        np.save(scratch / "overlap.npy", sources.eval_ngrams())
+        sizes = plan()
+        if sizes.keys() != sources.SOURCES.keys():
+            raise ValueError("Training mix and input sources disagree")
+        # Each pool has its own seed and files. Start larger pools first.
+        order = sorted(sizes, key=lambda name: sum(sizes[name].values()), reverse=True)
+        with ProcessPoolExecutor(max_workers=6, mp_context=get_context("spawn")) as pool:
+            jobs = [pool.submit(build, name, sizes[name], scratch) for name in order]
+            for job in jobs:
+                job.result()
+        sources.inputs(root, scratch / "train")
+        (scratch / "train").rename(target)

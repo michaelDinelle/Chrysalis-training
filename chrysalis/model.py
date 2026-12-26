@@ -1,65 +1,19 @@
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from kernels.reference import copy_mix
-from kernels import fp8, metal
-
-try:
-    from torch.nn.attention.varlen import varlen_attn
-    from kernels.depth_attn import dar_attn, dar_layer, dar_read2, dar_write
-    from kernels.moe_balance import quantile_balance
-    from kernels.grouped_gemm import FP8, grouped_linear, grouped_linear_mx, quantize_weight_mx, tile_map
-    from kernels.linear_ce import linear_softcap_ce
-    from kernels.rows import add_rows
-    from kernels.copy import copy_pointer
-except ImportError:
-    from kernels.reference import dar_attn as _dar_attn, dar_read, dar_read2 as _dar_read2, dar_write as _dar_write
-
-    def dar_metal(*ts):
-        return (METAL and not torch.compiler.is_compiling()
-                and all(t is None or torch.is_tensor(t) and metal.dar_fits(t) for t in ts))
-
-    def dar_attn(sources, qs, rows=2048):
-        if dar_metal(sources):
-            return (*metal.dar_attn(sources, qs, 1e-5), sources)
-        n = sources[0].shape[0]
-        if n <= rows:
-            return (*_dar_attn(sources, qs), sources)
-        parts = [_dar_attn([s[a:a + rows] for s in sources], qs) for a in range(0, n, rows)]
-        return torch.cat([o for o, _ in parts], 1), torch.cat([lse for _, lse in parts], 1), sources
-
-    def dar_layer(sources, qs, w, bias, scale, dtype):
-        if dtype == torch.bfloat16 and dar_metal(sources):
-            return (*metal.dar_layer(sources, qs, w, bias, scale, 1e-5), sources)
-        out, lse, sources = dar_attn(sources, qs)
-        x, beta = dar_read(out[0], w, bias, scale)
-        return x.to(dtype), beta, out[1].to(dtype), lse[1], sources
-
-    def dar_read2(out, lse, u, beta, y, q, w, bias, scale, kw, kbias, kscale):
-        if dar_metal(out, u, y):
-            return metal.dar_read2(out, lse, u, beta, y, q, w, bias, scale, kw, kbias, kscale, 1e-5)
-        return _dar_read2(out, lse, u, beta, y, q, w, bias, scale, kw, kbias, kscale)
-
-    def dar_write(u, beta, y, rho, beta2, m, dtype):
-        if dtype == torch.bfloat16 and m.dtype in (torch.bfloat16, torch.float32) and dar_metal(u, y):
-            return metal.dar_write(u, beta, y, rho, beta2, m)
-        return _dar_write(u, beta, y, rho, beta2, m, dtype)
-
-METAL = metal.available()
-
-
-def as_bf16(x):
-    xb = getattr(x, "_bf16", None)
-    return xb if xb is not None else x.to(torch.bfloat16)
-
-
-def fast_mps(x):
-    return (METAL and x.is_mps and torch.is_autocast_enabled("mps") and not torch.is_grad_enabled()
-            and torch.get_autocast_dtype("mps") == torch.bfloat16 and not torch.compiler.is_compiling())
+from chrysalis.kernels.reference import copy_mix
+from chrysalis.kernels import fp8
+import torch.nn.attention.varlen  # noqa: F401 - registers the varlen attention operators
+from chrysalis.kernels.depth_attn import dar_attn, dar_layer, dar_read2, dar_write
+from chrysalis.kernels.moe_balance import quantile_balance
+from chrysalis.kernels.grouped_gemm import FP8, grouped_linear, grouped_linear_mx, quantize_weight_mx, tile_map
+from chrysalis.kernels.linear_ce import linear_softcap_ce
+from chrysalis.kernels.rows import add_rows
+from chrysalis.kernels.copy import copy_pointer
 
 
 VOCAB, HEADS, HEAD_DIM, KV_HEADS, ATTN_EVERY = 65536, 4, 128, 2, 4
@@ -90,31 +44,7 @@ class Seq:
     pos: torch.Tensor
     max_len: int
     cu_cpu: torch.Tensor | None = None
-    parent: list | None = None
-    prefix: dict | None = None
-    capture: dict | None = None
-    plans: dict = field(default_factory=dict, repr=False)
     chunks: torch.Tensor | None = None
-
-
-def _segments(seq):
-    cu = (seq.cu_cpu if seq.cu_cpu is not None else seq.cu64.cpu()).long()
-    parent = torch.tensor(seq.parent, dtype=torch.long) if seq.parent is not None else torch.full((len(cu) - 1,), -1)
-    return cu[:-1], cu[1:] - cu[:-1], parent
-
-
-def tree_taps(seq, dists, tail=0):
-    start, length, parent = _segments(seq)
-    n = int(start[-1] + length[-1])
-    seg = torch.repeat_interleave(torch.arange(len(start)), length)
-    loc, up = torch.arange(n) - start[seg], parent[seg]
-    pstart, plen = start[up.clamp(min=0)], torch.where(up >= 0, length[up.clamp(min=0)], 0)
-    out = []
-    for d in dists:
-        before = d - plen - loc
-        out.append(torch.where(loc >= d, torch.arange(n) - d, torch.where(before <= 0, pstart + plen + loc - d,
-                                                                          torch.where(before <= tail, n + 1 + tail - before, n))))
-    return torch.stack(out)
 
 
 class _Rows(torch.autograd.Function):
@@ -269,22 +199,8 @@ class GatedNorm(nn.Module):
         nn.init.zeros_(self.up.weight)
 
     def forward(self, x):
-        if fast_mps(x) and x.dtype == torch.float32 and x.dim() == 2 and x.shape[1] % 4 == 0:
-            n, nb = metal.gated_norm_in(x, self.norm.w, self.norm.eps)
-            out, out._bf16 = metal.gated_norm_out(n, self.up(F.silu(self.down(nb))))
-            return out
         n = self.norm(x)
         return n * 2 * torch.sigmoid(self.up(F.silu(self.down(n))))
-
-
-def rope_angles(seq, frac, theta, D):
-    key = ("rope", frac, theta, D)
-    if key not in seq.plans:
-        r = int(D * frac) // 2 * 2
-        inv = theta ** (-torch.arange(0, r, 2, device=seq.pos.device, dtype=torch.float32) / r)
-        ang = seq.pos[:, None].float() * inv
-        seq.plans[key] = (ang.cos().contiguous(), ang.sin().contiguous())
-    return seq.plans[key]
 
 
 def rope(x, pos, frac, theta):
@@ -384,264 +300,22 @@ class Attention(nn.Module):
 
     def forward(self, x, seq, idx=None):
         n = x.shape[0]
-        x = as_bf16(x) if fast_mps(x) else x
         g = self.gate(x)
         q, k, v = self.qkv(x).view(n, -1, self.hd).split([self.h, self.kvh, self.kvh], dim=1)
         k = self.canon(k.reshape(n, -1), seq).view_as(k)
         if idx is not None:
-            if fast_mps(x) and idx.dim() == 1:
-                v = metal.mome_values(self.mome.table, self.mome.row(idx), *self.mome.logits(x), v)
-            else:
-                v = v + self.mome(x, idx).to(v.dtype)
-        if fast_mps(x) and q.dtype == torch.bfloat16:
-            cos, sin = rope_angles(seq, ROPE_FRAC, ROPE_THETA, self.hd)
-            q = metal.qk_norm_rope(q, self.qn.w, cos, sin, self.qn.eps)
-            k = metal.qk_norm_rope(k, self.kn.w, cos, sin, self.kn.eps)
-        else:
-            q = rope(self.qn(q), seq.pos, ROPE_FRAC, ROPE_THETA)
-            k = rope(self.kn(k), seq.pos, ROPE_FRAC, ROPE_THETA)
+            v = v + self.mome(x, idx).to(v.dtype)
+        q = rope(self.qn(q), seq.pos, ROPE_FRAC, ROPE_THETA)
+        k = rope(self.kn(k), seq.pos, ROPE_FRAC, ROPE_THETA)
         q, k = q.to(v.dtype), k.to(v.dtype)
-        if x.is_cuda:
-            y = _SinkAttn.apply(q, k, v, self.sink, seq.cu32, seq.max_len)
-            return self.o((y * torch.sigmoid(g).view_as(y)).reshape(n, -1))
-        y, lse = self._attend_packed(q, k, v, seq)
-        if seq.capture is not None:
-            seq.capture[self] = (k[: seq.capture["n"]], v[: seq.capture["n"]])
-        if seq.prefix is not None:
-            y, lse = self._prefix(q, y, lse, *seq.prefix[self])
-        if fast_mps(x):
-            return self.o(metal.attn_gates(y, lse, self.sink, g).reshape(n, -1))
-        y = y * torch.sigmoid(lse - self.sink[:, None]).T[..., None].to(y.dtype)
+        y = _SinkAttn.apply(q, k, v, self.sink, seq.cu32, seq.max_len)
         return self.o((y * torch.sigmoid(g).view_as(y)).reshape(n, -1))
-
-    def _prefix(self, q, y, lse, pk, pv, rows=1024):
-        n, rep, D = q.shape[0], self.h // self.kvh, self.hd
-        k32, vt = pk.float().permute(1, 2, 0), pv.transpose(0, 1)
-        out, out_lse = torch.empty_like(y), torch.empty_like(lse)
-        for a in range(0, n, rows):
-            b = min(rows, n - a)
-            qb = q[a:a + b].view(b, self.kvh, rep, D).permute(1, 2, 0, 3).reshape(self.kvh, rep * b, D)
-            with torch.autocast(q.device.type, enabled=False):
-                s = (qb.float() @ k32) / math.sqrt(D)
-                m = s.logsumexp(-1)
-                y2 = (s.sub_(m[..., None]).exp_().to(pv.dtype) @ vt).float()
-            y2 = y2.view(self.kvh, rep, b, D).permute(2, 0, 1, 3).reshape(b, self.h, D)
-            l1, l2 = lse[:, a:a + b], m.reshape(self.h, b)
-            tot = torch.logaddexp(l1, l2)
-            out[a:a + b] = (y[a:a + b].float() * (l1 - tot).exp().T[..., None] + y2 * (l2 - tot).exp().T[..., None]).to(y.dtype)
-            out_lse[:, a:a + b] = tot
-        return out, out_lse
-
-    def _attend_packed(self, q, k, v, seq):
-        n, rep, D = q.shape[0], self.h // self.kvh, self.hd
-        if METAL and q.is_mps and q.dtype == k.dtype == v.dtype == torch.bfloat16:
-            return metal.attend_pack(q, k, v, attn_work(seq, q.device))
-        y, lse = torch.empty_like(q), torch.empty(self.h, n, device=q.device)
-        q, k, v = (torch.cat([t, t.new_zeros(1, *t.shape[1:])]) for t in (q, k, v))
-        pos = torch.cat([seq.pos, seq.pos.new_full((1,), 1 << 30)])
-        for qrows, krows, sel, dst in attn_plan(seq, q.device):
-            B, Gq, Gk = qrows.shape[0], qrows.shape[1], krows.shape[1]
-            qb = q[qrows].view(B, Gq, self.kvh, rep, D).permute(0, 2, 3, 1, 4).reshape(B, self.kvh, rep * Gq, D)
-            kb, vb = k[krows].transpose(1, 2), v[krows].transpose(1, 2)
-            with torch.autocast(q.device.type, enabled=False):
-                s = (qb.float() @ kb.float().transpose(-1, -2)) / math.sqrt(D)
-            late = pos[krows][:, None, :] > pos[qrows][:, :, None]
-            s = s.view(B, self.kvh, rep, Gq, Gk)
-            if torch.is_grad_enabled():
-                s = s.masked_fill(late[:, None, None], float("-inf"))
-                m = s.logsumexp(-1)
-                p = (s - m[..., None]).exp()
-            else:
-                s.masked_fill_(late[:, None, None], float("-inf"))
-                m = s.logsumexp(-1)
-                p = s.sub_(m[..., None]).exp_()
-            p = p.to(v.dtype).view(B, self.kvh, rep * Gq, Gk)
-            del s
-            o = (p @ vb).view(B, self.kvh, rep, Gq, D).permute(0, 3, 1, 2, 4).reshape(B * Gq, self.h, D)
-            y[dst] = o[sel].to(y.dtype)
-            lse[:, dst] = m.permute(1, 2, 0, 3).reshape(self.h, B * Gq)[:, sel]
-        return y, lse
-
-
-def attn_work(seq, dev):
-    if "attn_work" not in seq.plans:
-        start, length, parent = _segments(seq)
-        up = parent.clamp(min=0)
-        pstart, plen = torch.where(parent >= 0, start[up], 0), torch.where(parent >= 0, length[up], 0)
-        nb = (length + 31) // 32
-        s = torch.repeat_interleave(torch.arange(len(start)), nb)
-        b = torch.arange(len(s)) - torch.repeat_interleave(nb.cumsum(0) - nb, nb)
-        work = torch.stack([start[s] + 32 * b, (length[s] - 32 * b).clamp(max=32), start[s], pstart[s], plen[s]], 1)
-        seq.plans["attn_work"] = work.int().to(dev)
-    return seq.plans["attn_work"]
-
-
-def attn_plan(seq, dev, budget=1 << 22, split=1 << 25):
-    if "attn" not in seq.plans:
-        start, length, parent = _segments(seq)
-        n, groups = int(start[-1] + length[-1]), ([], [])
-        pad = lambda m: -(-m // 64) * 64
-        for i in range(len(start)):
-            own, up = torch.arange(start[i], start[i] + length[i]), int(parent[i])
-            past = own[:0] if up < 0 else torch.arange(start[up], start[up] + length[up])
-            keys = pad(len(past) + len(own))
-            rows = len(own) if pad(len(own)) * keys <= split else max(64, split // keys // 64 * 64)
-            for a in range(0, len(own), max(1, rows)):
-                groups[up >= 0].append((own[a:a + rows], torch.cat([past, own[:a + rows]])))
-        batches = []
-        for group in groups:
-            group = sorted((d for d in group if len(d[0])), key=lambda d: -len(d[1]))
-            i = 0
-            while i < len(group):
-                Gk, Gq, j = pad(len(group[i][1])), pad(len(group[i][0])), i + 1
-                while j < len(group) and (j + 1 - i) * max(Gq, pad(len(group[j][0]))) * Gk <= budget:
-                    Gq, j = max(Gq, pad(len(group[j][0]))), j + 1
-                qrows, krows = torch.full((j - i, Gq), n), torch.full((j - i, Gk), n)
-                for b, (qr, kr) in enumerate(group[i:j]):
-                    qrows[b, :len(qr)], krows[b, :len(kr)] = qr, kr
-                real = qrows.flatten() < n
-                batches.append(tuple(t.to(dev) for t in (qrows, krows, torch.nonzero(real).flatten(), qrows.flatten()[real])))
-                i = j
-        seq.plans["attn"] = batches
-    return seq.plans["attn"]
-
-
-@torch.library.custom_op("chrysalis::unit_lower_inverse", mutates_args=())
-def unit_lower_inverse(lower: torch.Tensor) -> torch.Tensor:
-    if METAL and lower.is_mps and lower.shape[-1] == lower.shape[-2] == 64 and lower.dtype == torch.float32:
-        return metal.unit_lower_inverse(lower)
-    eye = torch.eye(lower.shape[-1], device=lower.device, dtype=lower.dtype).expand_as(lower)
-    return torch.linalg.solve_triangular(eye + lower, eye, upper=False, unitriangular=True).contiguous()
-
-
-@unit_lower_inverse.register_fake
-def _(lower):
-    return torch.empty_like(lower, memory_format=torch.contiguous_format)
-
-
-def _unit_lower_inverse_setup(ctx, inputs, output):
-    ctx.save_for_backward(output)
-
-
-def _unit_lower_inverse_backward(ctx, grad):
-    inv, = ctx.saved_tensors
-    return -(inv.mT @ grad @ inv.mT)
-
-
-unit_lower_inverse.register_autograd(_unit_lower_inverse_backward, setup_context=_unit_lower_inverse_setup)
-
-
-def lay(x, plan, chunk=64):
-    x = torch.cat([x, x.new_zeros(1, *x.shape[1:])])[plan["rows"]]
-    return x.view(-1, chunk, *x.shape[1:]).transpose(1, 2)
-
-
-def _within_chunks(q, k, v, g, beta):
-    kb, v = k * beta[..., None], v * beta[..., None]
-    g = g.cumsum(-1)
-    decay = (g[..., :, None] - g[..., None, :]).tril().exp().tril()
-    A = unit_lower_inverse(((kb @ k.transpose(-1, -2)) * decay).tril(-1))
-    u, w = A @ v, A @ (kb * g.exp()[..., None])
-    del A, kb, v
-    qg, kd = q * g.exp()[..., None], k * (g[..., -1:] - g).exp()[..., None]
-    P, gl = ((q @ k.transpose(-1, -2)) * decay).tril(), g[..., -1].exp()
-    bf = torch.bfloat16
-    return u.float(), w.float(), qg.to(bf).float(), kd.to(bf).float(), P.to(bf).float(), gl
-
-
-_within_chunks_fused = None
-
-
-def within_chunks(*args):
-    global _within_chunks_fused
-    if _within_chunks_fused is None:
-        torch._dynamo.config.cache_size_limit = max(torch._dynamo.config.cache_size_limit, 64)
-        _within_chunks_fused = torch.compile(_within_chunks, dynamic=False)
-    return _within_chunks_fused(*args)
-
-
-def chunk_gated_delta_packed(q, k, v, g, beta, plan, init=None, keep=False):
-    H, D = q.shape[1], q.shape[3]
-    if METAL and q.is_mps and D == 128 and torch.is_autocast_enabled("mps"):
-        u, w, qg, kd, P, gl = within_chunks(q, k, v, g, beta)
-        o = torch.empty_like(u)
-        first, nch, src = plan["root_kernel"]
-        S = metal.gdn_recurrence(w, u, qg, kd, P, gl, first, nch, src if init is None else torch.zeros_like(src),
-                                 w if init is None else init, o, keep=bool(plan["child_steps"]) or keep)
-        metal.gdn_recurrence(w, u, qg, kd, P, gl, *plan["child_kernel"], S, o, keep=False)
-        return (o, S) if keep else o
-    kb, v = k * beta[..., None], v * beta[..., None]
-    g = g.cumsum(-1)
-    decay = (g[..., :, None] - g[..., None, :]).tril().exp().tril()
-    A = unit_lower_inverse(((kb @ k.transpose(-1, -2)) * decay).tril(-1))
-    u, w = A @ v, A @ (kb * g.exp()[..., None])
-    del A, kb, v
-    qg, kd = q * g.exp()[..., None], k * (g[..., -1:] - g).exp()[..., None]
-    P, gl = ((q @ k.transpose(-1, -2)) * decay).tril(), g[..., -1].exp()
-    del decay
-    o = torch.empty_like(u)
-
-    def run(S, steps):
-        for off, c in steps:
-            i = slice(off, off + c)
-            vn = u[i] - w[i] @ S[:c]
-            o[i] = qg[i] @ S[:c] + P[i] @ vn
-            S = torch.cat([S[:c] * gl[i, :, None, None] + kd[i].transpose(-1, -2) @ vn, S[c:]])
-        return S
-
-    S = run(q.new_zeros(plan["roots"], H, D, D) if init is None else init.expand(plan["roots"], H, D, D).contiguous(),
-            plan["root_steps"])
-    run(S[plan["child_state"]], plan["child_steps"])
-    return (o, S) if keep else o
-
-
-def gdn_plan(seq, dev, chunk=64):
-    if "gdn" not in seq.plans:
-        start, length, parent = _segments(seq)
-        n = int(start[-1] + length[-1])
-        tail = seq.prefix is not None
-        taps = list(tree_taps(seq, (3, 2, 1), 3 if tail else 0))
-        if tail:
-            taps = [torch.cat([t, torch.full((4,), n)]) for t in taps]
-        rows, rank, total, plan = [], torch.zeros(len(start), dtype=torch.long), 0, {}
-        for name, ids in (("root", torch.nonzero(parent < 0).flatten()), ("child", torch.nonzero(parent >= 0).flatten())):
-            nch, order = ((length[ids] + chunk - 1) // chunk).sort(descending=True, stable=True)
-            ids, steps = ids[order], []
-            rank[ids] = torch.arange(len(ids))
-            if name == "root":
-                plan["root_rank"] = rank.clone()
-            for j in range(int(nch[0]) if len(ids) else 0):
-                c, at = int((nch > j).sum()), j * chunk + torch.arange(chunk)
-                rows.append(torch.where(at < length[ids[:c], None], start[ids[:c], None] + at, n).flatten())
-                steps.append((total, c))
-                total += c
-            state = rank[parent[ids]] if name == "child" else torch.full((len(ids),), -1)
-            plan[name + "_steps"] = steps
-            plan[name + "_kernel"] = [torch.tensor([s for s, _ in steps], dtype=torch.int32).to(dev),
-                                      nch.int().to(dev), state.int().to(dev)]
-            if name == "child":
-                plan["child_state"] = state.to(dev)
-        rows = torch.cat(rows + [torch.full((-total % 64 * chunk,), n)])
-        real = rows < n
-        inv = torch.empty(n, dtype=torch.long)
-        inv[rows[real]] = torch.nonzero(real).flatten()
-        seq.plans["gdn"] = dict(plan, roots=int((parent < 0).sum()), rows=rows.to(dev), inv=inv.to(dev),
-                                taps=torch.stack(taps).to(dev))
-    return seq.plans["gdn"]
-
-
-class ShortConv(nn.Conv1d):
-    def __init__(self, hidden_size, kernel_size, activation="silu"):
-        super().__init__(hidden_size, hidden_size, kernel_size, groups=hidden_size, bias=False, padding=kernel_size - 1)
 
 
 class LinearAttention(nn.Module):
     def __init__(self, c):
         super().__init__()
-        try:
-            from fla.modules import ShortConvolution
-        except ImportError:
-            ShortConvolution = ShortConv
+        from fla.modules import ShortConvolution
 
         self.h, self.hd = HEADS, HEAD_DIM
         self.qkv = Proj(c.d, 3 * self.h * self.hd, heads=3 * self.h)
@@ -660,10 +334,8 @@ class LinearAttention(nn.Module):
         return torch.sigmoid(g.view(-1, self.h, self.hd))
 
     def forward(self, x, seq, idx=None):
-        if not x.is_cuda:
-            return self._packed(x, seq)
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-        from kernels import gdn
+        from chrysalis.kernels import gdn  # noqa: F401 - sets the FLA tile choices on first use.
 
         n = x.shape[0]
         gate = self.gate(x)
@@ -679,48 +351,6 @@ class LinearAttention(nn.Module):
         o = self.onorm(o[0]) * self._gate(gate)
         return self.o(o.reshape(n, -1))
 
-    @torch.no_grad()
-    def _gate_tables(self):
-        if getattr(self, "_tables", None) is None:
-            every = metal.bf16_values(self.A_log.device).float()
-            decay = (-self.A_log.exp() * F.softplus(every.view(-1, 1).expand(-1, self.h) + self.dt_bias)).to(torch.bfloat16)
-            self._tables = (decay.float().T.contiguous(), torch.sigmoid(every.view(-1, 1)).to(torch.bfloat16).float().flatten())
-        return self._tables
-
-    def _packed(self, x, seq):
-        plan, n, bf = gdn_plan(seq, x.device), x.shape[0], torch.bfloat16
-        fast = fast_mps(x)
-        x = as_bf16(x) if fast else x
-        u = self.qkv(x)
-        if seq.capture is not None:
-            seq.capture[self] = {"tail": u[seq.capture["n"] - 3: seq.capture["n"]]}
-        uc = u if seq.prefix is None else torch.cat([u, u.new_zeros(1, u.shape[1]), seq.prefix[self]["tail"]])
-        if fast:
-            g, beta = metal.gdn_gates(self.a(x), self.b(x), *self._gate_tables(), plan["rows"])
-        else:
-            beta = torch.sigmoid(self.b(x).float()).to(bf).float()
-            decay = (-self.A_log.exp() * F.softplus(self.a(x).float() + self.dt_bias)).to(bf).float()
-            g, beta = lay(decay, plan), lay(beta, plan)
-        if METAL and x.is_mps:
-            q, k, v = metal.gdn_prep(uc, self.conv.weight.float(), plan["taps"], plan["rows"])
-        else:
-            w, ue = self.conv.weight.float()[:, 0], uc if seq.prefix is not None else torch.cat([u, u.new_zeros(1, u.shape[1])])
-            y = F.silu(sum(ue[t[:n]].float() * w[:, j] for j, t in enumerate(plan["taps"])) + u.float() * w[:, 3]).to(bf)
-            q, k, v = y.view(n, 3, self.h, self.hd).unbind(1)
-            q = F.normalize(q.float(), dim=-1).to(bf).float() * self.hd ** -0.5
-            k, v = F.normalize(k.float(), dim=-1).to(bf).float(), v.to(bf).float()
-            q, k, v = lay(q, plan), lay(k, plan), lay(v, plan)
-        init = seq.prefix[self]["S"] if seq.prefix is not None else self.h0.float()[None]
-        o = chunk_gated_delta_packed(q, k, v, g, beta, plan, init, keep=seq.capture is not None)
-        if seq.capture is not None:
-            o, S = o
-            seq.capture[self]["S"] = S[int(plan["root_rank"][0])][None]
-        if fast_mps(x):
-            return self.o(metal.gdn_out_norm(o, plan["inv"], self.gate(x), self.onorm.w, self.onorm.eps))
-        o = o.transpose(1, 2).reshape(-1, self.h, self.hd)[plan["inv"]]
-        o = self.onorm(o.to(bf)) * self._gate(self.gate(x))
-        return self.o(o.reshape(n, -1))
-
 
 class MLP(nn.Module):
     def __init__(self, c):
@@ -728,7 +358,7 @@ class MLP(nn.Module):
         self.up, self.down = Proj(c.d, 3 * c.d_ff // 2), Proj(3 * c.d_ff // 2, c.d, zero=True)
 
     def forward(self, x):
-        return self.down(F.relu(self.up(as_bf16(x) if fast_mps(x) else x)).square())
+        return self.down(F.relu(self.up(x)).square())
 
 
 def dual_query(d):
@@ -764,21 +394,9 @@ class Canon(nn.Module):
         self.w = nn.Parameter(torch.zeros(self.K, dim))
 
     def forward(self, x, seq):
-        back, w = self.K - 1, self.w.float()
-        pre = seq.prefix[self] if seq.prefix is not None else None
-        if seq.capture is not None:
-            seq.capture[self] = x[seq.capture["n"] - back: seq.capture["n"]]
-        if seq.parent is not None or pre is not None:
-            key = ("canon", back)
-            if key not in seq.plans:
-                seq.plans[key] = tree_taps(seq, range(1, self.K), back if pre is not None else 0).to(x.device)
-            xx = torch.cat([x, x.new_zeros(1, x.shape[1])] + ([pre] if pre is not None else []))
-            taps = [xx[r] for r in seq.plans[key]]
-        elif torch.is_grad_enabled():
+        if torch.is_grad_enabled():
             return torch.utils.checkpoint.checkpoint(self._conv, x, seq.pos, use_reentrant=False)
-        else:
-            return self._conv(x, seq.pos)
-        return (x.float() * (1 + w[0]) + sum(t.float() * w[j + 1] for j, t in enumerate(taps))).to(x.dtype)
+        return self._conv(x, seq.pos)
 
     def _conv(self, x, pos):
         w = self.w.float()
@@ -797,15 +415,8 @@ class Bigram(nn.Module):
         self.lam = nn.Parameter(torch.tensor(0.1))
 
     def forward(self, idx, seq):
-        pre = seq.prefix[self] if seq.prefix is not None else None
-        if seq.capture is not None:
-            seq.capture[self] = idx[seq.capture["n"] - 1: seq.capture["n"]]
         if idx.dim() == 2:
             prev = torch.cat([shift(idx[:, -1:], 1, seq.pos, -1), idx[:, :-1]], 1)
-        elif seq.parent is not None or pre is not None:
-            if "bigram" not in seq.plans:
-                seq.plans["bigram"] = tree_taps(seq, [1], 1 if pre is not None else 0)[0].to(idx.device)
-            prev = torch.cat([idx, idx.new_full((1,), -1)] + ([pre] if pre is not None else []))[seq.plans["bigram"]]
         else:
             prev = shift(idx, 1, seq.pos, -1)
         rows = bigram_rows(idx.clamp(min=0), prev, len(self.table))
@@ -848,8 +459,6 @@ class MoE(nn.Module):
                 if w.grad is None and w.requires_grad:
                     w.grad = torch.zeros_like(w)
                     self.stage[name] = torch.empty_like(w, dtype=torch.bfloat16) if w.is_cuda else None
-        if self._synced == "lean":
-            return
         key = (fp8._steps[0],) + tuple((w._version, w.data_ptr()) for w in (self.w_gu, self.w_down))
         if key != self._synced:
             for name in ("gu", "down"):
@@ -865,13 +474,6 @@ class MoE(nn.Module):
                 getattr(self, buf + name).copy_(val)
         else:
             getattr(self, "wb_" + name).copy_(w)
-
-    @torch.no_grad()
-    def drop_masters(self):
-        self.sync()
-        for w in (self.w_gu, self.w_down):
-            w.data = torch.empty(0, dtype=w.dtype, device=w.device)
-        self._synced = "lean"
 
     def use_fp8(self):
         self.fp8, self._synced = True, None
@@ -890,13 +492,10 @@ class MoE(nn.Module):
         if not torch.compiler.is_compiling():
             self.sync(torch.is_grad_enabled())
         n, d = x.shape
-        xb = as_bf16(x) if fast_mps(x) else x
-        scores = torch.sqrt(F.softplus(self.router(xb).float()))
+        scores = torch.sqrt(F.softplus(self.router(x).float()))
         idx = (scores + self.bias).topk(self.k, dim=-1).indices
         w = scores.gather(1, idx)
         w = w / w.sum(-1, keepdim=True) * self.scale
-        if not x.is_cuda:
-            return self._experts_portable(x, idx, w, xb) + self.shared(xb)
         e = idx.flatten()
         order = torch.argsort(e.to(torch.uint8) if self.E <= 256 else e, stable=True)
         inv = torch.empty_like(order).scatter_(0, order, torch.arange(order.numel(), device=order.device))
@@ -909,47 +508,6 @@ class MoE(nn.Module):
         out = self._experts(xb, order, inv, offs, tiles)
         y = (out.view(n, self.k, d).float() * w[..., None]).sum(1)
         return y.to(x.dtype) + self.shared(x)
-
-    def _experts_portable(self, x, idx, w, xb=None):
-        xb = (x if xb is None else xb).to(torch.bfloat16)
-        if idx.numel() <= 64:
-            h = self._act(torch.einsum("nd,nkfd->nkf", xb, self.wb_gu[idx]))
-            return (torch.einsum("nkf,nkdf->nkd", h, self.wb_down[idx]).float() * w[..., None]).sum(1).to(x.dtype)
-        n = x.shape[0]
-        if n * self.E <= 65536:
-            h = self._act((xb @ self.wb_gu.view(-1, x.shape[1]).T).view(n, self.E, -1))
-            out = torch.bmm(h.transpose(0, 1), self.wb_down.transpose(1, 2))
-            weight = torch.zeros(n, self.E, device=x.device).scatter(1, idx, w)
-            return (out.float() * weight.T[..., None]).sum(0).to(x.dtype)
-        e = idx.flatten()
-        order = torch.argsort(e, stable=True)
-        count = torch.zeros(self.E, dtype=e.dtype, device=e.device).scatter_add_(0, e, torch.ones_like(e))
-        padded = (count + 255) // 256 * 256
-        offs, es = padded.cumsum(0), e[order]
-        if x.is_mps:
-            host, ready = offs.int().to("cpu", non_blocking=True), torch.mps.Event()
-            ready.record()
-        dest = torch.arange(len(e), device=e.device) - (count.cumsum(0) - count)[es] + (offs - padded)[es]
-        pos, src = torch.empty_like(dest), torch.full((len(e) + 256 * self.E,), n, device=e.device)
-        pos[order], src[dest] = dest, order // self.k
-        xs = torch.cat([xb, xb.new_zeros(1, x.shape[1])])[src]
-        if x.is_mps:
-            torch.mps.Event().record()
-            ready.synchronize()
-            offs = host
-        else:
-            offs = offs.int()
-        gu = torch._grouped_mm(xs, self.wb_gu.transpose(1, 2), offs=offs)
-        if x.is_mps:
-            torch.mps.Event().record()
-        h = self._act(gu)
-        out = torch._grouped_mm(h, self.wb_down.transpose(1, 2), offs=offs)
-        if METAL and x.is_mps:
-            return metal.moe_combine(out, pos, w).to(x.dtype)
-        y = 0
-        for j in idx.argsort(-1).unbind(1):
-            y = y + w.gather(1, j[:, None]) * out[pos.view(n, self.k).gather(1, j[:, None])[:, 0]].float()
-        return y.to(x.dtype)
 
     def _experts(self, xb, order, inv, offs, tiles):
         gu = self._grouped("gu", xb, offs, tiles, x_rows=(order // self.k).int(), inv=inv)
@@ -1103,18 +661,15 @@ class Model(nn.Module):
 
     def mixture(self, h, idx, seq):
         q, k = self.pointer.project(h)
-        keys, tok, n = k, idx, len(idx)
-        if seq.prefix is not None:
-            keys, tok = (torch.cat([a, b]) for a, b in zip(seq.prefix[self.pointer], (k, idx)))
-        _, length, parent = _segments(seq)
-        seg = torch.repeat_interleave(torch.arange(len(length)), length).to(idx.device)
-        up, at, P = parent.to(idx.device), torch.arange(n, device=idx.device), len(tok) - n
+        cu = seq.cu_cpu if seq.cu_cpu is not None else seq.cu64.cpu()
+        lengths = cu.long().diff()
+        seg = torch.repeat_interleave(torch.arange(len(lengths)), lengths).to(idx.device)
+        at = torch.arange(len(idx), device=idx.device)
 
         def valid(rows):
-            s = seg[rows][:, None]
-            own = ((seg[None, :] == s) & (at[None, :] < rows[:, None])) | (seg[None, :] == up[s])
-            return torch.cat([own.new_ones(len(rows), P), own], 1)
-        return lambda logits, rows: self.pointer.log_mix(logits, q[rows], keys, tok, valid(rows))
+            return (seg[None, :] == seg[rows, None]) & (at[None, :] < rows[:, None])
+
+        return lambda logits, rows: self.pointer.log_mix(logits, q[rows], k, idx, valid(rows))
 
     def trunk(self, idx, seq):
         if not torch.compiler.is_compiling():
@@ -1141,26 +696,14 @@ class Model(nn.Module):
         dev = x.device.type
         act = torch.get_autocast_dtype(dev) if torch.is_autocast_enabled(dev) else x.dtype
         qs = self.queries()
-        buf = (x.new_empty(len(self.blocks) + 1, x.shape[0], 2, x.shape[1], dtype=dt)
-               if not x.is_cuda and not torch.is_grad_enabled() else None)
-
-        def add(sources, x):
-            if buf is None:
-                return sources + [x]
-            buf[len(sources)] = x
-            return buf[:len(sources) + 1]
-
-        sources = add([], x.to(dt)[:, None].expand(-1, 2, -1))
+        sources = [x.to(dt)[:, None].expand(-1, 2, -1)]
         for i, b in enumerate(self.blocks):
             d = self._blocks[i].dar1
             x, beta, o, lse, sources = dar_layer(sources, qs[i], d.w, d.bias, d.scale, act)
             x = b(x, seq, idx, (beta, o, lse, qs[i][1], dt))
-            sources = add(sources, x)
+            sources = sources + [x]
         o, lse, _ = dar_attn(sources, qs[-1])
-        h = self.tail(o)
-        if seq.capture is not None:
-            seq.capture[self.pointer] = (self.pointer.project(h)[1][:seq.capture["n"]], idx[:seq.capture["n"]])
-        return h
+        return self.tail(o)
 
     def queries(self):
         return [b.queries() for b in self._blocks] + [self.final_dar[None]]

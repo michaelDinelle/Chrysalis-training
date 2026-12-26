@@ -107,23 +107,48 @@ def diagnostics(row):
     return {label: float(row[field]) for field, label in COLUMNS.items() if row[field] != ""}
 
 
+def stage_recipe(root, stage, before, after):
+    """A win or a deletion can change which recipe belongs in Git."""
+    if not before or not after or before["run"] == after["run"]:
+        return []
+    old, new = (root / row["source"] for row in (before, after))
+    # A history-only checkout can delete a record without downloaded artifacts.
+    if not (root / "chrysalis").is_dir() or not old.is_dir() or not new.is_dir():
+        return []
+    targets = [Path("chrysalis") / name for name in SOURCES]
+    (stage / "chrysalis").mkdir()
+    for target in targets:
+        name = target.name
+        for path in (old / name, new / name, root / target):
+            if path.resolve() != path or not path.is_file() or not path.stat().st_size:
+                raise ValueError(f"invalid recipe file {path}")
+        if (root / target).read_bytes() != (old / name).read_bytes():
+            raise ValueError(f"preserve edits to {target} before changing champion")
+        (stage / target).write_bytes((new / name).read_bytes())
+    return targets
+
+
 def write_rows(root, rows):
-    # Call only under the trial lock. Readers see either the old or the new ledger.
-    path = root / "results.tsv"
-    with tempfile.NamedTemporaryFile(dir=root, mode="w", delete=False) as f:
-        tmp = Path(f.name)
-        try:
+    """Build the graph and accepted recipe from the new table under the trial lock."""
+    from progress import render
+
+    before = champion(root)
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        stage = Path(tmp)
+        with (stage / "results.tsv").open("w") as f:
             writer = csv.DictWriter(f, FIELDS, delimiter="\t", lineterminator="\n",
                                     quoting=csv.QUOTE_NONE, quotechar=None)
             writer.writeheader()
             writer.writerows(rows)
             f.flush()
             os.fsync(f.fileno())
-            if path.exists():
-                tmp.chmod(path.stat().st_mode & 0o777)
-            os.replace(tmp, path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        render(stage)
+        after = champion(stage)
+        files = stage_recipe(root, stage, before, after)
+        for file in [*files, "progress.svg", "results.tsv"]:
+            if (root / file).is_file():
+                (stage / file).chmod((root / file).stat().st_mode & 0o777)
+            os.replace(stage / file, root / file)
 
 
 def append(root, row):

@@ -5,7 +5,7 @@ import torch
 import triton
 import triton.language as tl
 
-from kernels.fp8 import E4M3, E5M2, _quantize_weight, cast as fp8_cast, scale as fp8_scale
+from chrysalis.kernels.fp8 import E4M3, E5M2, _quantize_weight, cast as fp8_cast, scale as fp8_scale
 
 
 @triton.jit

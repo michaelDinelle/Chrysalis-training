@@ -1,83 +1,23 @@
 """One isolated trial per run command. No model or CUDA imports in the controller."""
 
 import signal, tempfile
-import argparse, ast, fcntl, json, math, os, shutil, subprocess, sys, time
+import argparse, fcntl, json, math, os, shutil, subprocess, sys, time
 from pathlib import Path
-from budget import BATCH, BAG, COLD, DECAY_START, SECONDS
+from chrysalis.recipe import BATCH, BAG, COLD, SECONDS
 from series import ROOT, SOURCES, append, current, history, add_report, complete, improves
-from progress import render
-from prep.verify import FROZEN, inputs, nonempty
+from prep.sources import inputs, nonempty
 
 RATE = 0.46946296296296297
+FROZEN = ("train.py", "score.py", "chrysalis/__init__.py", "chrysalis/recipe.py",
+          "chrysalis/data.py", "chrysalis/tok.py")
 
 
-def constants(path):
-    found = {}
-    for node in ast.parse(open(os.path.join(ROOT, path)).read()).body:
-        if isinstance(node, ast.Assign) and len(node.targets) == 1:
-            t, v = node.targets[0], node.value
-            for name, x in (
-                zip(t.elts, v.elts) if isinstance(t, ast.Tuple) and isinstance(v, ast.Tuple) else [(t, v)]
-            ):
-                if isinstance(x, ast.Call) and getattr(x.func, "id", None) == "dict":
-                    x = ast.Dict([ast.Constant(k.arg) for k in x.keywords], [k.value for k in x.keywords])
-                elif isinstance(x, ast.Call) and getattr(x.func, "id", None) == "Config":
-                    x = ast.List(x.args)
-                try:
-                    found[name.id] = ast.literal_eval(x)
-                except (AttributeError, ValueError):
-                    pass
-    return found
-
-
-def settings(out):
-    m, t, o = (
-        constants(out / "chrysalis/model.py"),
-        constants("train.py"),
-        constants(out / "chrysalis/optim.py"),
-    )
-    d, layers, d_ff = m["CONFIG"]
-    mix = lambda x: ",".join(f"{k}={v}" for k, v in x.items())
-    pools = {}
-    for f in Path("data/train").glob("*/*.bin"):
-        if f.name != "val.bin":
-            pools[f.parent.name] = pools.get(f.parent.name, 0) + f.stat().st_size // 2
-    return dict(
-        config=dict(
-            d=d,
-            layers=layers,
-            d_ff=d_ff,
-            vocab=m["VOCAB"],
-            heads=m["HEADS"],
-            head_dim=m["HEAD_DIM"],
-            kv_heads=m["KV_HEADS"],
-            attn_every=m["ATTN_EVERY"],
-            rope_frac=m["ROPE_FRAC"],
-            attn_gate=True,
-            sink=True,
-            gated_norm=True,
-            softcap=m["SOFTCAP"],
-            moe_experts=m["EXPERTS"],
-            moe_topk=m["TOPK"],
-            moe_shared=1,
-            moe_every=2,
-            mome_rows=m["MOME_ROWS"],
-            mome_slots=m["MOME_SLOTS"],
-            residual="dar",
-        ),
-        args=dict(
-            batch_tokens=BATCH,
-            seq_len=t["SEQ"],
-            lr=o["LR"],
-            warmup=t["WARMUP"],
-            decay_frac=1 - DECAY_START,
-            wd=o["WD"],
-            clip=t["CLIP"],
-            mix=mix(t["MIX"]),
-            decay_mix=mix(t["DECAY_MIX"]),
-        ),
-        pools=pools,
-    )
+def runtime(root):
+    """Only code needed to train and evaluate a checkpoint, including its CUDA kernels."""
+    kernels = sorted((root / "chrysalis/kernels").glob("*.py"))
+    if not kernels:
+        raise ValueError("missing CUDA kernels")
+    return [*FROZEN, *(p.relative_to(root) for p in kernels)]
 
 
 def require(ok, reason):
@@ -87,15 +27,24 @@ def require(ok, reason):
 
 def verify(root=ROOT):
     inputs(root)
-    for name in ("train.py", "score.py", "diagnostics.py", "budget.py", "chrysalis/model.py", "chrysalis/optim.py"):
-        nonempty(root / name)
-    return current(root)
+    for name in runtime(root):
+        path = root / name
+        if path.name != "__init__.py":
+            nonempty(path)
+    best = current(root)
+    for name in SOURCES:
+        path = root / "chrysalis" / name
+        nonempty(path)
+        if best:
+            require(path.read_bytes() == (root / best["source"] / name).read_bytes(),
+                    f"{name} differs from the champion. Preserve your edits and check the trial source.")
+    return best
 
 
 def prepare(root=ROOT):
     best = verify(root)
     require(best, "Run the unmodified baseline first")
-    src = root / best["source"]
+    src = root / "chrysalis"
     draft = root / "candidate"
     draft.mkdir()
     for n in SOURCES:
@@ -195,14 +144,14 @@ def check_snapshot(root, row):
     verify(root)
     out = root / "runs" / row["run"]
     require(not out.is_symlink() and not (out / "final").is_symlink(), "unexpected trial link")
-    require(all((out / n).resolve() == (root / n).resolve() for n in ("kernels", "tokenizer", "data")),
+    require(all((out / n).resolve() == (root / n).resolve() for n in ("tokenizer", "data")),
             "changed trial links")
     require(row["source"] == f"runs/{row['run']}/chrysalis" and
             row["checkpoint"] == f"runs/{row['run']}/final", "unexpected trial paths")
-    for n in (*FROZEN, "chrysalis/model.py", "chrysalis/optim.py", "final/model.safetensors", "final/meta.json"):
+    for n in (*runtime(root), *("chrysalis/" + n for n in SOURCES), "final/model.safetensors", "final/meta.json"):
         path = out / n
         require(path.resolve() == path and path.is_file(), "missing or linked trial file")
-        if n != "chrysalis/__init__.py":
+        if path.name != "__init__.py":
             nonempty(path)
     measured_run = measured(out)
     require(all(measured_run[k] == int(row[k]) for k in ("steps", "tokens")), "different checkpoint")
@@ -225,9 +174,9 @@ def diagnose(name, root=ROOT):
     start = time.monotonic()
     try:
         # Import the trial's model and scorer from its own directory.
-        with (out / "diagnostics.log").open("a") as log, (root / "diagnostics.py").open() as src, \
+        with (out / "diagnostics.log").open("a") as log, \
                 tempfile.TemporaryFile(mode="w+") as result:
-            child(out, [sys.executable, "-B", "-"], 2400, stdin=src, stdout=result, stderr=log,
+            child(out, [sys.executable, "-B", "score.py", "--diagnostics"], 2400, stdout=result, stderr=log,
                   env={**os.environ, "OMP_NUM_THREADS":"4", "RAYON_NUM_THREADS":"3", "PYTHONPATH":""})
             result.seek(0)
             scored = json.loads(result.read().splitlines()[-1])
@@ -238,7 +187,6 @@ def diagnose(name, root=ROOT):
         add_report(root, name, None, time.monotonic() - start, rate)
         print(f"Incomplete diagnostics. Retry with .venv/bin/python run.py diagnose {name}", file=sys.stderr)
         raise
-    render(root)
     if row["status"] == "discard":
         shutil.rmtree(out / "final")
     print(json.dumps(scored["bench"]), flush=True)
@@ -283,17 +231,18 @@ def trial(description, root=ROOT, lock=None):
                     "unchanged candidate")
             row["parent"] = best["run"]
             draft.rename(saved)
+            (saved / "parent").unlink()
         else:
             require(not (root / "candidate").exists(), "first run must be the stock baseline")
             saved.mkdir()
             for n in SOURCES:
                 shutil.copyfile(src / n, saved / n)
         row["source"] = str(saved.relative_to(root))
-        for n in FROZEN:
+        (saved / "kernels").mkdir()
+        for n in runtime(root):
             shutil.copyfile(root / n, out / n)
-        for n in ("kernels", "tokenizer", "data"):
+        for n in ("tokenizer", "data"):
             (out / n).symlink_to("../../" + n, target_is_directory=True)
-        (out / "settings.json").write_text(json.dumps(settings(out)))
         start = time.monotonic()
         process(out, "train", 1800)
         row.update(measured(out))
@@ -319,7 +268,6 @@ def trial(description, root=ROOT, lock=None):
             shutil.rmtree(out / "final")
         if (out / ".cache").is_dir():
             shutil.rmtree(out / ".cache")
-        render(root)
         print(row["status"], row.get("val_bpb", ""), flush=True)
     diagnose(name, root)
     return history(root)[-1]

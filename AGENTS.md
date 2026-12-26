@@ -1,15 +1,30 @@
-# Why Chrysalis exists
+# Chrysalis
 
-We want the best generalization from scratch for a fixed amount of compute and money. We measure progress by reducing final held-out bits per byte (BPB) across comparable experiments.
+Lower final held-out bits per byte (BPB) at the same compute budget. Every published trial should contain the recipe that can train the surviving champion from scratch. Keep the tree small. For each file, identify the behavior it enables or protects. Remove dead paths and put small helpers beside their callers.
 
-## Standing agreement
+## Working agreement
 
-- Require explicit user approval before changing dashboard or playground UI. README, scoring and backend requests grant no UI permission. If scope is unclear, stop before editing and show the exact proposed diff and its purpose for approval. Check frontend diffs before and after, preserving unrelated edits.
-- Work entirely on the rental in `/root/chrysalis` on `rental-only`. Keep source, inputs, training, scoring, dashboards, logs, weights and outputs there. Use SSH for control and private viewing. Never copy project files locally or expose credentials.
-- Inspect the working tree, input provenance, real code, past results and relevant primary sources first. Resolve routine issues independently and verify results. Ask only for genuine blockers or consequential scope changes. Preserve user edits. Get authorization before spending, experimenting, changing the rental, committing or pushing. Allow for startup, evaluation and idle charges in the budget.
-- Before simplifying a workflow, inventory existing behavior in code and check downstream consumers, including the original benchmark cards. A change to ranking never authorizes dropping measurements or changing UI.
-- Follow [program.md](program.md) for every trial. Test one evidence-based hypothesis against the accepted recipe. Initialize fresh with seed 0. No teachers, saved initial weights or extra training. Preserve kernels, dashboard and playground interfaces unless explicitly requested. Never hide outcomes through UI changes.
-- Freeze hardware, timing, data, tokenizer, scoring and protocol for this series. Never tune against held-out examples. Keep fixtures in temporary isolated directories. Tests cannot establish a baseline.
-- [results.tsv](results.tsv) is the sole live history. The first valid full stock trial establishes the baseline. Only final Validation bits per byte selects the champion. Keep only a strict unrounded improvement. Preserve ties and worse scores. Failures and refusals never win or add graph points. The README plots all six final measurements across experiments. User-confirmed deletion removes the selected record and files and clears direct parent links. GitHub reflects only the last published snapshot. Within-run loss is diagnostic only.
-- Train once, evaluate that exact checkpoint fully, then proceed to the next authorized trial. A complete report requires final validation BPB and five diagnostics. CORE measures chance-adjusted accuracy across 22 tasks. MMLU, GSM8K, MATH and HumanEval measure bits per byte. Diagnostics never affect the keep decision. Keep missing diagnostics pending or incomplete and retain the checkpoint for retry. Never impute scores. Fill only the diagnostic fields in the existing row.
-- Finish by verifying the row, decision, source, checkpoint and README view as described in [program.md](program.md). Report evidence, cost and remaining uncertainties. Stop when the authorized scope ends.
+- Work on the rental in `/root/chrysalis` on `rental-only`. Keep all project files, inputs, weights, logs, scoring and services there. Use SSH for control and private viewing. Keep credentials off the rental.
+- Check the working tree, actual implementation, data, prior results and relevant primary research before an experiment. Preserve user edits. Get authorization before spending, experimenting, changing the rental, committing or pushing. Check the GPU, price and stop deadline. Include startup, evaluation, storage and idle time in cost estimates. No unattended batches.
+- Ask for explicit approval before changing dashboard or playground UI. Show the exact diff and purpose first if scope is unclear. Check both interfaces before and after. Preserve CUDA math and public interfaces unless asked. Inventory downstream consumers before deleting behavior. A ranking change never authorizes dropping evaluations.
+- Use one hypothesis per trial. Keep the physical RTX 5090, data, tokenizer, timing, objective and evaluation fixed within this series. Start fresh at seed 0 without teachers or saved initial weights. Never tune on held-out examples. Keep test fixtures isolated from real runs.
+
+## Run one authorized trial
+
+1. Check `git status -sb`, `.venv/bin/python run.py verify` and `tail results.tsv`. Inspect any existing draft or interrupted attempt before proceeding. Set `HOURLY_USD` if the rate changed.
+2. With a champion, run `.venv/bin/python run.py prepare` once. Change only `candidate/model.py` or `candidate/optim.py`. Review the diff against `chrysalis/`. With an empty series, skip preparation and use the unmodified tracked recipe.
+3. Run `.venv/bin/python run.py run "Hypothesis and expected effect"`. The runner consumes the draft, trains once, saves the terminal average and evaluates those weights. Complete all six measurements before another trial.
+4. For pending or incomplete diagnostics, inspect the attempt's logs and retry only `.venv/bin/python run.py diagnose RUN_ID` within budget. Never invent a score. Reconcile a missing row after interruption before proceeding. Retain the checkpoint through evaluation. A completed discard releases its weights.
+5. Verify again. Check the row, decision, tracked recipe, checkpoint, six dashboard values and README graph. Run `.venv/bin/python -B -m unittest discover -s tests` with the dashboard up. Review the full diff before publishing. Report the result, cost and uncertainties, then stop at the authorized limit.
+
+## What counts
+
+`results.tsv` is the only run history. The first valid trial establishes the baseline. Only a strict improvement in unrounded final validation BPB wins. A tie or loss remains visible. Failed attempts earn no points. Training curves are diagnostic. A confirmed deletion removes the row and its files and clears direct parent links. A change of champion updates the tracked model and optimizer from the winning source. GitHub reflects the last published commit.
+
+Each update covers 262,144 positions. The first 11 updates affect the weights and use the original context ramp. The continuous 300-second clock starts afterward and includes later compilation and host overhead. Finish the update crossing the limit. The number of steps can vary. Keep the schedule in `chrysalis/recipe.py` and `train.py`. Checkpoint writing, validation and diagnostics are outside the clock. Report both `wall_s` and `diag_s` and sum `cad` and `diag_cad` for estimated run cost.
+
+Validation averages BPB equally across 20 sources, scoring all 32 rows per source with padding and metadata masked. CORE reports chance-adjusted accuracy across 22 tasks. MMLU scores the gold continuation, GSM8K and MATH score solutions, and HumanEval scores reference code without executing it. These four report BPB. All five diagnostics belong to the same row and never decide a win.
+
+## Rebuilding inputs
+
+This teacher-free series uses a reconstruction of the historical mix. The earlier ranked corpus and original repacker were unavailable. Historical scores belong to a separate series. Keep the pinned 12 revisions and 43 shard paths in `prep/sources.py`, including the public synthetic sources. The first shard supplies validation. Single-shard sources reserve a prefix. Deduplicate within each pool and filter overlap against the evaluation suite. Pack directly at 2,049 tokens or eight times that for bags. The 760-update reference in `prep/build.py` sizes the pools with 4% headroom. Verification checks layout and row sizes only.

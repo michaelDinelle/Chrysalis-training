@@ -2,7 +2,7 @@ import torch
 import triton
 import triton.language as tl
 
-from kernels.reference import mx_quantize
+from chrysalis.kernels.reference import mx_quantize
 
 BLOCK_M = 128
 

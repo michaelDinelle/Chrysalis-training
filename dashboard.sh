@@ -1,12 +1,13 @@
-set -e
-cd dashboard
+set -euo pipefail
+cd "$(dirname "$0")/dashboard"
 if [[ ! -x bun ]]; then
-../prep-env/bin/python - <<'PY'
-import hashlib,requests,zipfile,io
+python3 - <<'PY'
+import hashlib, zipfile, io
+from urllib.request import urlopen
 url='https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/'
 name='bun-linux-x64.zip'
-hashes=requests.get(url+'SHASUMS256.txt',timeout=60).text
-raw=requests.get(url+name,timeout=100).content
+hashes=urlopen(url+'SHASUMS256.txt',timeout=60).read().decode()
+raw=urlopen(url+name,timeout=100).read()
 assert any(x.split()[0]==hashlib.sha256(raw).hexdigest() and name in x for x in hashes.splitlines() if name in x)
 open('bun','wb').write(zipfile.ZipFile(io.BytesIO(raw)).read('bun-linux-x64/bun'))
 PY
@@ -14,5 +15,5 @@ chmod +x bun
 fi
 ./bun install --frozen-lockfile --ignore-scripts
 (cd ../playground && ../dashboard/bun install --frozen-lockfile --ignore-scripts)
-mkdir -p ../runs
+mkdir -p ../runs ../logs
 exec ./bun run src/server.ts

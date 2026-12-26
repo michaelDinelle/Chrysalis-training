@@ -2,7 +2,7 @@ import dataclasses
 import json
 import math
 import os
-from budget import BATCH, BAG, BAG_END, COLD, DECAY_START, META_END, SECONDS, Clock, phase
+from pathlib import Path
 import threading
 import time
 
@@ -11,6 +11,8 @@ import torch
 from safetensors.torch import save_file
 from torch._inductor import config as inductor_config
 
+from chrysalis import model as arch
+from chrysalis.recipe import BATCH, BAG, BAG_END, COLD, DECAY_START, META_END, MIXES, SECONDS, Clock, phase
 from chrysalis.data import Prefetcher, Rows, prefix_tokens
 from chrysalis.model import (
     CONFIG,
@@ -28,9 +30,9 @@ from chrysalis.model import (
     to_fp8,
     tune_gemms,
 )
-from chrysalis.optim import LR, SmallGrads, build, clip_grads, set_lr, zero_grads
-from kernels import fp8
-from kernels.grouped_gemm import wgrad_mode
+from chrysalis.optim import LR, WD, SmallGrads, build, clip_grads, set_lr, zero_grads
+from chrysalis.kernels import fp8
+from chrysalis.kernels.grouped_gemm import wgrad_mode
 
 DATA, OUT = "data/train", "."
 MICRO, SEQ = 32768, 2048
@@ -39,69 +41,40 @@ RAMP, RAMP_START = 0.6, 8
 PREFIX_LAMBDA, PREFIX_UNTIL, SAMPLED = 0.25, 0.667, 12288
 LOG_EVERY = 10
 TSA_FLOOR, PEAK_BF16 = 0.05, 209.5e12
-MIX = dict(
-    climbmix=0.2,
-    dclm=0.16,
-    finephrase_faq=0.04,
-    finephrase_tutorial=0.04,
-    finephrase_table=0.05,
-    finephrase_math=0.05,
-    ufw_qa=0.07,
-    finepdfs=0.07,
-    math=0.08,
-    tpt=0.04,
-    code_py=0.08,
-    code=0.07,
-    reason_web=0.015,
-    reason_omi2=0.015,
-    reason_stem=0.008,
-    reason_nmath=0.006,
-    reason_ncode=0.006,
-)
-BAG_MIX = dict(
-    climbmix=0.2,
-    dclm=0.16,
-    finephrase_faq=0.04,
-    finephrase_tutorial=0.04,
-    finephrase_table=0.05,
-    finephrase_math=0.05,
-    ufw_qa=0.07,
-    finepdfs=0.07,
-    math=0.12,
-    code=0.15,
-    reason_web=0.015,
-    reason_omi2=0.015,
-    reason_stem=0.008,
-    reason_nmath=0.006,
-    reason_ncode=0.006,
-)
-DECAY_MIX = dict(
-    climbmix=0.1,
-    dclm=0.1,
-    finephrase_faq=0.03,
-    finephrase_tutorial=0.03,
-    finephrase_table=0.03,
-    finephrase_math=0.04,
-    ufw_qa=0.05,
-    finepdfs=0.1,
-    math=0.1,
-    code_py=0.10,
-    code=0.08,
-    tpt=0.06,
-    reason_web=0.03,
-    reason_omi2=0.03,
-    reason_stem=0.02,
-    reason_nmath=0.02,
-    reason_ncode=0.02,
-    nemo_mc=0.02,
-    nemo_gen=0.02,
-    nemo_fact=0.02,
-)
 
+
+def settings():
+    """Describe the exact imported trial for the live dashboard."""
+    pools = {}
+    for f in Path(DATA).glob("*/*.bin"):
+        if f.name != "val.bin":
+            pools[f.parent.name] = pools.get(f.parent.name, 0) + f.stat().st_size // 2
+
+    def mix(weights):
+        return ",".join(f"{k}={v}" for k, v in weights.items())
+
+    return dict(
+        config=dict(
+            **dataclasses.asdict(CONFIG), vocab=VOCAB, heads=arch.HEADS, head_dim=arch.HEAD_DIM,
+            kv_heads=arch.KV_HEADS, attn_every=arch.ATTN_EVERY, rope_frac=arch.ROPE_FRAC,
+            attn_gate=True, sink=True, gated_norm=True, softcap=arch.SOFTCAP,
+            moe_experts=arch.EXPERTS, moe_topk=arch.TOPK, moe_shared=1, moe_every=2,
+            mome_rows=arch.MOME_ROWS, mome_slots=arch.MOME_SLOTS, residual="dar",
+        ),
+        args=dict(
+            batch_tokens=BATCH, seq_len=SEQ, lr=LR, warmup=WARMUP, decay_frac=1 - DECAY_START,
+            wd=WD, clip=CLIP, mix=mix(MIXES["tok"]), decay_mix=mix(MIXES["decay"]),
+        ),
+        pools=pools,
+    )
+
+
+if Path.cwd().parent.name != "runs" or os.path.exists("log.jsonl"):
+    raise RuntimeError("Use run.py in a fresh trial")
+with open("settings.json", "x") as f:
+    json.dump(settings(), f)
 torch.manual_seed(0)
 torch.backends.cuda.matmul.allow_tf32 = True
-if not os.path.isfile("settings.json") or os.path.exists("log.jsonl"):
-    raise RuntimeError("Use run.py in a fresh trial")
 rows, accum = MICRO // SEQ, BATCH // MICRO
 model = Model(CONFIG).cuda()
 for mome in model.momes:
@@ -111,11 +84,10 @@ to_fp8(model)
 opts, non_embed, fpt = (muon, adamw), matmul_params(model, blocks_only=True), flops_per_token(model, SEQ)
 
 
-mixes = {"bag": BAG_MIX, "tok": MIX, "decay_meta": DECAY_MIX, "decay": DECAY_MIX}
 prefix_table = prefix_tokens(TOKENIZER)
 loader = Rows(
     DATA,
-    [(0, ph, mix) for ph, mix in mixes.items()],
+    [(0, ph, mix) for ph, mix in MIXES.items()],
     SEQ,
     rows,
     bag=BAG,
@@ -226,7 +198,7 @@ while True:
         if progress >= META_END
         else int(SAMPLED * (2.25 if ph == "bag" else 1) * (2 if progress >= 0.9 * DECAY_START else 1))
     )
-    train.begin(accum, ph, mixes[ph], window, candidates)
+    train.begin(accum, ph, MIXES[ph], window, candidates)
     frac = (
         min(1.0, (step + 1) / 19)
         if step < COLD

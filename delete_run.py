@@ -4,10 +4,7 @@ import os
 import re
 import shutil
 import sys
-import tempfile
-from pathlib import Path
 
-from progress import render
 from series import ROOT, history, write_rows
 
 
@@ -52,24 +49,17 @@ def delete_run(root, name, token):
                     raise ValueError("run changed")
                 if not any(r["run"] == name for r in rows):
                     if not all((out / n).is_file() and not (out / n).is_symlink()
-                               for n in ("settings.json", "train.py", "budget.py")):
+                               for n in ("train.py", "score.py", "chrysalis/recipe.py")):
                         raise ValueError("unknown run")
                 # Never traverse a mounted directory or an unexpected link.
                 for entry in out.rglob("*"):
                     if entry.is_symlink():
-                        if (entry.parent != out or entry.name not in ("kernels", "data", "tokenizer")
+                        if (entry.parent != out or entry.name not in ("data", "tokenizer")
                                 or str(entry.readlink()) != "../../" + entry.name):
                             raise ValueError("unexpected link")
                     elif entry.is_dir() and entry.is_mount():
                         raise ValueError("mounted subtree")
-            with tempfile.TemporaryDirectory(dir=root) as tmp:
-                stage = Path(tmp)
-                write_rows(stage, remaining(rows, name))
-                render(stage)  # validate the replacement ledger before changing anything
-                for file in ("results.tsv", "progress.svg"):
-                    (stage / file).chmod((root / file).stat().st_mode & 0o777 if (root / file).exists() else 0o644)
-                for file in ("results.tsv", "progress.svg"):
-                    os.replace(stage / file, root / file)
+            write_rows(root, remaining(rows, name))
             if not missing:
                 shutil.rmtree(out)
     finally:
