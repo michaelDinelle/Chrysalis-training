@@ -1,10 +1,14 @@
 # Chrysalis
 
-Train from scratch on one RTX 5090. A trial becomes champion only when its **final validation bits per byte** is lower than the previous best at the same budget.
+Each model trains from scratch on **one RTX 5090 for five timed minutes** after 11 warm-up updates. The update that crosses the limit finishes. Only lower **final validation bits per byte** wins.
 
-![Validation loss and five diagnostics by published model revision](progress.svg)
+![Validation loss and five diagnostics by model revision, with the matched nanochat reference dotted across all six panels](progress.svg)
 
-The first point is the baseline. Each later point is the final champion shipped in one model revision. Intermediate trials and housekeeping commits add no points. [CORE](https://github.com/karpathy/nanochat/blob/master/dev/LEADERBOARD.md) follows nanochat’s full evaluation across 91,037 questions in 22 tasks. It averages chance-adjusted task accuracy. Higher is better. The other five charts measure bits per byte. Lower is better.
+The first point is the Chrysalis baseline. Each later point is a published champion. The dotted lines show one [nanochat d6](https://github.com/karpathy/nanochat/tree/92d63d4e8bb4df75c3b71618f31ddde2378b2bcd) run at the same budget. The [results table](results.tsv) holds its six measurements in a separate reference row. It never enters the champion race.
+
+Both recipes use the same evaluation examples. Nanochat uses ClimbMix, its own tokenizer and seed 42. Chrysalis uses a 20-source mix, its own tokenizer, token bags early in training and seed 0. Raw token counts include warm-up and can differ substantially. This compares complete recipes at equal training time. Setup, checkpoint writing and evaluation are timed separately.
+
+[CORE](https://github.com/karpathy/nanochat/blob/master/dev/LEADERBOARD.md) follows nanochat’s full evaluation across 91,037 questions in 22 tasks. It averages chance-adjusted task accuracy. Higher is better. The other five charts measure bits per byte. Lower is better.
 
 ## Where things live
 
@@ -18,7 +22,7 @@ The first point is the baseline. Each later point is the final champion shipped 
 
 ## On the rental
 
-Read [AGENTS.md](AGENTS.md) for the experiment procedure, budget and data provenance. Run `.venv/bin/python run.py verify` to check the inputs, champion source and checkpoint. For a new trial, prepare a draft with `.venv/bin/python run.py prepare`. Only a win changes the tracked recipe.
+Run `.venv/bin/python run.py verify` to check the inputs, champion source and checkpoint. For a new trial, prepare a draft with `.venv/bin/python run.py prepare`. Only a win changes the tracked recipe.
 
 A checkout includes the recipe and results. Weights, packed data and logs stay on the rental. Run `python3 series.py` to read the record or `python3 progress.py` to regenerate the graph without those artifacts. GitHub shows the last published snapshot.
 

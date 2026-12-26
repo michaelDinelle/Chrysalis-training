@@ -101,6 +101,12 @@ class Pack:
         self.cu.append(self.cu[-1] + len(t))
         return self.cu[-2]
 
+    def full(self, model, large=False):
+        # Dense readouts need a bound on projected vocabulary rows as well as input tokens.
+        if len(self.rows) >= getattr(model, "max_targets", math.inf):
+            return True
+        return self.size >= 20736 if large else self.aligned >= BUDGET
+
     @property
     def size(self):
         return self.cu[-1]
@@ -112,6 +118,8 @@ def _cuda(x):
 
 @torch.no_grad()
 def forward_packed(model, pack, *, track_hits=False):
+    if hasattr(model, "score_packed"):
+        return model.score_packed(pack, track_hits=track_hits)
     pad = -pack.size % 256
     if pad:
         pack.doc(np.zeros(pad, dtype=np.uint16))
@@ -144,17 +152,20 @@ def forward_packed(model, pack, *, track_hits=False):
     return torch.cat(result)[:n]
 
 
-def validation(model, tok):
+def _validation_row(r):
     from chrysalis.data import BOS, META_CLOSE, META_OPEN, PAD
+    meta = (np.cumsum(r == META_OPEN) - np.cumsum(r == META_CLOSE) > 0) | (r == META_CLOSE)
+    x, y = r[:-1], np.where(meta | (r == PAD), -1, r)[1:]
+    return x, y, np.union1d([0], np.flatnonzero(x == BOS))
 
+
+def validation(model, tok, row=_validation_row):
     per_source = []
     for src in sorted(os.listdir(TRAIN)):
         rows = np.fromfile(f"{TRAIN}/{src}/val.bin", np.uint16).reshape(-1, SEQ + 1).astype(np.int64)
         nats, nbytes, pack = 0.0, 0, Pack()
         for k, r in enumerate(rows):
-            meta = (np.cumsum(r == META_OPEN) - np.cumsum(r == META_CLOSE) > 0) | (r == META_CLOSE)
-            x, y = r[:-1], np.where(meta | (r == PAD), -1, r)[1:]
-            starts = np.union1d([0], np.flatnonzero(x == BOS))
+            x, y, starts = row(r)
             count = 0
             for a, b in zip(starts, np.append(starts[1:], len(x))):
                 keep = np.flatnonzero(y[a:b] >= 0)
@@ -164,7 +175,7 @@ def validation(model, tok):
                 count += len(keep)
             if count:
                 pack.sizes.append(count)
-            if pack.aligned >= BUDGET or k == len(rows) - 1:
+            if pack.full(model) or k == len(rows) - 1:
                 losses = [x.mean().item() for x in forward_packed(model, pack).cpu().split(pack.sizes)]
                 nats += sum(loss * n for loss, n in zip(losses, pack.sizes))
                 nbytes += int(tok.nbytes[pack.targets].sum())
@@ -277,7 +288,7 @@ def _score(model, units, *, track_hits=False, multiple_choice=False, large=False
             pack.targets.extend(t[s:e])
             sizes.append(e - s)
         counts.append(len(toks))
-        if (large and pack.size >= 20736) or (not large and pack.aligned >= BUDGET):
+        if pack.full(model, large):
             batches.append(forward_packed(model, pack, track_hits=track_hits))
             pack = Pack()
     if pack.size:
@@ -337,8 +348,12 @@ def _mmlu_bpb(model, tok, questions):
 
 
 def diagnostics(path):
+    return measure(load_tokenizer(TOKENIZER), lambda: _load_eval(path))
+
+
+def measure(tok, load_model):
+    """Run the entire diagnostic suite with the checkpoint's own tokenizer."""
     start = time.monotonic()
-    tok = load_tokenizer(TOKENIZER)
     with open(f"{BUNDLE}/eval_meta_data.csv") as f:
         baselines = {r["Eval Task"]: float(r["Random baseline"]) for r in csv.DictReader(f)}
 
@@ -356,7 +371,7 @@ def diagnostics(path):
     centered, count = [], 0
     with ThreadPoolExecutor(max_workers=1) as cpu:
         prompts = cpu.map(prepare, tasks)
-        model, meta = _load_eval(path)
+        model, meta = load_model()
         for t, (data, units) in zip(tasks, prompts, strict=True):
             hits = _core_hits(model, data, t, units)
             assert len(hits) == len(data)

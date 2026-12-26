@@ -51,7 +51,7 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
     if (!el || !data) return;
     zoomed.current = false;
     if (xread.current) xread.current.textContent = "";
-    const dpr = devicePixelRatio, grid = cssVar("--border"), muted = cssVar("--muted"), faint = cssVar("--faint");
+    const dpr = devicePixelRatio, grid = cssVar("--border"), muted = cssVar("--muted"), reference = theme === "dark" ? "#e2ad58" : "#99520c";
     const font = "10.5px ui-monospace, Menlo, monospace";
     const axis = { stroke: muted, font, grid: { stroke: grid, width: 1 }, ticks: { stroke: grid, width: 1, size: 3 },
       labelFont: "11px -apple-system, BlinkMacSystemFont, sans-serif", labelSize: 14, labelGap: 0 };
@@ -70,17 +70,19 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
       for (const r of refs) {
         const y = u.valToPos(r.y, "y", true);
         if (y < top || y > top + height) continue;
-        ctx.strokeStyle = faint;
-        ctx.lineWidth = dpr;
-        ctx.setLineDash([4 * dpr, 4 * dpr]);
+        ctx.save();
+        ctx.strokeStyle = reference;
+        ctx.lineWidth = 2 * dpr;
+        ctx.lineCap = "round";
+        ctx.setLineDash([0, 5 * dpr]);
         ctx.beginPath();
         ctx.moveTo(left, y);
         ctx.lineTo(left + width, y);
         ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.fillStyle = muted;
+        ctx.restore();
+        ctx.fillStyle = reference;
         ctx.textAlign = "left";
-        ctx.fillText(`${r.label} ${r.y}`, left + 6 * dpr, y - 5 * dpr);
+        ctx.fillText(`${r.label} · ${r.y.toFixed(4)}`, left + 6 * dpr, y - 5 * dpr);
       }
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
@@ -92,7 +94,9 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
         ctx.beginPath();
         ctx.arc(x, y, 3 * dpr, 0, 2 * Math.PI);
         ctx.fill();
-        ctx.fillText(val(ys[j]), x + 6 * dpr, y);
+        const before = refs.length && x > left + 60 * dpr && x < left + width - 12 * dpr;
+        ctx.textAlign = before ? "right" : "left";
+        ctx.fillText(val(ys[j]), x + (before ? -6 : 6) * dpr, y);
       }
       ctx.restore();
     };

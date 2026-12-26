@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -29,6 +30,7 @@ class LiveDashboard(unittest.TestCase):
         self.assertEqual(len(panels),len(KEYS))
         self.assertEqual({key for key, *_ in progress.PANELS}, KEYS)
         rows = series.history()
+        self.assertEqual(state.get("reference"), series.snapshot()["reference"])
         self.assertEqual(state["champion"], (series.champion() or {}).get("run"))
         self.assertEqual(state["history"], [
             dict(experiment=i, bpb=float(r["val_bpb"])) for i,r in enumerate(rows,1) if r["val_bpb"]])
@@ -59,6 +61,52 @@ class History(unittest.TestCase):
         js="""import {Board} from './dashboard/src/runs.ts';
         console.log(JSON.stringify(new Board(process.env.FIXTURE+'/runs',.47,{samples:[],gpu:'fixture'}).state()))"""
         return json.loads(subprocess.check_output(['dashboard/bun','-e',js],env={**os.environ,'FIXTURE':str(self.root)}))
+
+    def test_external_reference(self):
+        # Make the reference artificially better than any trial. It can never win.
+        rows = []
+        for i in range(2):
+            name = f"20260101T00000{i}Z-aaaaaa"
+            rows.append(dict({k: "" for k in series.FIELDS}, run=name, status="keep", gpu="fixture",
+                             parent=rows[0]["run"] if i else "", val_bpb=str(1.2 - i/10),
+                             seconds="300.1", steps="200", tokens="52428800", diag_state="complete",
+                             checkpoint=f"runs/{name}/final", **{k: "0.5" for k in series.COLUMNS}))
+        ref = dict(rows[0], run="nanochat-d6", parent="", status="reference", source="compare.py", diag_s="60",
+                   checkpoint="", val_bpb="0.01", diag_state="complete")
+        series.write_rows(self.root, rows, reference=ref)
+        before = series.snapshot(self.root)
+        self.assertEqual(series.history(self.root), rows)
+        self.assertEqual(before["attempts"], len(rows))
+        self.assertEqual(before["champion"], series.winner(rows)["run"])
+        self.assertEqual(self.board()["reference"], before["reference"])
+        self.assertEqual(set(before["reference"]["bench"]), KEYS)
+        tree = ET.parse(self.root / "progress.svg")
+        for i, (key, *_) in enumerate(progress.PANELS):
+            panel = tree.find(f".//{{*}}g[@id='metric-{i}']")
+            line, = panel.findall("{*}line[@data-reference]")
+            self.assertEqual(line.get("y1"), line.get("y2"))
+            self.assertEqual(line.get("stroke-dasharray"), "0 6")
+            self.assertEqual(float(line.get("data-value")), before["reference"]["bench"][key])
+            self.assertEqual(len(panel.findall("{*}circle")), len(rows))
+        for bad in (dict(core=""), dict(parent=rows[0]["run"]), dict(val_bpb="nan"), dict(steps="1.5")):
+            with self.assertRaises(ValueError):
+                series.write_rows(self.root, rows, reference={**ref, **bad})
+        self.assertEqual(series.snapshot(self.root), before)
+        for change in (dict(gpu="other"), dict(seconds=600)):
+            series.write_rows(self.root,rows,reference={**ref, **change})
+            self.assertNotIn("data-reference=", (self.root / "progress.svg").read_text())
+        series.write_rows(self.root, rows, reference=ref)
+        delete_run(self.root, rows[0]["run"], series.snapshot(self.root)["rows"][0]["recordKey"])
+        self.assertIn("nanochat-d6", (self.root / "results.tsv").read_text())
+        self.assertNotIn(rows[0]["run"], (self.root / "results.tsv").read_text())
+        self.assertEqual(series.snapshot(self.root)["attempts"], len(rows)-1)
+
+    def test_comparison_never_starts_unattended(self):
+        for args in ([], ["--once"], ["--rescore"]):
+            p = subprocess.run([sys.executable, "-B", "compare.py", *args], input="RUN ONCE\n",
+                               capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(p.returncode, 0)
+            self.assertIn("Manual comparison only", p.stderr)
 
     def test_missing_folder_and_stale_traces(self):
         shutil.copyfile('results.tsv',self.root/'results.tsv')

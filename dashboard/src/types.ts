@@ -107,6 +107,7 @@ export interface Notice {
 
 export interface State {
   champion?: string | null;
+  reference?: { label: string; train_s: number; bench: Record<string, number> } | null;
   history?: { experiment: number; bpb: number }[];
   now: number;
   gpu: string;

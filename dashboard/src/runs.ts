@@ -275,7 +275,7 @@ export class Board {
     const tel = this.telemetry.samples.filter((s) => s.time >= t0 - 60);
     const stride = Math.max(1, Math.floor(tel.length / 1500));
     return {
-      champion: ledger.champion, history: ledger.history,
+      champion: ledger.champion, history: ledger.history, reference: ledger.reference,
       now, gpu: this.telemetry.gpu, price: this.price, runs,
       notices: runs.flatMap((r) => this.runs.get(r.name)!.notices(r.title, now)).sort((a, b) => b.time - a.time).slice(0, 100),
       telemetry: tel.filter((_, i) => i % stride === 0).slice(-1500),

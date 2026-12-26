@@ -41,6 +41,7 @@ def experiments(n, limit):
 
 
 def chart(state):
+    ref = state.get("reference")
     rows = [r for r in state["rows"] if r["bench"]]
     n = state["attempts"]
     best = next((r for r in rows if r["run"] == state["champion"]), None)
@@ -49,7 +50,7 @@ def chart(state):
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="{height}" viewBox="0 0 1080 {height}" role="img" aria-labelledby="title desc">',
         '<title id="title">Chrysalis model history</title>',
-        '<desc id="desc">The baseline and each published champion in chronological order. Straight lines connect measured validation losses. Geometry shows layers × width, query heads, active/total routed experts and stored parameters. The five diagnostics have independent scales.</desc>',
+        '<desc id="desc">The baseline and each published champion in chronological order. Straight lines connect measured validation losses. Geometry shows layers × width, query heads, active/total routed experts and stored parameters. The five diagnostics have independent scales. A dotted line marks the separate time-matched nanochat reference when available.</desc>',
         f'<rect width="1080" height="{height}" rx="12" fill="white"/>',
         '<g font-family="DejaVu Sans,Arial,sans-serif" style="font-variant-numeric:tabular-nums">',
     ]
@@ -57,6 +58,13 @@ def chart(state):
 
     def text(x, y, label, size=15, color=MUTED, weight=400, anchor="start"):
         add(f'<text x="{x:g}" y="{y:g}" fill="{color}" font-size="{size}" font-weight="{weight}" text-anchor="{anchor}">{escape(str(label))}</text>')
+
+    def dotted(x0, x1, y, metric=""):
+        add(f'<line x1="{x0:g}" x2="{x1:g}" y1="{y:.3f}" y2="{y:.3f}" stroke="{OTHER}" '
+            f'stroke-width="2.4" stroke-linecap="round" stroke-dasharray="0 6"{metric}/>')
+
+    def stats(row):
+        return f'{row["train_s"]:.2f} s · {row["steps"]:,} steps · {row["tokens"]/1e6:.1f}M tokens'
 
     def line(x1, y1, x2, y2, color=GRID, width=1):
         add(f'<line x1="{x1:g}" y1="{y1:g}" x2="{x2:g}" y2="{y2:g}" stroke="{color}" stroke-width="{width}"/>')
@@ -74,7 +82,8 @@ def chart(state):
             left, top, width, limit = 24 + (index - 1) * 534, 241, 498, 7
         else:
             left, top, width, limit = 24 + (index - 3) * 356, 385, 320, 5
-        a, b = (80, 194) if primary else (53, 107)
+        a, b = (102, 198) if primary else (53, 107)
+        comparison = ref["bench"].get(key) if ref else None
         direction = "lower" if arrow == "↓" else "higher"
         add(f'<g id="metric-{index}" transform="translate({left} {top})"><title>{escape(key)} · {direction} is better</title>')
         if not rows:
@@ -84,6 +93,9 @@ def chart(state):
         if primary:
             text(0, 30, label, 24, INK, 700)
             text(219, 30, f"{arrow}  {unit}", 17)
+            if best == rows[-1] and baseline["gpu"]:
+                gpu = baseline["gpu"].removeprefix("NVIDIA GeForce ")
+                text(523, 29, f'1 × {gpu}   ·   {int(baseline["train_s"])/60:g} min timed', 16, INK, 600, "middle")
             if best != rows[-1]:
                 text(663, 30, f'Latest #{rows[-1]["experiment"]} · {pts[-1][1]:.6f}', 17, OTHER, 400, "end")
             if best:
@@ -95,16 +107,31 @@ def chart(state):
             else:
                 text(width, 30, "No champion", 18, MUTED, 400, "end")
             if baseline.get("geometry"):
-                text(0, 58, f'Baseline #{baseline["experiment"]}   ·   {baseline["geometry"]}', 16, INK)
+                text(0, 58, f'Baseline #{baseline["experiment"]}   ·   {baseline["geometry"]}', 15, INK)
             if best and best != baseline and best.get("geometry"):
-                text(width, 58, f'Champion #{best["experiment"]}   ·   {best["geometry"]}', 16, GREEN, 600, "end")
+                text(width, 58, f'Champion #{best["experiment"]}   ·   {best["geometry"]}', 15, GREEN, 600, "end")
+            if baseline["train_s"]:
+                text(0, 80, stats(baseline), 14)
+            if best and best != baseline and best["train_s"]:
+                text(width, 80, stats(best), 14, anchor="end")
+            if comparison is not None:
+                dotted(436, 460, 53)
+                text(468, 58, ref["label"], 15, OTHER, 700)
+                text(516, 80, f'{stats(ref)} · {comparison:.6f} BPB', 14, OTHER, 400, "middle")
+            elif ref:
+                text(516, 80, "Reference budget or GPU differs", 14, OTHER, anchor="middle")
             text(0, b+25, "Revision", 15)
         else:
             text(0, 30, label, 18, INK, 700)
-            text(124, 30, f"{arrow} {unit}", 14)
+            if comparison is not None:
+                text(118, 30, f"{arrow} {'BPB' if arrow == '↓' else unit}", 13)
+                dotted(width-152, width-134, 25)
+                text(width-78, 30, f"{comparison:.4f}", 13, OTHER, 600, "end")
+            else:
+                text(124, 30, f"{arrow} {unit}", 14)
             if pts:
                 last, value = pts[-1]
-                text(width, 30, f'{value:.4f}', 19, BLUE, 700, 'end')
+                text(width, 30, f'{value:.4f}', 17 if comparison is not None else 19, BLUE, 700, 'end')
                 if last != rows[-1]:
                     text(width, 47, f'As of #{last["experiment"]}', 13, MUTED, 400, 'end')
         if not pts:
@@ -112,7 +139,10 @@ def chart(state):
             add("</g>")
             continue
 
-        ticks, digits = scale([v for _, v in pts], 4 if primary else 2)
+        values = [v for _, v in pts]
+        if comparison is not None:
+            values.append(comparison)
+        ticks, digits = scale(values, 4 if primary else 2)
         labels = [f"{v:.{digits}f}" if v else "0" for v in ticks]
         x0 = max(116 if primary else 55, max(map(len, labels)) * 10 + 10)
         x1 = width - max(13, 5 * len(str(n)) + 4)
@@ -133,6 +163,8 @@ def chart(state):
         line(x0, a, x0, b, AXIS)
         line(x0, b, x1, b, AXIS)
 
+        if comparison is not None:
+            dotted(x0, x1, y(comparison), f' data-reference="{escape(ref["label"])}" data-value="{comparison}"')
         if primary:
             record = [f'{x(r["experiment"]):.3f} {y(v):.3f}' for r, v in pts if r["status"] == "keep"]
             if len(record) > 1:
@@ -151,6 +183,8 @@ def chart(state):
             i = r["experiment"]
             fill = (GREEN if primary else BLUE) if r["status"] == "keep" else OTHER
             title = escape(f'#{i} · {r["run"]} · {key} · {v} · {r["status"]}')
+            if r["train_s"]:
+                title += " · " + escape(stats(r))
             if primary and r in (baseline, best):
                 role = "baseline" if r == baseline else "champion"
                 title += " · " + escape(r.get("geometry", ""))

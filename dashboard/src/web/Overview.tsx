@@ -1,26 +1,14 @@
 import { useState } from "react";
 import type { Run, State } from "./format.ts";
-import { Chart, type Ref } from "./Chart.tsx";
+import { Chart } from "./Chart.tsx";
 import { bands, Controls, evalSeries, Grid, hardware, training, type View, xFmt, xLabel } from "./Charts.tsx";
 import { Composition } from "./Composition.tsx";
 import { ago, dur, fmt, int, local } from "./format.ts";
 import { Setup } from "./Setup.tsx";
 
-const CORE_REFS: [string, number][] = [
-  ["GPT-2 Small", 0.114], ["GPT-3 Small (est.)", 0.148], ["GPT-2 Medium", 0.185], ["GPT-2 Large", 0.215],
-  ["GPT-3 Medium (est.)", 0.216], ["GPT-2 XL", 0.257], ["GPT-3 Large (est.)", 0.266], ["GPT-3 XL (est.)", 0.291],
-  ["GPT-3 2.7B (est.)", 0.329], ["GPT-3 6.7B (est.)", 0.361], ["GPT-3 13B (est.)", 0.385], ["GPT-3 175B (est.)", 0.427],
-];
-
-const refsFor = (best: number | null): Ref[] => {
-  const below = CORE_REFS.filter(([, y]) => best != null && y <= best).at(-1);
-  const above = CORE_REFS.find(([, y]) => best == null || y > best);
-  return [below, above].filter((r) => r != null).map(([label, y]) => ({ label, y }));
-};
-
-const BENCH: Record<string, { sub: string; hint: string; y: string; core?: boolean }> = {
-  CORE: { sub: "22 tasks, fixed few-shot examples", y: "centered accuracy", core: true,
-    hint: "DCLM's 22-task suite, each task's few-shot examples fixed and computed once (the standard draws them per question and reads lower); 0 = chance, 1 = perfect; higher is better" },
+const BENCH: Record<string, { sub: string; hint: string; y: string }> = {
+  CORE: { sub: "22 tasks, higher is better", y: "centered accuracy",
+    hint: "Chance-adjusted accuracy averaged across 22 tasks with examples drawn per question. Zero is chance and one is perfect." },
   "MMLU bits per byte": { sub: "lower is better", y: "bits per byte",
     hint: "loss on the correct answer's text, per byte; moves while accuracy is still near chance" },
   "GSM8K bits per byte": { sub: "lower is better", y: "bits per byte",
@@ -151,13 +139,15 @@ const unscored = (r: Run, key: string) => {
 function Benchmarks({ state, view, theme }: { state: State; view: View; theme: string }) {
   const evals = state.runs.flatMap((r) => r.evals);
   const keys = [...new Set(evals.flatMap((e) => Object.keys(e.bench)))].filter((k) => k in BENCH);
-  const cores = evals.map((e) => e.bench.CORE).filter((x): x is number => x != null);
+  const ref = state.reference;
   const now = Math.max(...state.runs.map((r) => (view.x === "tokens" ? r.tokens : view.x === "step" ? r.step
     : r.started ? (r.last - r.started) / 3600 : 0)));
   const live = state.runs.filter((r) => r.evaluating);
   return (
     <>
-      <h2 className="section">benchmarks{live.map((r) => (
+      <h2 className="section">benchmarks{ref && !Object.keys(ref.bench).length && (
+        <span className="muted">Reference hidden because GPU or training time differs</span>
+      )}{live.map((r) => (
         <span key={r.name} className="muted">{r.label} scoring step {int(r.evaluating!.step)} now · {dur(state.now - r.evaluating!.started)} so far</span>
       ))}</h2>
       {keys.length ? (
@@ -165,8 +155,8 @@ function Benchmarks({ state, view, theme }: { state: State; view: View; theme: s
           {keys.map((k) => (
             <Chart key={k} title={k} sub={(BENCH[k]?.sub ?? "") + state.runs.map((r) => unscored(r, k)).join("")} hint={BENCH[k]?.hint}
               series={evalSeries(state.runs, k, view.x)} xName={view.x} xLabel={xLabel(view.x)} yLabel={BENCH[k]?.y ?? k}
-              xFmt={xFmt(view.x)} bands={bands(state, view.x)} theme={theme} delta xMax={now} zero={BENCH[k]?.core}
-              refs={BENCH[k]?.core ? refsFor(cores.length ? Math.max(...cores) : null) : []} />
+              xFmt={xFmt(view.x)} bands={bands(state, view.x)} theme={theme} delta xMax={now}
+              refs={ref?.bench[k] != null ? [{ label: `${ref.label} · ${dur(ref.train_s)}`, y: ref.bench[k] }] : []} />
           ))}
         </div>
       ) : (
