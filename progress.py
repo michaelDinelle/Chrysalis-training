@@ -1,4 +1,4 @@
-"""Plot final measurements by experiment, directly from results.tsv."""
+"""Plot final measurements by model revision, directly from results.tsv."""
 from math import floor, log10
 import os
 from pathlib import Path
@@ -49,7 +49,7 @@ def chart(state):
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="{height}" viewBox="0 0 1080 {height}" role="img" aria-labelledby="title desc">',
         '<title id="title">Chrysalis model history</title>',
-        '<desc id="desc">The baseline and each published champion in chronological order. The green staircase tracks final validation loss. Geometry shows layers × width, query heads, active/total routed experts and stored parameters. The five diagnostics have independent scales.</desc>',
+        '<desc id="desc">The baseline and each published champion in chronological order. Straight lines connect measured validation losses. Geometry shows layers × width, query heads, active/total routed experts and stored parameters. The five diagnostics have independent scales.</desc>',
         f'<rect width="1080" height="{height}" rx="12" fill="white"/>',
         '<g font-family="DejaVu Sans,Arial,sans-serif" style="font-variant-numeric:tabular-nums">',
     ]
@@ -87,7 +87,10 @@ def chart(state):
             if best != rows[-1]:
                 text(663, 30, f'Latest #{rows[-1]["experiment"]} · {pts[-1][1]:.6f}', 17, OTHER, 400, "end")
             if best:
-                text(width-143, 30, f'Champion #{best["experiment"]}', 17, GREEN, 400, "end")
+                if best != baseline and best == rows[-1] and baseline.get("geometry"):
+                    text(width-144, 30, f'{pts[0][1]:.6f}  →', 21, MUTED, 400, "end")
+                else:
+                    text(width-143, 30, f'Champion #{best["experiment"]}', 17, GREEN, 400, "end")
                 text(width, 31, f'{best["bench"][key]:.6f}', 23, GREEN, 700, "end")
             else:
                 text(width, 30, "No champion", 18, MUTED, 400, "end")
@@ -131,14 +134,9 @@ def chart(state):
         line(x0, b, x1, b, AXIS)
 
         if primary:
-            record = []
-            for r, v in pts:
-                if r["status"] == "keep":
-                    xx = x(r["experiment"])
-                    record.append(f'H{xx:.3f}V{y(v):.3f}' if record else f'M{xx:.3f} {y(v):.3f}')
-            end = pts[-1][0]["experiment"]
-            if record and best and (len(record) > 1 or best["experiment"] < end):
-                add(f'<path id="record" d="{"".join(record)}H{x(end):.3f}" fill="none" stroke="{GREEN}" stroke-width="3" stroke-linejoin="round"/>')
+            record = [f'{x(r["experiment"]):.3f} {y(v):.3f}' for r, v in pts if r["status"] == "keep"]
+            if len(record) > 1:
+                add(f'<path id="record" d="M{"L".join(record)}" fill="none" stroke="{GREEN}" stroke-width="3" stroke-linejoin="round"/>')
             if len(pts) == n == 1 and best:
                 marker = y(pts[0][1])
                 add(f'<rect x="{x(1)+12:g}" y="{marker-11:g}" width="89" height="22" fill="white"/>')
@@ -151,7 +149,7 @@ def chart(state):
         radius = min(7 if primary else 5, max(2.1 if primary else 1, (x1-x0)*.34/n))
         for r, v in pts:
             i = r["experiment"]
-            fill = GREEN if r["status"] == "keep" else OTHER
+            fill = (GREEN if primary else BLUE) if r["status"] == "keep" else OTHER
             title = escape(f'#{i} · {r["run"]} · {key} · {v} · {r["status"]}')
             if primary and r in (baseline, best):
                 role = "baseline" if r == baseline else "champion"

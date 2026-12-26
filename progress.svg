@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1080" height="540" viewBox="0 0 1080 540" role="img" aria-labelledby="title desc">
 <title id="title">Chrysalis model history</title>
-<desc id="desc">The baseline and each published champion in chronological order. The green staircase tracks final validation loss. Geometry shows layers × width, query heads, active/total routed experts and stored parameters. The five diagnostics have independent scales.</desc>
+<desc id="desc">The baseline and each published champion in chronological order. Straight lines connect measured validation losses. Geometry shows layers × width, query heads, active/total routed experts and stored parameters. The five diagnostics have independent scales.</desc>
 <rect width="1080" height="540" rx="12" fill="white"/>
 <g font-family="DejaVu Sans,Arial,sans-serif" style="font-variant-numeric:tabular-nums">
 <line x1="24" y1="241" x2="1056" y2="241" stroke="#dfe6ec" stroke-width="1"/>
@@ -8,7 +8,7 @@
 <g id="metric-0" transform="translate(24 0)"><title>Validation bits per byte · lower is better</title>
 <text x="0" y="30" fill="#14283b" font-size="24" font-weight="700" text-anchor="start">Validation loss</text>
 <text x="219" y="30" fill="#536679" font-size="17" font-weight="400" text-anchor="start">↓  bits / byte</text>
-<text x="889" y="30" fill="#007960" font-size="17" font-weight="400" text-anchor="end">Champion #2</text>
+<text x="888" y="30" fill="#536679" font-size="21" font-weight="400" text-anchor="end">0.863509  →</text>
 <text x="1032" y="31" fill="#007960" font-size="23" font-weight="700" text-anchor="end">0.811070</text>
 <text x="0" y="58" fill="#14283b" font-size="16" font-weight="400" text-anchor="start">Baseline #1   ·   8L × 256d · 4H · MoE 3/128 · 390.7M</text>
 <text x="1032" y="58" fill="#007960" font-size="16" font-weight="600" text-anchor="end">Champion #2   ·   8L × 256d · 4H · MoE 3/128 · 1.11B</text>
@@ -31,7 +31,7 @@
 <text x="1019" y="219" fill="#536679" font-size="15" font-weight="400" text-anchor="middle">2</text>
 <line x1="116" y1="80" x2="116" y2="194" stroke="#a5b4c0" stroke-width="1"/>
 <line x1="116" y1="194" x2="1019" y2="194" stroke="#a5b4c0" stroke-width="1"/>
-<path id="record" d="M116.000 103.499H1019.000V178.226H1019.000" fill="none" stroke="#007960" stroke-width="3" stroke-linejoin="round"/>
+<path id="record" d="M116.000 103.499L1019.000 178.226" fill="none" stroke="#007960" stroke-width="3" stroke-linejoin="round"/>
 <ellipse data-role="baseline" cx="116.000" cy="103.499" rx="9.40" ry="9.40" fill="none" stroke="#14283b" stroke-width="1.6"/>
 <circle data-experiment="1" data-value="0.8635092396388651" cx="116.000" cy="103.499" r="7.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · Validation bits per byte · 0.8635092396388651 · keep · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
 <ellipse data-role="champion" cx="1019.000" cy="178.226" rx="9.40" ry="9.40" fill="none" stroke="#007960" stroke-width="1.6"/>
@@ -56,8 +56,8 @@
 <line x1="60" y1="53" x2="60" y2="107" stroke="#a5b4c0" stroke-width="1"/>
 <line x1="60" y1="107" x2="485" y2="107" stroke="#a5b4c0" stroke-width="1"/>
 <path d="M60.000 101.604L485.000 57.887" stroke="#315bbc" stroke-width="2"/>
-<circle data-experiment="1" data-value="0.07879946092953682" cx="60.000" cy="101.604" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · CORE · 0.07879946092953682 · keep</title></circle>
-<circle data-experiment="2" data-value="0.08527601328905296" cx="485.000" cy="57.887" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · CORE · 0.08527601328905296 · keep</title></circle>
+<circle data-experiment="1" data-value="0.07879946092953682" cx="60.000" cy="101.604" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · CORE · 0.07879946092953682 · keep</title></circle>
+<circle data-experiment="2" data-value="0.08527601328905296" cx="485.000" cy="57.887" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · CORE · 0.08527601328905296 · keep</title></circle>
 </g>
 <g id="metric-2" transform="translate(558 241)"><title>MMLU bits per byte · lower is better</title>
 <text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">MMLU</text>
@@ -78,8 +78,8 @@
 <line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
 <line x1="55" y1="107" x2="485" y2="107" stroke="#a5b4c0" stroke-width="1"/>
 <path d="M55.000 57.707L485.000 102.437" stroke="#315bbc" stroke-width="2"/>
-<circle data-experiment="1" data-value="1.3665134922740767" cx="55.000" cy="57.707" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · MMLU bits per byte · 1.3665134922740767 · keep</title></circle>
-<circle data-experiment="2" data-value="1.3333798423887375" cx="485.000" cy="102.437" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · MMLU bits per byte · 1.3333798423887375 · keep</title></circle>
+<circle data-experiment="1" data-value="1.3665134922740767" cx="55.000" cy="57.707" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · MMLU bits per byte · 1.3665134922740767 · keep</title></circle>
+<circle data-experiment="2" data-value="1.3333798423887375" cx="485.000" cy="102.437" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · MMLU bits per byte · 1.3333798423887375 · keep</title></circle>
 </g>
 <g id="metric-3" transform="translate(24 385)"><title>GSM8K bits per byte · lower is better</title>
 <text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">GSM8K</text>
@@ -100,8 +100,8 @@
 <line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
 <line x1="55" y1="107" x2="307" y2="107" stroke="#a5b4c0" stroke-width="1"/>
 <path d="M55.000 59.192L307.000 98.958" stroke="#315bbc" stroke-width="2"/>
-<circle data-experiment="1" data-value="1.25853341272637" cx="55.000" cy="59.192" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · GSM8K bits per byte · 1.25853341272637 · keep</title></circle>
-<circle data-experiment="2" data-value="1.1848931676671486" cx="307.000" cy="98.958" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · GSM8K bits per byte · 1.1848931676671486 · keep</title></circle>
+<circle data-experiment="1" data-value="1.25853341272637" cx="55.000" cy="59.192" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · GSM8K bits per byte · 1.25853341272637 · keep</title></circle>
+<circle data-experiment="2" data-value="1.1848931676671486" cx="307.000" cy="98.958" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · GSM8K bits per byte · 1.1848931676671486 · keep</title></circle>
 </g>
 <g id="metric-4" transform="translate(380 385)"><title>MATH bits per byte · lower is better</title>
 <text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">MATH</text>
@@ -122,8 +122,8 @@
 <line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
 <line x1="55" y1="107" x2="307" y2="107" stroke="#a5b4c0" stroke-width="1"/>
 <path d="M55.000 58.983L307.000 96.401" stroke="#315bbc" stroke-width="2"/>
-<circle data-experiment="1" data-value="0.9389212685467196" cx="55.000" cy="58.983" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · MATH bits per byte · 0.9389212685467196 · keep</title></circle>
-<circle data-experiment="2" data-value="0.8696269843327872" cx="307.000" cy="96.401" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · MATH bits per byte · 0.8696269843327872 · keep</title></circle>
+<circle data-experiment="1" data-value="0.9389212685467196" cx="55.000" cy="58.983" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · MATH bits per byte · 0.9389212685467196 · keep</title></circle>
+<circle data-experiment="2" data-value="0.8696269843327872" cx="307.000" cy="96.401" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · MATH bits per byte · 0.8696269843327872 · keep</title></circle>
 </g>
 <g id="metric-5" transform="translate(736 385)"><title>HumanEval bits per byte · lower is better</title>
 <text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">HumanEval</text>
@@ -144,7 +144,7 @@
 <line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
 <line x1="55" y1="107" x2="307" y2="107" stroke="#a5b4c0" stroke-width="1"/>
 <path d="M55.000 61.023L307.000 100.293" stroke="#315bbc" stroke-width="2"/>
-<circle data-experiment="1" data-value="0.751085580445728" cx="55.000" cy="61.023" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · HumanEval bits per byte · 0.751085580445728 · keep</title></circle>
-<circle data-experiment="2" data-value="0.7074517201630627" cx="307.000" cy="100.293" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · HumanEval bits per byte · 0.7074517201630627 · keep</title></circle>
+<circle data-experiment="1" data-value="0.751085580445728" cx="55.000" cy="61.023" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · HumanEval bits per byte · 0.751085580445728 · keep</title></circle>
+<circle data-experiment="2" data-value="0.7074517201630627" cx="307.000" cy="100.293" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · HumanEval bits per byte · 0.7074517201630627 · keep</title></circle>
 </g>
 </g></svg>

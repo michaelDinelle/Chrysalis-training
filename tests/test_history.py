@@ -163,7 +163,7 @@ class History(unittest.TestCase):
                 self.assertGreater(bottom - top, 45)
                 for dot, row in zip(dots, expected, strict=True):
                     self.assertEqual(float(dot.get("data-value")), row["bench"][key])
-                    self.assertEqual(dot.get("fill"), progress.GREEN if row["status"]=="keep" else progress.OTHER)
+                    self.assertEqual(dot.get("fill"), (progress.BLUE if i else progress.GREEN) if row["status"]=="keep" else progress.OTHER)
                     self.assertEqual(int(dot.get("data-experiment")), row["experiment"])
                     position = (row["experiment"] - 1) / (count - 1) if count > 1 else .5
                     self.assertAlmostEqual(float(dot.get("cx")), left + position * (right - left), delta=.001)
@@ -175,7 +175,7 @@ class History(unittest.TestCase):
                     adjacent = sum(b["experiment"] == a["experiment"] + 1
                                    for a, b in zip(expected, expected[1:]))
                     self.assertEqual(len(panel.findall("{*}path")), adjacent)
-            self.assertEqual('id="record"' in svg,count>1)
+            self.assertEqual('id="record"' in svg, sum(r["status"]=="keep" for r in state["rows"]) > 1)
             self.assertNotIn('NaN',svg)
             if count==2:
                 self.assertEqual(state['rows'][1]['status'],'discard')
@@ -194,7 +194,7 @@ class History(unittest.TestCase):
         dots = primary.findall("{*}circle")
         path = primary.find("{*}path[@id='record']").get("d")
         self.assertEqual(path, f'M{dots[0].get("cx")} {dots[0].get("cy")}'
-                               f'H{dots[3].get("cx")}V{dots[3].get("cy")}H{dots[4].get("cx")}')
+                               f'L{dots[3].get("cx")} {dots[3].get("cy")}')
         self.assertLess(float(dots[0].get("cy")), float(dots[3].get("cy")))
         self.assertIn("Champion #4", "".join(primary.itertext()))
         self.assertIn("Latest #5", "".join(primary.itertext()))
