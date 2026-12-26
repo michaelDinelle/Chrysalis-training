@@ -1,56 +1,135 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="298" viewBox="0 0 960 298" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="540" viewBox="0 0 1080 540" role="img" aria-labelledby="title desc">
 <title id="title">Chrysalis experiment history</title>
-<desc id="desc">Latest available final scores. Arrows indicate the preferred direction. Only validation loss selects the champion. Experiments run left to right on independent scales.</desc>
-<rect width="960" height="298" rx="16" fill="#f6f9fb"/>
+<desc id="desc">Final scores by experiment, in chronological order. Green marks accepted runs, amber marks other scores. The green staircase tracks the best accepted validation loss. The six diagnostics have independent scales.</desc>
+<rect width="1080" height="540" rx="12" fill="white"/>
 <g font-family="DejaVu Sans,Arial,sans-serif" style="font-variant-numeric:tabular-nums">
-<g id="metric-0" transform="translate(12 12)"><title>Validation bits per byte · lower is better</title>
-<rect width="456" height="131" rx="12" fill="#def2eb"/>
-<text x="22" y="36" fill="#00755e" font-size="20" font-weight="700" text-anchor="start">Validation loss</text>
-<text x="433" y="36" fill="#00755e" font-size="21" font-weight="700" text-anchor="end">↓</text>
-<text x="48" y="103" fill="#00755e" font-size="48" font-weight="700" text-anchor="start">0.863509</text>
-<text x="433" y="103" fill="#00755e" font-size="19" font-weight="400" text-anchor="end">bits / byte</text>
-<circle data-experiment="1" data-value="0.8635092396388651" cx="27.000" cy="87.000" r="6.00" fill="#00755e" stroke="white" stroke-width="1.50"><title>#1 · 20261226T001822Z-ac5577 · Validation bits per byte · 0.8635092396388651 · keep</title></circle>
+<line x1="24" y1="241" x2="1056" y2="241" stroke="#dfe6ec" stroke-width="1"/>
+<line x1="24" y1="385" x2="1056" y2="385" stroke="#dfe6ec" stroke-width="1"/>
+<g id="metric-0" transform="translate(24 0)"><title>Validation bits per byte · lower is better</title>
+<text x="0" y="36" fill="#14283b" font-size="24" font-weight="700" text-anchor="start">Validation loss</text>
+<text x="220" y="36" fill="#536679" font-size="17" font-weight="400" text-anchor="start">↓  bits / byte</text>
+<text x="889" y="36" fill="#007960" font-size="17" font-weight="400" text-anchor="end">Champion #1</text>
+<text x="1032" y="37" fill="#007960" font-size="23" font-weight="700" text-anchor="end">0.863509</text>
+<text x="0" y="219" fill="#536679" font-size="15" font-weight="400" text-anchor="start">Experiment</text>
+<line x1="116" y1="194" x2="1019" y2="194" stroke="#dfe6ec" stroke-width="1"/>
+<text x="104" y="199" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.82</text>
+<line x1="116" y1="161.25" x2="1019" y2="161.25" stroke="#dfe6ec" stroke-width="1"/>
+<text x="104" y="166.25" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.84</text>
+<line x1="116" y1="128.5" x2="1019" y2="128.5" stroke="#dfe6ec" stroke-width="1"/>
+<text x="104" y="133.5" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.86</text>
+<line x1="116" y1="95.75" x2="1019" y2="95.75" stroke="#dfe6ec" stroke-width="1"/>
+<text x="104" y="100.75" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.88</text>
+<line x1="116" y1="63" x2="1019" y2="63" stroke="#dfe6ec" stroke-width="1"/>
+<text x="104" y="68" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.90</text>
+<line x1="567.5" y1="63" x2="567.5" y2="194" stroke="#dfe6ec" stroke-width="1"/>
+<line x1="567.5" y1="194" x2="567.5" y2="198" stroke="#a5b4c0" stroke-width="1"/>
+<text x="567.5" y="219" fill="#536679" font-size="15" font-weight="400" text-anchor="middle">1</text>
+<line x1="116" y1="63" x2="116" y2="194" stroke="#a5b4c0" stroke-width="1"/>
+<line x1="116" y1="194" x2="1019" y2="194" stroke="#a5b4c0" stroke-width="1"/>
+<rect x="579.5" y="111.754" width="89" height="22" fill="white"/>
+<text x="583.5" y="127.754" fill="#007960" font-size="16" font-weight="700" text-anchor="start">Baseline</text>
+<circle data-experiment="1" data-value="0.8635092396388651" cx="567.500" cy="122.754" r="7.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · Validation bits per byte · 0.8635092396388651 · keep</title></circle>
 </g>
-<g id="metric-1" transform="translate(480 12)"><title>CORE · higher is better</title>
-<text x="22" y="36" fill="#142c3c" font-size="20" font-weight="700" text-anchor="start">CORE</text>
-<text x="211" y="36" fill="#315abb" font-size="21" font-weight="700" text-anchor="end">↑</text>
-<text x="22" y="117" fill="#425c70" font-size="18" font-weight="400" text-anchor="start">centered accuracy</text>
-<text x="43" y="83" fill="#315abb" font-size="36" font-weight="700" text-anchor="start">0.0788</text>
-<circle data-experiment="1" data-value="0.07879946092953682" cx="27.000" cy="72.000" r="6.00" fill="#00755e" stroke="white" stroke-width="1.50"><title>#1 · 20261226T001822Z-ac5577 · CORE · 0.07879946092953682 · keep</title></circle>
+<g id="metric-1" transform="translate(24 241)"><title>CORE · higher is better</title>
+<text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">CORE</text>
+<text x="67" y="30" fill="#536679" font-size="14" font-weight="400" text-anchor="start">↑ centered accuracy</text>
+<text x="320" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">0.0788</text>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.07</text>
+<line x1="55" y1="80" x2="307" y2="80" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.08</text>
+<line x1="55" y1="53" x2="307" y2="53" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.09</text>
+<line x1="181" y1="53" x2="181" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<line x1="181" y1="107" x2="181" y2="111" stroke="#a5b4c0" stroke-width="1"/>
+<text x="181" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
+<line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<circle data-experiment="1" data-value="0.07879946092953682" cx="181.000" cy="83.241" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · CORE · 0.07879946092953682 · keep</title></circle>
 </g>
-<g id="metric-2" transform="translate(714 12)"><title>CORE answer loss · lower is better</title>
-<text x="22" y="36" fill="#142c3c" font-size="20" font-weight="700" text-anchor="start">CORE loss</text>
-<text x="211" y="36" fill="#315abb" font-size="21" font-weight="700" text-anchor="end">↓</text>
-<text x="22" y="117" fill="#425c70" font-size="18" font-weight="400" text-anchor="start">nats / token</text>
-<text x="43" y="83" fill="#315abb" font-size="36" font-weight="700" text-anchor="start">4.1252</text>
-<circle data-experiment="1" data-value="4.125227589341395" cx="27.000" cy="72.000" r="6.00" fill="#00755e" stroke="white" stroke-width="1.50"><title>#1 · 20261226T001822Z-ac5577 · CORE answer loss · 4.125227589341395 · keep</title></circle>
+<g id="metric-2" transform="translate(380 241)"><title>CORE answer loss · lower is better</title>
+<text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">CORE loss</text>
+<text x="124" y="30" fill="#536679" font-size="14" font-weight="400" text-anchor="start">↓ nats / token</text>
+<text x="320" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">4.1252</text>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">3.9</text>
+<line x1="55" y1="80" x2="307" y2="80" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">4.1</text>
+<line x1="55" y1="53" x2="307" y2="53" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">4.3</text>
+<line x1="181" y1="53" x2="181" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<line x1="181" y1="107" x2="181" y2="111" stroke="#a5b4c0" stroke-width="1"/>
+<text x="181" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
+<line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<circle data-experiment="1" data-value="4.125227589341395" cx="181.000" cy="76.594" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · CORE answer loss · 4.125227589341395 · keep</title></circle>
 </g>
-<g id="metric-3" transform="translate(12 149)"><title>MMLU bits per byte · lower is better</title>
-<text x="22" y="36" fill="#142c3c" font-size="20" font-weight="700" text-anchor="start">MMLU</text>
-<text x="211" y="36" fill="#315abb" font-size="21" font-weight="700" text-anchor="end">↓</text>
-<text x="22" y="117" fill="#425c70" font-size="18" font-weight="400" text-anchor="start">bits / byte</text>
-<text x="43" y="83" fill="#315abb" font-size="36" font-weight="700" text-anchor="start">1.3665</text>
-<circle data-experiment="1" data-value="1.3665134922740767" cx="27.000" cy="72.000" r="6.00" fill="#00755e" stroke="white" stroke-width="1.50"><title>#1 · 20261226T001822Z-ac5577 · MMLU bits per byte · 1.3665134922740767 · keep</title></circle>
+<g id="metric-3" transform="translate(736 241)"><title>MMLU bits per byte · lower is better</title>
+<text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">MMLU</text>
+<text x="124" y="30" fill="#536679" font-size="14" font-weight="400" text-anchor="start">↓ bits / byte</text>
+<text x="320" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">1.3665</text>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.31</text>
+<line x1="55" y1="80" x2="307" y2="80" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.37</text>
+<line x1="55" y1="53" x2="307" y2="53" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.43</text>
+<line x1="181" y1="53" x2="181" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<line x1="181" y1="107" x2="181" y2="111" stroke="#a5b4c0" stroke-width="1"/>
+<text x="181" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
+<line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<circle data-experiment="1" data-value="1.3665134922740767" cx="181.000" cy="81.569" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · MMLU bits per byte · 1.3665134922740767 · keep</title></circle>
 </g>
-<g id="metric-4" transform="translate(246 149)"><title>GSM8K bits per byte · lower is better</title>
-<text x="22" y="36" fill="#142c3c" font-size="20" font-weight="700" text-anchor="start">GSM8K</text>
-<text x="211" y="36" fill="#315abb" font-size="21" font-weight="700" text-anchor="end">↓</text>
-<text x="22" y="117" fill="#425c70" font-size="18" font-weight="400" text-anchor="start">bits / byte</text>
-<text x="43" y="83" fill="#315abb" font-size="36" font-weight="700" text-anchor="start">1.2585</text>
-<circle data-experiment="1" data-value="1.25853341272637" cx="27.000" cy="72.000" r="6.00" fill="#00755e" stroke="white" stroke-width="1.50"><title>#1 · 20261226T001822Z-ac5577 · GSM8K bits per byte · 1.25853341272637 · keep</title></circle>
+<g id="metric-4" transform="translate(24 385)"><title>GSM8K bits per byte · lower is better</title>
+<text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">GSM8K</text>
+<text x="124" y="30" fill="#536679" font-size="14" font-weight="400" text-anchor="start">↓ bits / byte</text>
+<text x="320" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">1.2585</text>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.20</text>
+<line x1="55" y1="80" x2="307" y2="80" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.26</text>
+<line x1="55" y1="53" x2="307" y2="53" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.32</text>
+<line x1="181" y1="53" x2="181" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<line x1="181" y1="107" x2="181" y2="111" stroke="#a5b4c0" stroke-width="1"/>
+<text x="181" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
+<line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<circle data-experiment="1" data-value="1.25853341272637" cx="181.000" cy="80.660" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · GSM8K bits per byte · 1.25853341272637 · keep</title></circle>
 </g>
-<g id="metric-5" transform="translate(480 149)"><title>MATH bits per byte · lower is better</title>
-<text x="22" y="36" fill="#142c3c" font-size="20" font-weight="700" text-anchor="start">MATH</text>
-<text x="211" y="36" fill="#315abb" font-size="21" font-weight="700" text-anchor="end">↓</text>
-<text x="22" y="117" fill="#425c70" font-size="18" font-weight="400" text-anchor="start">bits / byte</text>
-<text x="43" y="83" fill="#315abb" font-size="36" font-weight="700" text-anchor="start">0.9389</text>
-<circle data-experiment="1" data-value="0.9389212685467196" cx="27.000" cy="72.000" r="6.00" fill="#00755e" stroke="white" stroke-width="1.50"><title>#1 · 20261226T001822Z-ac5577 · MATH bits per byte · 0.9389212685467196 · keep</title></circle>
+<g id="metric-5" transform="translate(380 385)"><title>MATH bits per byte · lower is better</title>
+<text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">MATH</text>
+<text x="124" y="30" fill="#536679" font-size="14" font-weight="400" text-anchor="start">↓ bits / byte</text>
+<text x="320" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">0.9389</text>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.90</text>
+<line x1="55" y1="80" x2="307" y2="80" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.94</text>
+<line x1="55" y1="53" x2="307" y2="53" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.98</text>
+<line x1="181" y1="53" x2="181" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<line x1="181" y1="107" x2="181" y2="111" stroke="#a5b4c0" stroke-width="1"/>
+<text x="181" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
+<line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<circle data-experiment="1" data-value="0.9389212685467196" cx="181.000" cy="80.728" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · MATH bits per byte · 0.9389212685467196 · keep</title></circle>
 </g>
-<g id="metric-6" transform="translate(714 149)"><title>HumanEval bits per byte · lower is better</title>
-<text x="22" y="36" fill="#142c3c" font-size="20" font-weight="700" text-anchor="start">HumanEval</text>
-<text x="211" y="36" fill="#315abb" font-size="21" font-weight="700" text-anchor="end">↓</text>
-<text x="22" y="117" fill="#425c70" font-size="18" font-weight="400" text-anchor="start">bits / byte</text>
-<text x="43" y="83" fill="#315abb" font-size="36" font-weight="700" text-anchor="start">0.7511</text>
-<circle data-experiment="1" data-value="0.751085580445728" cx="27.000" cy="72.000" r="6.00" fill="#00755e" stroke="white" stroke-width="1.50"><title>#1 · 20261226T001822Z-ac5577 · HumanEval bits per byte · 0.751085580445728 · keep</title></circle>
+<g id="metric-6" transform="translate(736 385)"><title>HumanEval bits per byte · lower is better</title>
+<text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">HumanEval</text>
+<text x="124" y="30" fill="#536679" font-size="14" font-weight="400" text-anchor="start">↓ bits / byte</text>
+<text x="320" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">0.7511</text>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.71</text>
+<line x1="55" y1="80" x2="307" y2="80" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.75</text>
+<line x1="55" y1="53" x2="307" y2="53" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.79</text>
+<line x1="181" y1="53" x2="181" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<line x1="181" y1="107" x2="181" y2="111" stroke="#a5b4c0" stroke-width="1"/>
+<text x="181" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
+<line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<circle data-experiment="1" data-value="0.751085580445728" cx="181.000" cy="79.267" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · HumanEval bits per byte · 0.751085580445728 · keep</title></circle>
 </g>
 </g></svg>

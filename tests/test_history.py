@@ -94,17 +94,51 @@ class History(unittest.TestCase):
                 self.assertEqual(len(dots), count-int(count>11)-int(i>0 and count>10))
                 key = progress.PANELS[i][0]
                 expected = [r for r in state["rows"] if key in r["bench"]]
-                for dot, row in zip(dots, expected):
+                if not count:
+                    continue
+                # Every measurement lives on axes, even with just one experiment.
+                axes = [line for line in panel.findall("{*}line") if line.get("stroke") == progress.AXIS]
+                horizontal = next(line for line in axes if line.get("y1") == line.get("y2"))
+                vertical = next(line for line in axes if line.get("x1") == line.get("x2")
+                                and line.get("y2") == horizontal.get("y1"))
+                left, right = (float(horizontal.get(k)) for k in ("x1", "x2"))
+                top, bottom = (float(vertical.get(k)) for k in ("y1", "y2"))
+                self.assertGreater(right - left, int(tree.get("width")) * (.80 if i == 0 else .16))
+                self.assertGreater(bottom - top, 45)
+                for dot, row in zip(dots, expected, strict=True):
                     self.assertEqual(float(dot.get("data-value")), row["bench"][key])
                     self.assertEqual(dot.get("fill"), progress.GREEN if row["status"]=="keep" else progress.OTHER)
-                    self.assertTrue(27 <= float(dot.get("cx")) <= (207 if i else 429))
-                    if len(dots)>1:
-                        self.assertTrue(146 <= float(dot.get("cy")) <= 178)
-                    else:
-                        self.assertEqual(float(dot.get("cy")), 72 if i else 87)
-                if count <= 1:
+                    self.assertEqual(int(dot.get("data-experiment")), row["experiment"])
+                    position = (row["experiment"] - 1) / (count - 1) if count > 1 else .5
+                    self.assertAlmostEqual(float(dot.get("cx")), left + position * (right - left), delta=.001)
+                    self.assertTrue(top < float(dot.get("cy")) < bottom)
+                if count == 1:
                     self.assertFalse(panel.findall("{*}path"))
+                    self.assertIn("1", [t.text for t in panel.findall("{*}text")])
+                if i:
+                    adjacent = sum(b["experiment"] == a["experiment"] + 1
+                                   for a, b in zip(expected, expected[1:]))
+                    self.assertEqual(len(panel.findall("{*}path")), adjacent)
             self.assertEqual('id="record"' in svg,count>1)
             self.assertNotIn('NaN',svg)
             if count==2:
                 self.assertEqual(state['rows'][1]['status'],'discard')
+
+    def test_record_changes_only_on_a_new_champion(self):
+        rows = []
+        for i, (value, status) in enumerate([(1.0, 'keep'), (1.0, 'discard'), (1.2, 'discard'),
+                                             (.9, 'keep'), (1.1, 'discard')], 1):
+            name = f"20260101T000000Z-{i:06x}"
+            rows.append(dict(run=name, status=status, val_bpb=value, diag_state="complete",
+                             checkpoint=f"runs/{name}/final" if status == "keep" else "",
+                             **{k: -.1+i*.025 for k in series.COLUMNS}))
+        series.write_rows(self.root, rows)
+        tree = ET.fromstring(progress.chart(series.snapshot(self.root)))
+        primary = tree.find(".//{*}g[@id='metric-0']")
+        dots = primary.findall("{*}circle")
+        path = primary.find("{*}path[@id='record']").get("d")
+        self.assertEqual(path, f'M{dots[0].get("cx")} {dots[0].get("cy")}'
+                               f'H{dots[3].get("cx")}V{dots[3].get("cy")}H{dots[4].get("cx")}')
+        self.assertLess(float(dots[0].get("cy")), float(dots[3].get("cy")))
+        self.assertIn("Champion #4", "".join(primary.itertext()))
+        self.assertIn("Latest #5", "".join(primary.itertext()))
