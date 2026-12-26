@@ -10,7 +10,7 @@ export type Series = {
 };
 export type Col = Run;
 export type Ref = { label: string; y: number };
-export type Band = { from: number; to: number; label: string; color: string };
+export type Band = { id: string; short: string; title: string; from: number; to: number; label: string; color: string };
 
 const HEIGHT = 190;
 export const LANE = 16;
@@ -40,7 +40,7 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
     if (xMax != null) parts.push([[0, xMax], [null, null]]);
     return uPlot.join(parts);
   }, [series, log, xMax]);
-  const lane = bands.length ? LANE : 0;
+  const lane = new Set(bands.map((b) => b.id)).size * LANE;
   const shape = JSON.stringify([cols?.map((r) => r.name), live.map((s) => [s.run?.name, s.label, s.color, s.dash, s.faint, s.points, s.width]), log, theme, refs, xName,
     xLabel, yLabel, tail, zero, xMax != null, lane]);
   const bandsNow = useRef(bands);
@@ -108,27 +108,34 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
       ctx.textBaseline = "middle";
       ctx.lineWidth = dpr;
       ctx.strokeStyle = muted;
-      for (const b of bandsNow.current) {
+      const ids = Array.from(new Set(bandsNow.current.map(b => b.id)));
+      for (const [i,b] of bandsNow.current.entries()) {
+        const topY = y + ids.indexOf(b.id)*LANE*dpr;
         const a = u.valToPos(b.from, "x", true), e = Number.isFinite(b.to) ? u.valToPos(b.to, "x", true) : Infinity;
         const x0 = Math.max(left, a), x1 = Math.min(left + width, e);
-        if (!(x1 > x0)) continue;
-        ctx.globalAlpha = 0.28;
-        ctx.fillStyle = b.color;
-        ctx.fillRect(x0, y, x1 - x0, h);
-        ctx.globalAlpha = 1;
-        if (e <= left + width) {
-          ctx.setLineDash([3 * dpr, 3 * dpr]);
-          ctx.beginPath();
-          ctx.moveTo(x1, y + h);
-          ctx.lineTo(x1, top);
-          ctx.stroke();
-          ctx.setLineDash([]);
+        if (i === 0 || bandsNow.current[i-1]?.id !== b.id) {
+          ctx.textAlign = "right"; ctx.fillStyle = b.color; ctx.globalAlpha = 1;
+          ctx.fillText(b.id.slice(-6), left-5*dpr, topY+h/2);
+          ctx.textAlign = "left";
         }
-        const short = b.label.split(" · ")[0]!, pad = 4 * dpr;
-        const text = ctx.measureText(b.label).width + 2 * pad <= x1 - x0 ? b.label : short, w = ctx.measureText(text).width;
-        const tx = x0 + pad + w <= left + width ? x0 + pad : x1 - pad - w;
+        if (!(x1 > x0)) continue;
+        ctx.fillStyle = b.color;
+        ctx.globalAlpha = b.short.startsWith("Loop") ? 0.38 : i % 2 ? 0.13 : 0.25;
+        ctx.fillRect(x0, topY, x1 - x0, h);
+        ctx.globalAlpha = 1;
+        if (a > left && a <= left + width) {
+          ctx.strokeStyle = b.color;
+          ctx.globalAlpha = b.short.startsWith("Loop") ? 0.95 : 0.58;
+          ctx.setLineDash([3*dpr,3*dpr]);
+          ctx.beginPath(); ctx.moveTo(a,topY); ctx.lineTo(a,top); ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.globalAlpha = 1;
+          ctx.fillRect(a,topY,2*dpr,h);
+        }
+        const pad = 4 * dpr;
+        const text = [b.label, b.short, b.short.startsWith("Loop") ? b.short.slice(5) : b.short.slice(0,1)].find(t => ctx.measureText(t).width + 2*pad <= x1-x0);
         ctx.fillStyle = muted;
-        if (tx >= left) ctx.fillText(text, tx, y + h / 2);
+        if (text) ctx.fillText(text,x0+pad,topY+h/2);
       }
       ctx.restore();
     };
@@ -227,7 +234,7 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
       </div>
       {live.length ? (
         <div className={side ? (cols && cols.length > 1 ? "cbody side wide" : "cbody side") : "cbody"}>
-          <div className="plot"><div ref={box} /><span className="xread" ref={xread} /></div>
+          <div className="plot"><div title={bands.map(b => b.title).join("\n")} ref={box} /><span className="xread" ref={xread} /></div>
           {side && <div className="lside" ref={legend}>{table || entries}</div>}
         </div>
       ) : <div className="empty">no data yet</div>}

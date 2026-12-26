@@ -8,3 +8,6 @@ dashboard/bun
 /runs/
 /logs/
 /candidate/
+
+/chrysalis
+/lib/

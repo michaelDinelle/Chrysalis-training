@@ -1,4 +1,4 @@
-import { lstatSync } from "node:fs";
+import { RUN, identity } from "./series.ts";
 import { join } from "node:path";
 import index from "./web/index.html";
 import { Board } from "./runs.ts";
@@ -19,15 +19,14 @@ const server = Bun.serve({
         if ((host !== "127.0.0.1:8686" && host !== "localhost:8686") ||
             req.headers.get("origin") !== "http://" + host ||
             req.headers.get("x-confirm-run") !== req.params.name ||
-            !/^\d{8}T\d{6}Z-[0-9a-f]{6}$/.test(req.params.name))
+            !RUN.test(req.params.name))
           return new Response("Invalid request or origin", { status: 403 });
-        const dir = lstatSync(join(runs, req.params.name), { bigint: true, throwIfNoEntry: false });
+        const id = identity(join(runs,req.params.name));
         const key = req.headers.get("if-match") ?? "";
-        const missing = !dir && /^"record-\d+"$/.test(key);
-        if (!missing && (!dir?.isDirectory() || key !== '"' + [dir.dev,dir.ino,dir.birthtimeNs].join("-") + '"'))
+        if (id ? key !== '"'+id+'"' : !/^"record-\d+"$/.test(key))
           return new Response("Run changed. Refresh and confirm again.", { status: 412 });
         server.timeout(req, 0);
-        const job = Bun.spawn(["python3", "-B", "delete_run.py", req.params.name, missing ? key.slice(1,-1) : [dir!.dev, dir!.ino].join("-")],
+        const job = Bun.spawn([process.execPath, join(import.meta.dir,"series.ts"), "delete", req.params.name, key.slice(1,-1)],
           { cwd: join(runs, ".."), stderr: "inherit" });
         if (await job.exited !== 0)
           return new Response("Could not finish deletion. Refresh and check the dashboard log.", { status: 409 });

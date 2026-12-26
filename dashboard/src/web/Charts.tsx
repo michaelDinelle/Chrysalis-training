@@ -22,9 +22,18 @@ export const xLabel = (axis: Axis) => (axis === "time" || axis === "clock" ? HOU
 export const xFmt = (axis: Axis) => (axis === "time" || axis === "clock" ? (v: number) => `${short(v)}h` : short);
 
 export const bands = (s: State, axis: Axis): Band[] => s.runs.flatMap((r) => {
-  if (!r.bagPhase) return [];
   const x = xOf(axis, r, clock0(s));
-  return [{ from: x(r.bagPhase.from) ?? 0, to: x(r.bagPhase.to) ?? Infinity, label: bagLabel(r.schedule), color: r.color }];
+  const events = r.transitions ?? [];
+  if (!events.length) return r.bagPhase ? [{
+    from: x(r.bagPhase.from) ?? 0, to: x(r.bagPhase.to) ?? Infinity, label: bagLabel(r.schedule),
+    short: "Bags", color: r.color, id: r.name, title: r.label,
+  }] : [];
+  const end = r.status === "running" ? Infinity : x({ step:r.step, tokens:r.tokens, t:r.last }) ?? Infinity;
+  return events.map((e, i) => ({
+    from: x(e) ?? 0, to: events[i + 1] ? x(events[i + 1]!) ?? end : end,
+    label:e.label, short:e.short, color:r.color, id:r.name,
+    title:`${r.label} · step ${e.step.toLocaleString()} · ${e.label}`,
+  }));
 });
 
 function trainSeries(runs: Run[], key: keyof TrainPoint, axis: Axis, smooth = 0): Series[] {
@@ -48,10 +57,16 @@ const sourceSeries = (runs: Run[], axis: Axis): Series[] => runs.flatMap((r) => 
     dash: r.dash, width: 1.3 }));
 });
 
-export const evalSeries = (runs: Run[], key: string, axis: Axis): Series[] => runs.map((r) => {
+export function evalSeries(runs:Run[],key:string,axis:Axis,ref?:State["reference"]): Series[] {
+  const lines:Series[]=runs.map((r) => {
   const x = xOf(axis, r), pts = r.evals.filter((p) => x(p) != null);
   return { run: r, label: r.label, x: pts.map((p) => x(p)!), y: pts.map((p) => p.bench[key] ?? null), color: r.color, points: true };
-});
+  });
+  if(ref?.curve?.length)lines.push({label:ref.label,color:"#858e9c",dash:[2,5],points:true,
+    x:ref.curve.map(p=>axis==="step"?p.step:axis==="tokens"?p.tokens:p.seconds/3600),
+    y:ref.curve.map(p=>p.bench[key]??null)});
+  return lines;
+}
 
 const gpuSeries = (s: State, fields: [keyof State["telemetry"][number], string][], scale = 1): Series[] => {
   const t0 = clock0(s);

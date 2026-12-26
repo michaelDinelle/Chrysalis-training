@@ -1,0 +1,13 @@
+Package {
+    name: "app"
+    entry: "app.main"
+    toolchain: "0.0.23"
+    ffi: Ffi {
+        symbols: [
+            "ch_init", "ch_rank", "ch_world", "ch_micros", "ch_bag", "ch_params",
+            "ch_layers", "ch_lr", "ch_clock", "ch_begin", "ch_activation", "ch_micro", "ch_end",
+            "ch_checkpoint", "ch_restore", "ch_evaluate", "ch_close"
+        ]
+        linux: Link { lib_dirs: ["lib"], libs: ["chcuda"] }
+    }
+}

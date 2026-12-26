@@ -46,14 +46,47 @@ export type State = Omit<ApiState, "runs"> & { runs: Run[] };
 const palette = ["#a5a5a5", "#d2a8ff", "#3fb950", "#4f8ff7", "#e3b341", "#56d4bc", "#f778ba", "#f0703c"];
 const dashes = [undefined, [6, 4], [2, 3], [8, 3, 2, 3]];
 
+// Swatches are optional presentation state for this tab. Only IDs present
+// in the current response participate. Preserve survivors across reloads.
+function distance(a:string,b:string) {
+  const diff=(i:number)=>parseInt(a.slice(i,i+2),16)-parseInt(b.slice(i,i+2),16);
+  return diff(1)**2+diff(3)**2+diff(5)**2;
+}
+function hue(i:number) {
+  const t=(i*0.61803398875)%1;
+  return "#"+[0,2,1].map(k=>Math.round(155+88*Math.cos(2*Math.PI*(t+k/3))).toString(16).padStart(2,"0")).join("");
+}
+
 export function displayState(state: ApiState): State {
-  const runs = state.runs.map((r) => {
-    // FNV-1a over the entire immutable ID. Use separate bits for source chart dashes.
-    let hash = 2166136261;
-    for (const c of r.name) hash = Math.imul(hash ^ c.charCodeAt(0), 16777619);
-    hash ^= hash >>> 16;
-    const label = r.name.split("-").at(-1)!;
-    return { ...r, label, color: palette[(hash >>> 0) % palette.length]!, dash: dashes[(hash >>> 8) % dashes.length] };
-  });
-  return { ...state, runs };
+  let colors = new Map<string,string>();
+  try { colors=new Map(JSON.parse(sessionStorage.getItem("chrysalis.swatches")??"[]")); } catch {}
+  const chosen=new Map<string,string>(), used=new Set<string>();
+  // Reserve established colors first. New trials never recolor earlier ones.
+  const names=state.runs.map(r=>r.name).sort();
+  for(const id of names){
+    const old=colors.get(id);
+    if(old && /^#[0-9a-f]{6}$/.test(old) && !used.has(old)){ chosen.set(id,old); used.add(old); }
+  }
+  const hash=(id:string)=>{
+    let n=2166136261;
+    for(const c of id)n=Math.imul(n^c.charCodeAt(0),16777619);
+    return (n^(n>>>16))>>>0;
+  };
+  for(const id of names) {
+    if(chosen.has(id)) continue;
+    const separation=(c:string)=>Math.min(...Array.from(used,b=>distance(c,b)));
+    const pref=palette[hash(id)%palette.length]!;
+    let pick=pref;
+    if(pref===palette[0]||separation(pref)<155**2){
+      const free=palette.filter(c=>c!==palette[0]&&!used.has(c));
+      if(!free.length)for(let i=0;i<128;i++)free.push(hue(i));
+      pick=free.reduce((a,b)=>separation(a)>=separation(b)?a:b);
+    }
+    chosen.set(id,pick);
+    used.add(pick);
+  }
+  try { sessionStorage.setItem("chrysalis.swatches",JSON.stringify([...chosen])); } catch {}
+  const runs=state.runs.map(r=>({...r,label:r.revision??r.name.split("-").at(-1)!,color:chosen.get(r.name)!,
+    dash:dashes[(hash(r.name)>>>8)%dashes.length]}));
+  return {...state,runs};
 }

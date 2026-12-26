@@ -1,0 +1,8 @@
+Package {
+    name: "packing"
+    toolchain: "0.0.23"
+    ffi: Ffi {
+        symbols: ["prep_*", "compress2"]
+        linux: Link { libs: ["z"] }
+    }
+}

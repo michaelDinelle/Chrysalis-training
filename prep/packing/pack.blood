@@ -1,0 +1,226 @@
+namespace packing
+
+// NumPy PCG64 after SeedSequence(0). The list shuffle consumes alternating
+// low/high halves and rejection-samples a masked inclusive interval.
+priv fn next64(mut state: [u64]) -> u64 {
+    let lo = state[0]
+    let hi = state[1]
+    let product = std.u64.mul_wide(lo, 0x4385df649fccf645u64)
+    let next = product.lo.wrapping_add(0x588133bc447873a9u64)
+    let carry: u64 = if next < product.lo { 1 } else { 0 }
+    let upper = product.hi.wrapping_add(lo.wrapping_mul(0x2360ed051fc65da4u64))
+        .wrapping_add(hi.wrapping_mul(0x4385df649fccf645u64))
+        .wrapping_add(0x418ddadb3af71a82u64).wrapping_add(carry)
+    state[0] = next
+    state[1] = upper
+    (upper ^ next).rotate_right(upper >> 58u64)
+}
+
+priv fn next32(mut state: [u64]) -> u64 {
+    if state[3] == 1 {
+        state[3] = 0
+        return state[2]
+    }
+    let x = next64(mut state)
+    state[2] = x >> 32u64
+    state[3] = 1
+    x & 0xffff_ffffu64
+}
+
+priv fn shuffle<T>(mut state: [u64], mut items: Vec<T>) {
+    let n = items.len()
+    while n > 1 {
+        n -= 1
+        let mask = 0xffff_ffff_ffff_ffffu64 >> n.leading_zeros()
+        let j = next32(mut state) & mask
+        while j > n { j = next32(mut state) & mask }
+        items.swap(n, j)
+    }
+}
+
+priv fn seed(mut state: [u64]) {
+    state[0] = 0x09585eb7a69561e3
+    state[1] = 0x1aa1b5345996452d
+    state[2] = 0
+    state[3] = 0
+}
+
+test "NumPy generator choice and list shuffle" {
+    let state = [0u64;4]
+    seed(mut state)
+    assert next64(mut state) == 0xa30febcfd9c2825fu64
+    assert next64(mut state) == 0x4510bdf882d9d721u64
+    seed(mut state)
+    let items: Vec<u64> = [0,1,2,3,4,5,6,7,8,9]
+    shuffle(mut state, mut items)
+    let expected: Vec<u64> = [4,6,2,7,3,5,9,0,8,1]
+    for i in 0..items.len() { assert items[i] == expected[i] }
+}
+
+// Index one string of an evaluation record (row >= 1) or test a candidate
+// training document (row == 0). Text arrives lowercased. Frequencies count
+// distinct rows, including in nested fields. 51+ rows means boilerplate.
+priv fn word(c: u8) -> bool {
+    c >= 97u8 && c <= 122u8 || c >= 48u8 && c <= 57u8
+}
+
+@export("prep_overlap")
+pub fn overlap(text: [u8], row: u32, mut keys: [u64], mut meta: [u32]) -> i32 {
+    let size = keys.len()
+    if size == 0 || size != meta.len() || size & (size - 1) != 0 || row > 0xff_ffffu32 { return -1 }
+    let base = 1000003u64
+    let power = 1u64
+    for _ in 0..13 { power = power.wrapping_mul(base) }
+    let ring = [0u64;13]
+    let at = 0u64
+    let n = 0u64
+    let h = 0u64
+    while at < text.len() {
+        if !word(text[at]) { at += 1; continue }
+        let start = at
+        while at < text.len() && word(text[at]) { at += 1 }
+        let w = std.hash.crc32(text[start..at]).to_u64()
+        let pos = n % 13
+        h = h.wrapping_mul(base).wrapping_add(w).wrapping_sub(ring[pos].wrapping_mul(power))
+        ring[pos] = w
+        n += 1
+        if n < 13 { continue }
+        let slot = std.hash.mix64(h) & (size - 1)
+        let limit = slot
+        while meta[slot] != 0 && keys[slot] != h {
+            slot = (slot + 1) & (size - 1)
+            if slot == limit { return -2 }
+        }
+        let value = meta[slot]
+        let count = value >> 24u32
+        if row == 0 {
+            if count > 0 && count <= 50 { return 2 }
+        } else if count <= 50 && value & 0xff_ffffu32 != row {
+            keys[slot] = h
+            meta[slot] = ((count + 1) << 24u32) | row
+        }
+    }
+    1
+}
+
+// Metadata and BOS have already been prepended to each document piece by
+// the tokenizer. Stable order breaks all ties, including equal zlib ratios.
+priv extern service Zlib {
+    fn compress(@ptr mut dst: [u8], @ptr mut length: [u64], @ptr src: [u16], size: u64, level: i32) -> i32 = "compress2"
+}
+
+@derive(Copy)
+priv struct Piece {
+    start: u64
+    length: u64
+    ratio: f64
+}
+
+// Place longest pieces first in the tightest fitting bin. A bit per free
+// size lets us choose the next eligible stack without scanning every bin.
+priv fn place(group: [Piece], width: u64, mut bins: Vec<Vec<Piece>>) {
+    let stacks: Vec<Vec<u64>> = Vec.filled(width + 1, Vec.new())
+    let mask: Vec<u64> = Vec.filled(width / 64 + 1, 0)
+    for item in group {
+        let slot = item.length / 64
+        let bits = mask[slot] & (0xffff_ffff_ffff_ffffu64 << (item.length % 64))
+        while bits == 0 && slot + 1 < mask.len() {
+            slot += 1
+            bits = mask[slot]
+        }
+        let room = width
+        let bin = bins.len()
+        if bits == 0 {
+            bins.push(Vec.new())
+        } else {
+            room = slot * 64 + bits.trailing_zeros()
+            bin = stacks[room].pop() ?? bins.len()
+            if stacks[room].is_empty() { mask[slot] ^= 1u64 << (room % 64) }
+        }
+        bins[bin].push(item)
+        let space = room - item.length
+        if space > 0 {
+            stacks[space].push(bin)
+            mask[space / 64] |= 1u64 << (space % 64)
+        }
+    }
+}
+
+@export("prep_pack")
+pub fn pack(src: [u16], off: [u32], mut state: [u64], bag: u8, mut out: [u16]) -> i32 needs { Zlib } {
+    if state.len() != 4 || off.len() < 2 || off[0]!=0 || off[off.len()-1].to_u64()!=src.len() { return -1 }
+    if state[0] == 0 && state[1] == 0 { seed(mut state) }
+    let width = if bag == 1 { 16392u64 } else { 2049u64 }
+    if out.len() == 0 || out.len() % width != 0 { return -2 }
+    let want = out.len() / width
+    let parts: Vec<Piece> = Vec.with_capacity(off.len()-1)
+    let tmp: Vec<u8> = Vec.filled(width*2+256, 0)
+    for i in 1..off.len() {
+        let start = off[i-1].to_u64()
+        let end = off[i].to_u64()
+        if end <= start || end > src.len() || end - start > width || src[start] != 0 { return -3 }
+        let length = end - start
+        let ratio = 0.0f64
+        if bag == 1 {
+            let used = [tmp.len()]
+            if Zlib.compress(mut tmp, mut used, src[start..end], length * 2, 1) != 0 { return -4 }
+            ratio = used[0].to_f64() / length.to_f64()
+        }
+        parts.push(Piece { start, length, ratio })
+    }
+    let groups = if bag == 1 { 4u64 } else { 1u64 }
+    if groups == 4 {
+        parts.sort_by { (a: Piece, b: Piece) -> std.Ordering =>
+            if a.ratio < b.ratio { .Less } else if a.ratio > b.ratio { .Greater } else { .Equal }
+        }
+    }
+    let bins: Vec<Vec<Piece>> = Vec.new()
+    let at = 0u64
+    for i in 0..groups {
+        let size = parts.len() / groups + if i < parts.len() % groups { 1u64 } else { 0u64 }
+        let group = parts.slice_mut(at, at + size)
+        group.sort_by { (a: Piece, b: Piece) -> std.Ordering => b.length.cmp(a.length) }
+        place(group, width, mut bins)
+        at += size
+    }
+    if bins.len() < want { return -5 }
+    if bag == 0 { shuffle(mut state, mut bins) }
+    let stride = if want > 1 { (bins.len()-1).to_f64() / (want-1).to_f64() } else { 0.0 }
+    for i in 0..want {
+        let idx = if bag == 0 || i == 0 { i } else if i + 1 == want { bins.len()-1 } else { (stride * i.to_f64()).to_u64() }
+        let dest = i * width
+        for piece in bins[idx] {
+            for token in src[piece.start..piece.start+piece.length] {
+                out[dest] = token
+                dest += 1
+            }
+        }
+        while dest < (i+1)*width { out[dest] = 2; dest += 1 }
+    }
+    1
+}
+
+test "filter counts one occurrence per record and excludes boilerplate" {
+    let keys = [0u64; 16]
+    let meta = [0u32; 16]
+    let phrase = "a b c d e f g h i j k l m"
+    for i in 1u32..=50u32 {
+        assert overlap(phrase, i, mut keys, mut meta) == 1
+        assert overlap(phrase, i, mut keys, mut meta) == 1
+    }
+    assert overlap("a b c d e f g h i j k l", 0, mut keys, mut meta) == 1
+    assert overlap("prefix a b c d e f g h i j k l m", 0, mut keys, mut meta) == 2
+    assert overlap(phrase, 51, mut keys, mut meta) == 1
+    assert overlap(phrase, 0, mut keys, mut meta) == 1
+}
+
+test "longest first, stable ties and pad" {
+    let input = [0u16, 17, 0, 38, 46, 0, 57, 58]
+    let off = [0u32, 2, 5, 8]
+    let state = [0u64; 4]
+    let out = [0u16; 2049]
+    provide { Zlib } {
+        assert pack(input, off, mut state, 0, mut out) == 1
+    }
+    assert out[1] == 38 && out[4] == 57 && out[7] == 17 && out[8] == 2
+}

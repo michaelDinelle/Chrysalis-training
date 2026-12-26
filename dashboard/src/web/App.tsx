@@ -38,7 +38,7 @@ export function App() {
       <Header state={state} toggleTheme={() => setTheme(applyTheme(theme === "dark" ? "light" : "dark"))} />
       <main>
         {!state ? <div className="card muted">{error ?? "loading…"}</div> : !state.runs.length ? (
-          <div className="card muted">No runs yet: this page shows each runs/&lt;name&gt;/ that train.py writes.</div>
+          <div className="card muted">No runs yet. Live training and saved results will appear here.</div>
         ) : <Overview state={state} view={view} setView={setView} theme={theme} />}
       </main>
       <footer>

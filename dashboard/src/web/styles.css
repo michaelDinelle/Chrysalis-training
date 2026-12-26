@@ -40,7 +40,18 @@ h2.section .muted { font-weight: 400; margin-left: 8px; }
 button.more { background: none; border: 0; color: var(--muted); font: inherit; font-size: 12px; padding: 4px 0 0; cursor: pointer; }
 button.more:hover { color: var(--text); }
 
-.runhead { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap; }
+.runhead { display: flex; align-items: baseline; gap: 4px 16px; flex-wrap: wrap; }
+.capacity { display: flex; align-items: baseline; flex-wrap: wrap; gap: 5px 20px; padding: 6px 0 1px; font-size: 13px; color: var(--muted); }
+.capacity span { white-space: nowrap; }
+.capacity b { font: 600 14px var(--mono); color: var(--text); }
+.capacity small { font-size: 12px; }
+@media(max-width:650px) {
+  .runhead { position:relative; padding-right:25px; }
+  .runhead .runname { font-size:13px; overflow-wrap:anywhere; }
+  .runhead .trash { position:absolute; right:0; top:0; }
+  .capacity { gap:5px 14px; font-size:12px; }
+  .capacity b { font-size:13px; }
+}
 .ldot { border-radius: 50%; display: inline-block; }
 .swatch { width: 14px; height: 3px; border-radius: 2px; display: inline-block; margin-right: 8px; vertical-align: 3px; }
 .runname { font-family: var(--mono); font-size: 15px; font-weight: 600; }

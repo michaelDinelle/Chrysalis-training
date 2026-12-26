@@ -1,44 +1,42 @@
 # Chrysalis
 
-Each model trains from scratch on **one RTX 5090 for five timed minutes** after 11 warm-up updates. The update that crosses the limit finishes. Only lower **final validation bits per byte** wins.
+Chrysalis measures how much a language model learns in an hour on one RTX 5090. Lower held-out validation bits per byte (BPB) wins. Each model starts from scratch with seed 0.
 
-![Validation loss and five diagnostics by model revision, with the matched nanochat reference dotted across all six panels](progress.svg)
+![Historical five-minute revisions pending the complete matched comparison](progress.svg)
 
-The first point is the Chrysalis baseline. Each later point is a published champion. The dotted lines show one [nanochat d6](https://github.com/karpathy/nanochat/tree/92d63d4e8bb4df75c3b71618f31ddde2378b2bcd) run at the same budget. The [results table](results.tsv) holds its six measurements in a separate reference row. It never enters the champion race.
+The current graph and [results table](results.tsv) preserve the historical standalone five-minute runs while the matched cohort is collected. The original model stays selected until backfill is verified. The matched chart compares snapshots at 5, 15, 30 and 60 minutes and the adapted [nanochat d6](https://github.com/karpathy/nanochat/tree/92d63d4e8bb4df75c3b71618f31ddde2378b2bcd) reference.
 
-Both models use the same 20 packed training pools, 65,536-token vocabulary, seed 0, timed data mix, eight-token bags in the first minute and full evaluation suite. [The comparison code](compare.py) adapts d6 to these inputs while retaining nanochat’s transformer blocks and optimizer. The shared vocabulary brings d6 to 136.4M parameters. Training time is fixed, so updates and tokens consumed vary. Token counts include warm-up and count all eight tokens per bag. Setup, saving and evaluation are outside the five-minute clock.
+After backfill, the lowest unrounded 60-minute BPB determines the overall champion. Each shorter budget has its own record. Any verified model that sets a record keeps its revision, even when another model beats it later. Ties keep the incumbent. The historical standalone five-minute measurements remain in the table under their original IDs. They used their own cooldown and are excluded from the hour curves.
 
-[CORE](https://github.com/karpathy/nanochat/blob/master/dev/LEADERBOARD.md) follows nanochat’s full evaluation across 91,037 questions in 22 tasks. It averages chance-adjusted task accuracy. Higher is better. The other five charts measure bits per byte. Lower is better.
+## What is measured
 
-## Where things live
+Eleven warm-up updates change the weights. The clock starts with update 12 and includes data movement, routing, optimization and synchronization. Each snapshot uses the first completed update that crosses its target. Snapshot I/O and scoring are timed separately. No intermediate cooldown interrupts the trajectory. A position can represent a group of tokens early in training. Counts include warm-up, padding and repeated input slots.
 
-| Job | Code |
-| --- | --- |
-| Rebuild the inputs | [box.sh](box.sh) installs dependencies. [prep](prep) reads the pinned sources and packs them with [tokenizer](tokenizer). |
-| Train the champion recipe | [chrysalis](chrysalis) contains the model, optimizer, CUDA kernels, data loader, tokenizer and schedule. [train.py](train.py) runs the updates. |
-| Compare a trial | [run.py](run.py) handles one trial. [score.py](score.py) evaluates its final checkpoint. |
-| Record and display results | [series.py](series.py) writes [results.tsv](results.tsv) and refreshes the [README graph](progress.py). The [dashboard](dashboard) and [playground](playground) use the same history. |
-| Check the workflow | [Trials](tests/test_trials.py) cover promotion, fallback and deletion. [Scores](tests/test_scores.py) cover evaluation and retry. [History](tests/test_history.py) checks the dashboard and graph against the table. |
+Each checkpoint gets the full suite. Validation averages the bits per byte of 20 sources, with 32 held-out rows per source. CORE reports chance-adjusted accuracy across 91,037 questions in 22 tasks. MMLU scores the correct answer. GSM8K, MATH and HumanEval score reference continuations. These four text losses use BPB. Only validation BPB selects records.
 
-## On the rental
+## Reproduction
 
-Run `.venv/bin/python run.py verify` to check the inputs, champion source and checkpoint. For a new trial, prepare a draft with `.venv/bin/python run.py prepare`. Only a win changes the tracked recipe.
-
-A checkout includes the recipe and results. Weights, packed data and logs stay on the rental. Run `python3 series.py` to read the record or `python3 progress.py` to regenerate the graph without those artifacts. GitHub shows the last published snapshot.
-
-### Recreate a commit's recipe
-
-Use a fresh directory on an authorized rental with Ubuntu 24.04, Python 3.12 and a CUDA 13 driver. Export the commit without the live history so a repeat cannot alter the original series. Setup downloads data. Training uses 11 warm-up updates and five timed minutes, followed by evaluation. Step count and scores can vary.
+Use a full Git checkout on the rental with Ubuntu 24.04 x86-64 and a CUDA 13 driver. A checkout carries sources, recipes, the tokenizer and scores. Weights, packs and telemetry live on the rental. The default setup provisions the data and builds the current engine. `bash box.sh --references` also provisions the original PyTorch environments for the historical engines. Neither command starts a training run.
 
 ```bash
-replay=$(mktemp -d)
-git archive HEAD | tar -x -C "$replay" --exclude=results.tsv --exclude=progress.svg
-cd "$replay"
 bash box.sh
-.venv/bin/python run.py verify
-.venv/bin/python run.py run "Reproduce the tracked recipe"
+make verify
 ```
 
-To view a rental privately, start `bash dashboard.sh` and forward [port 8686](http://127.0.0.1:8686/) over SSH. Run `dashboard/bun run playground/src/server.ts` for the [playground](http://127.0.0.1:8688/).
+The native engine uses a [Blood controller](main.blood) and [CUDA kernels](native). [The recipe](recipe.env) and [recipe identity](identity) identify this revision. [The shared runner](dashboard/src/trial.ts) takes an explicit engine name and a fresh UTC run ID of the form `YYYYMMDDTHHMMSSZ-xxxxxx`, where the suffix is six lowercase hexadecimal digits.
 
-Inspired by [Karpathy’s autoresearch loop](https://github.com/karpathy/autoresearch/blob/master/program.md).
+From the checkout root, run one authorized trial in an interactive terminal with `HOURLY_USD` set to the actual hourly rate. Pass the full path to the chosen, built revision as the last argument for native engines. The archival engines use the original source pinned in Git.
+
+| Engine | Recipe |
+| --- | --- |
+| `historical-v1` | Chrysalis V1 at `370a366` |
+| `historical-v2` | Chrysalis V2 at `87dce62` |
+| `nanochat-d6` | The matched d6 adapter at `4880eff`, for explicit reference runs only |
+| `v3` | The frozen sparse recurrent model in this checkout |
+| `adaptive` | The hierarchical research model when its source is selected |
+
+Use `dashboard/bun dashboard/src/trial.ts run ENGINE RUN_ID [NATIVE_SOURCE]` for one fresh hour. For an evaluation retry on the original rental, use `dashboard/bun dashboard/src/trial.ts eval RUN_ID`. The desktop only needs a private SSH connection. Start `bash dashboard.sh` on the rental for [the dashboard](http://127.0.0.1:8686/) and `dashboard/bun run playground/src/server.ts` for [the playground](http://127.0.0.1:8688/). The playground reports that the GPU is busy during training and evaluation.
+
+## Scaling
+
+[The NCCL launcher](launch.sh) partitions each 262,144-position batch across 1, 2, 4, 8 or 16 ranks. Multi-node runs require shared inputs, output and a private rendezvous directory. Build for each host with the appropriate CUDA target. `make SM=103` cross-compiles for B300. The adaptive hardware controller requires one GPU. The published measurements apply only to the matched single-5090 cohort.
