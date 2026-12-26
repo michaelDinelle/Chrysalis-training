@@ -105,6 +105,7 @@ export interface Notice {
 }
 
 export interface State {
+  history?: { experiment: number; bpb: number }[];
   now: number;
   gpu: string;
   price: number;

@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { statSync } from "node:fs";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { flopsRead, tokensRead, type EvalPoint, type Level, type Notice, type Pt, type Run as RunData, type Schedule,
@@ -47,6 +49,7 @@ export function parseLine(line: string): Rec | null {
 export class Run {
   readonly dir: string;
   records: Rec[] = [];
+  result?: Rec;
 
   constructor(readonly root: string, readonly name: string) {
     this.dir = join(root, name);
@@ -75,14 +78,14 @@ export class Run {
   }
 
   schedule(r: Rec = this.head()): Schedule {
-    const a = { ...r.schedule, ...r.args }, c = { layers: r.schedule?.layers, ...r.config }, steps = r.steps ?? 0, batch = a.batch_tokens ?? 0;
-    const bagEnd = Math.floor((a.tst_frac ?? 0) * steps), growStep = a.grow_at ? Math.floor(a.grow_at * steps) : null;
+    const a = { ...r.schedule, ...r.args }, c = { layers: r.schedule?.layers, ...r.config }, steps = Number(this.result?.steps || this.records.findLast(x => x.event === "done")?.step || 0), batch = a.batch_tokens ?? 0;
+    const bagEnd = this.records.find(x => x.phase === "tok")?.step ?? this.records.findLast(x => x.event === "done")?.bag_updates ?? 0, growStep = a.grow_at ? Math.floor(a.grow_at * steps) : null;
     const layers = c.layers ?? 0, g = c.attn_every ?? 4, grow = this.records.findLast((x) => x.event === "grow");
     const grownLayers = growStep == null ? layers : grow?.layers ?? a.grown_layers ?? 2 * layers - g;
     const fpt = this.sessions()[0]?.r.flops_per_token || 1;
     const lm = 6 * (c.d ?? 0) * (c.vocab ?? 0);
     return { steps, batch, bag: bagEnd > 0 ? a.tst_bag ?? 1 : 1, bagEnd,
-      decayStart: Math.floor(r.decay_start ?? steps * (1 - (a.decay_frac ?? 0.25))), growStep, layers, grownLayers, fpt,
+      decayStart: this.records.find(x => x.phase === "decay_meta")?.step ?? steps, growStep, layers, grownLayers, fpt,
       fptGrown: grow?.flops_per_token ?? a.grown_flops_per_token ?? fpt + ((fpt - lm) * (grownLayers - layers)) / (layers || 1) };
   }
 
@@ -115,23 +118,14 @@ export class Run {
   }
 
   private evalRecords(): Rec[] {
-    const path = join(this.dir, "scores.jsonl");
-    if (!existsSync(path)) return [];
-    const byStep = new Map<number, Rec>();
-    for (const line of readFileSync(path, "utf8").split("\n")) {
-      const r = line ? parseLine(line) : null;
-      if (r?.bench) byStep.set(r.step, r);
-    }
-    return [...byStep.values()].sort((a, b) => a.step - b.step);
+    const r = this.result;
+    return r?.val_bpb ? [{step: Number(r.steps), tokens: Number(r.tokens),
+      bench: {"Validation bits per byte": Number(r.val_bpb)}}] : [];
   }
 
   evaluating(now = Date.now() / 1000): { step: number; started: number } | null {
-    try {
-      const e = JSON.parse(readFileSync(join(this.dir, "scoring.json"), "utf8"));
-      return now - e.started < 1800 ? e : null;
-    } catch {
-      return null;
-    }
+    const end = this.records.findLast(r => r.event === "done");
+    return !this.result && end && now - end.time < 600 ? {step: end.step, started: end.time} : null;
   }
 
   evals(tr = this.train()): EvalPoint[] {
@@ -146,7 +140,7 @@ export class Run {
       const t = this.t(i);
       switch (r.event) {
         case "start":
-          add(t, "info", `run started: ${(r.steps ?? 0).toLocaleString()} steps, ${(tokensRead(this.schedule(r), 0, r.steps ?? 0) / 1e9).toFixed(2)}B tokens`);
+          add(t, "info", String(r.budget_seconds) + " seconds of timed training");
           break;
         case "decay_mix": add(t, "info", `step ${r.step.toLocaleString()}: learning-rate decay began and the data mix switched to the decay phase`); break;
         case "grow": add(t, "info", `step ${r.step.toLocaleString()}: depth grew to ${r.layers} layers (${params(r.params ?? 0)} parameters)`); break;
@@ -155,7 +149,7 @@ export class Run {
         case "done": add(t, "info", `training finished at step ${r.step.toLocaleString()}, ${((r.tokens_seen ?? 0) / 1e9).toFixed(2)}B tokens`); break;
       }
     });
-    const tr = this.train(), evals = this.evalRecords(), live = this.evaluating(now);
+    const tr = this.train(), evals = this.evalRecords();
     for (let k = 20; k < tr.length; k++) {
       const w = tr.slice(k - 20, k).map((p) => p.loss!).filter((x) => x != null);
       const med = median(w), mad = median(w.map((x) => Math.abs(x - med))) || 1e-3, x = tr[k]!.loss;
@@ -174,18 +168,9 @@ export class Run {
           `${(mean / 1e3).toFixed(0)}k tok/s, ${((100 * mean) / base).toFixed(0)}% of the rate before`);
       k = j + 13;
     }
-    for (const e of evals) {
-      const b = e.bench;
-      add(tr.findLast((p) => p.step < e.step)?.t ?? null, "note", `step ${e.step.toLocaleString()} benchmarks: CORE ${b.CORE?.toFixed(4)}` +
-        (b["CORE answer loss"] != null ? `, answer loss ${b["CORE answer loss"].toFixed(3)}` : "") + " · scored on the Mac");
-    }
-    const scored = evals.map((e) => e.step), every = scored.length > 1
-      ? Math.min(...scored.slice(1).map((x, k) => x - scored[k]!).filter((d) => d > 0)) : scored[0] ?? 0;
-    const finished = this.records.findLastIndex((r) => r.event === "done") > (this.sessions().at(-1)?.i ?? -1);
-    const late = tr.find((p) => every > 0 && p.step > scored.at(-1)! + 2 * every);
-    if (late && !finished && !(live && live.step > scored.at(-1)!))
-      add(late.t, "alert", `no benchmark score since step ${scored.at(-1)!.toLocaleString()} while training passed step ` +
-        `${late.step.toLocaleString()}: the scorer has stopped or keeps failing`);
+    for (const e of evals)
+      add(tr.at(-1)?.t ?? null, "note", "Final validation BPB " + e.bench["Validation bits per byte"] + " · " + this.result?.status);
+    if (this.result?.status === "failed") add(tr.at(-1)?.t ?? null, "alert", "Trial failed");
     const manual = join(this.dir, "notices.jsonl");
     if (existsSync(manual))
       for (const line of readFileSync(manual, "utf8").split("\n")) {
@@ -226,9 +211,9 @@ export class Run {
 
   data(price: number, now = Date.now() / 1000): RunData {
     const h = this.head(), tr = this.train(), va = this.val(tr), sch = this.schedule();
-    const done = this.records.some((r) => r.event === "done");
+    const done = Boolean(this.result?.val_bpb);
     const last = Math.max(0, ...this.records.map((_, i) => this.t(i) ?? 0));
-    const running = !done && now - last < 600;
+    const running = !this.result && now - last < 600;
     const status: Status = done ? "done" : running ? "running" : "stopped";
     const tokS = median(tr.slice(-12).filter((p) => p.step > 0 && p.tokS).map((p) => p.tokS!));
     const tokens = tr.at(-1)?.tokens ?? 0, steps = sch.steps;
@@ -240,12 +225,13 @@ export class Run {
       const a = tr[k - 1]!.t, b = tr[k]!.t;
       if (a != null && b != null && b - a < 3600) busy += Math.max(0, b - a);
     }
+    if (this.result) busy = Number(this.result.wall_s);
     const bagEnd = this.at(sch.bagEnd, tr, sch);
     if (bagEnd.t == null && running && flopRate) bagEnd.t = last + flopsRead(sch, step, sch.bagEnd) / flopRate;
     return {
       name: this.name, title: this.title(), status, step, steps,
       tokens, target: this.at(steps, tr, sch).tokens!, tokS,
-      eta: running && flopRate && step < steps ? flopsRead(sch, step, steps) / flopRate : null,
+      eta: running ? Math.max(0,h.budget_seconds - (this.records.at(-1)?.elapsed ?? 0)) : null,
       started: this.t(0), last, gpuHours: busy / 3600, cost: (busy / 3600) * price,
       params: this.size().params ?? null, active: h.active_non_embed ?? null, schedule: sch,
       bagPhase: sch.bagEnd > 0 ? { from: this.at(0, tr, sch), to: bagEnd } : null,
@@ -269,8 +255,20 @@ export class Board {
     for (const name of this.runs.keys()) if (!existsSync(join(this.root, name, "log.jsonl"))) this.runs.delete(name);
   }
 
-  state(): State {
+  private version = "";
+  private ledger: Rec[] = [];
+
+  state(): State & { history: Rec[], champion: string | null } {
+    const cwd = join(this.root, "..");
+    const file = statSync(join(cwd,"results.tsv"));
+    const version = file.size + "/" + file.mtimeMs;
+    if (version !== this.version) {
+      this.ledger = JSON.parse(execFileSync("python3",["-B","series.py"],{cwd, encoding:"utf8"}));
+      this.version = version;
+    }
     this.scan();
+    const byId = new Map(this.ledger.map(r => [r.run,r]));
+    for (const run of this.runs.values()) run.result = byId.get(run.name);
     const now = Date.now() / 1000;
     const active = (r: RunData) => (r.status === "running" ? 0 : 1);
     const runs = [...this.runs.values()].filter((r) => r.records.length).map((r) => r.data(this.price, now))
@@ -279,6 +277,8 @@ export class Board {
     const tel = this.telemetry.samples.filter((s) => s.time >= t0 - 60);
     const stride = Math.max(1, Math.floor(tel.length / 1500));
     return {
+      champion: this.ledger.findLast(r => r.status === "keep")?.run ?? null,
+      history: this.ledger.flatMap((r,i) => r.val_bpb ? [{experiment:i+1,bpb:Number(r.val_bpb)}] : []),
       now, gpu: this.telemetry.gpu, price: this.price, runs,
       notices: runs.flatMap((r) => this.runs.get(r.name)!.notices(r.title, now)).sort((a, b) => b.time - a.time).slice(0, 100),
       telemetry: tel.filter((_, i) => i % stride === 0).slice(-1500),

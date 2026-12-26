@@ -145,7 +145,7 @@ function Benchmarks({ state, colors, view, theme }: { state: State; colors: stri
           ))}
         </div>
       ) : (
-        <div className="card muted">No benchmark results yet. The Mac scores the checkpoint at each quarter of the run as it trains.</div>
+        <div className="card muted">No benchmark results yet. The rental GPU scores the final checkpoint after training.</div>
       )}
     </>
   );

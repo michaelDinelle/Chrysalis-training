@@ -1,34 +1,17 @@
 # Chrysalis
 
-A language model trained from random initialization on one rented RTX 5090: a hybrid of Gated DeltaNet and gated
-attention with a mixture of experts, built from the open labs' newest techniques and meant to scale out unchanged.
-`chrysalis/model.py` and `train.py` are the whole recipe.
+Train a language model from scratch on one RTX 5090. Each experiment gets five timed minutes to improve final held-out loss.
 
-There is one model. The code at the last commit is the champion, and `champion.json` holds its scores.
+![Final validation bits per byte across experiments, lower is better](progress.svg)
 
-## How it runs
+Each dot is one completed comparable experiment in [results.tsv](results.tsv). Green marks a new record. Blue includes ties and worse results. Gaps indicate unscored attempts. The staircase tracks the best final BPB. The runner regenerates this image after each attempt. Rebuild it with `python3 progress.py`.
 
-- **The box only trains.** `train.py` takes no settings. Steps, tokens, data mix, teacher, schedule and a checkpoint
-  at each quarter of the run are all in the code.
-- **The Mac does the rest.** `.venv/bin/python run.py` runs the working tree as a challenger:
-  - it syncs the code to the box and starts training;
-  - it pulls the log and each checkpoint, and scores the checkpoint with `score.py` on Metal;
-  - it serves the dashboard at http://localhost:8686 and gives the verdict.
-- **The scores** are the loss on the correct answers of CORE (DCLM's 22 tasks); bits per byte on the MMLU, GSM8K, MATH
-  and HumanEval reference answers; and bits per byte on held-out rows of every training source.
-- **Becoming champion.** A challenger has to beat the champion on all six scores and on wall-clock. Otherwise its
-  files are deleted, and its training code goes back to the champion's.
+## Start on the rental
 
-## Setup
+Read the [team agreement](AGENTS.md) and [trial procedure](program.md). In `/root/chrysalis`, run `.venv/bin/python run.py verify` to check the frozen inputs and locate the champion. Only run training with an authorized budget.
 
-```bash
-./box.sh root@HOST PORT
-```
+- **First trial** — `.venv/bin/python run.py run "Stock teacher-free baseline"`
+- **Next trial** — `.venv/bin/python run.py prepare`, edit the draft, then `.venv/bin/python run.py run "Your hypothesis"`
+- **Monitor** — [private dashboard](http://127.0.0.1:8686/) through the SSH tunnel. Training traces are diagnostics. The playground lists the accepted checkpoint once one exists.
 
-## Playground
-
-```bash
-bun run playground/src/server.ts
-```
-
-It opens at http://localhost:8688 and serves every checkpoint in `runs/` with `serve.py` on Metal.
+[Input provenance](RECONSTRUCTION.md) describes the reconstructed corpus. Historical GitHub results use a separate protocol. This workflow adapts the [autoresearch experiment loop](https://github.com/karpathy/autoresearch/blob/master/program.md) and [timing reference](https://github.com/karpathy/autoresearch/blob/master/train.py).

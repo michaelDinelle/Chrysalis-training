@@ -77,14 +77,11 @@ export function HowItWorks({ price }: { price: number }) {
     <details className="how">
       <summary>how this page works</summary>
       <ul>
-        <li>It reads the champion's and the challenger's training logs (<code>runs/&lt;run&gt;/log.jsonl</code>, from train.py,
-          copied from the box by run.py) and benchmark scores (<code>scores.jsonl</code>, from score.py on the Mac) every
-          5 seconds, and never writes to a run.</li>
-        <li>Runs: <code>runs/champion</code>, the code at the last commit, and <code>runs/challenger</code>, the working tree
-          being trained.</li>
+        <li>Each rental run keeps its own log, checkpoints and scores under <code>runs/&lt;run&gt;/</code>.
+          The dashboard reads them every five seconds. The historical reference stays in <code>champion.json</code>.</li>
         <li>Benchmarks: CORE, the DCLM paper's 22 tasks scored the way nanochat scores them, and the loss on their correct
           answers; bits per byte on MMLU, GSM8K, MATH and HumanEval answers and on held-out rows of every training source.
-          The checkpoint at each quarter of the run is scored on the Mac with Metal, never on the training GPU. Reference
+          The rental scores the final checkpoint on CUDA after training. Reference
           lines: GPT-2 as measured, GPT-3 as estimated, both from nanochat.</li>
         <li>Notices: trainer events, benchmark results, loss spikes (above the median + 6 MADs of the previous 20 windows),
           slowdowns (two or more windows under 80% of the rate before), and notes written to

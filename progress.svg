@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1040" height="440" viewBox="0 0 1040 440" role="img" aria-labelledby="title">
+<title id="title">Chrysalis final validation bits per byte by experiment, lower is better</title>
+<rect x="1" y="1" width="1038" height="438" rx="18" fill="#f9fbfc" stroke="#c9d4dd"/>
+<g font-family="DejaVu Sans,Arial,sans-serif">
+<text x="36" y="45" font-size="25" fill="#142d38" font-weight="700" text-anchor="start">Final validation loss</text>
+<text x="36" y="74" font-size="16" fill="#53657a" font-weight="400" text-anchor="start">Bits per byte   /   lower is better</text>
+<rect x="548" y="34" width="12" height="12" rx="6" fill="#007762"/>
+<text x="568" y="46" font-size="16" fill="#53657a" font-weight="400" text-anchor="start">Accepted</text>
+<rect x="693" y="34" width="12" height="12" rx="6" fill="#4d65b5"/>
+<text x="713" y="46" font-size="16" fill="#53657a" font-weight="400" text-anchor="start">Other valid</text>
+<path d="M849 44h15v-9h17" stroke="#007762" fill="none" stroke-width="3"/>
+<text x="890" y="46" font-size="16" fill="#53657a" font-weight="400" text-anchor="start">Best so far</text>
+<text x="1003" y="75" font-size="16" fill="#007762" font-weight="700" text-anchor="end">Best  0.8635</text>
+<path d="M111 113H1000" stroke="#dce4ea"/>
+<text x="98" y="118" font-size="14" fill="#53657a" font-weight="400" text-anchor="end">0.8735</text>
+<path d="M111 159H1000" stroke="#dce4ea"/>
+<text x="98" y="164" font-size="14" fill="#53657a" font-weight="400" text-anchor="end">0.8695</text>
+<path d="M111 205H1000" stroke="#dce4ea"/>
+<text x="98" y="210" font-size="14" fill="#53657a" font-weight="400" text-anchor="end">0.8655</text>
+<path d="M111 251H1000" stroke="#dce4ea"/>
+<text x="98" y="256" font-size="14" fill="#53657a" font-weight="400" text-anchor="end">0.8615</text>
+<path d="M111 297H1000" stroke="#dce4ea"/>
+<text x="98" y="302" font-size="14" fill="#53657a" font-weight="400" text-anchor="end">0.8575</text>
+<path d="M111 343H1000" stroke="#dce4ea"/>
+<text x="98" y="348" font-size="14" fill="#53657a" font-weight="400" text-anchor="end">0.8535</text>
+<text x="128" y="370" font-size="14" fill="#53657a" font-weight="400" text-anchor="middle">1</text>
+<text x="982" y="370" font-size="14" fill="#53657a" font-weight="400" text-anchor="middle">2</text>
+<circle cx="982.000" cy="228.000" r="6" fill="#007762" stroke="white" stroke-width="1.5"><title>2 · 20261226T001822Z-ac5577 · 0.8635092396388651 BPB · keep</title></circle>
+<text x="1000" y="410" font-size="13" fill="#53657a" font-weight="400" text-anchor="end">Latest score   2026-12-26  00:18 UTC</text>
+<text x="111" y="410" font-size="15" fill="#53657a" font-weight="400" text-anchor="start">Experiment number   →   chronological order</text>
+</g></svg>

@@ -24,9 +24,7 @@ export class Telemetry {
 
   async stream() {
     try {
-      const [host, port] = readFileSync(join(import.meta.dir, "..", "..", ".box"), "utf8").trim().split(/\s+/);
-      const p = Bun.spawn(["ssh", "-p", port!, "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", host!,
-        `nvidia-smi --query-gpu=${QUERY} --format=csv,noheader,nounits -l ${this.period}`],
+      const p = Bun.spawn(["nvidia-smi", "--query-gpu="+QUERY, "--format=csv,noheader,nounits", "-l", String(this.period)],
         { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
       let buf = "";
       for await (const chunk of p.stdout) {

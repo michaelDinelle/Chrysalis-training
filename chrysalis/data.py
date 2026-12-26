@@ -1,5 +1,4 @@
 import collections
-import os
 import queue
 import threading
 
@@ -35,22 +34,19 @@ FLA_CHUNKS = _fla_chunk_cache()
 
 
 class Rows:
-    def __init__(self, root, phases, seq_len, rows, seed=0, bag=8, window=None, kd=0, sampled=None, prefix=None,
+    def __init__(self, root, phases, seq_len, rows, seed=0, bag=8, window=None, sampled=None, prefix=None,
                  vocab=65536, copy=None):
-        self.phases, self.window, self.kd = phases, window, kd
+        self.phases, self.window = phases, window
         self.sampled, self.prefix, self.vocab, self.copy = sampled, prefix, vocab, copy
         self.names = list(dict.fromkeys(n for _, _, w in phases for n in w))
         self.seq_len, self.rows, self.bag = seq_len, rows, bag
         self.count, self.cursor = phases[0][0], {}
         self.rng = np.random.default_rng(seed)
-        self.files, self.kd_files = {}, {}
+        self.files = {}
         for _, ph, w in phases:
             width = (seq_len + 1) * (bag if ph == "bag" else 1)
             for n in w:
                 self.files[n, ph] = np.memmap(f"{root}/{n}/{ph}.bin", dtype=np.uint16, mode="r").reshape(-1, width)
-                if kd and ph != "bag" and os.path.exists(f"{root}/{n}/{ph}.kd.bin"):
-                    self.kd_files[n, ph] = np.memmap(f"{root}/{n}/{ph}.kd.bin", dtype=np.uint8, mode="r").reshape(
-                        -1, width, 3 * kd)
 
     def phase(self, b):
         return next((ph, w) for start, ph, w in reversed(self.phases) if b >= start)
@@ -60,17 +56,13 @@ class Rows:
         self.count += 1
         names = list(w)
         p = np.array([w[n] for n in names], dtype=np.float64)
-        rows, kd = [], []
+        rows = []
         for src in self.rng.choice(len(names), size=self.rows, p=p / p.sum()) if len(names) > 1 else [0] * self.rows:
             n = names[src]
-            i = self.cursor.get((n, ph), 0)
+            i = self.cursor.get((n, ph), 0) % len(self.files[n, ph])
             self.cursor[n, ph] = i + 1
             rows.append(np.asarray(self.files[n, ph][i], dtype=np.int64))
-            kd.append(np.asarray(self.kd_files[n, ph][i]) if (n, ph) in self.kd_files else None)
-        if all(k is None for k in kd):
-            return np.stack(rows), None, ph
-        blank = np.zeros_like(next(k for k in kd if k is not None))
-        return np.stack(rows), np.stack([blank if k is None else k for k in kd]), ph
+        return np.stack(rows), ph
 
     def bagged(self, rows, s):
         b = rows.reshape(rows.shape[0], self.seq_len + 1, s)
@@ -84,7 +76,7 @@ class Rows:
         return x, y, has[:, :-1].reshape(-1)
 
     def cpu_batch(self):
-        rows, kd, ph = self.sample_rows()
+        rows, ph = self.sample_rows()
         bag = self.bag if ph == "bag" else 1
         meta = (np.cumsum(rows == META_OPEN, 1) - np.cumsum(rows == META_CLOSE, 1) > 0) | (rows == META_CLOSE)
         targets = np.where(meta | (rows == PAD), -1, rows)
@@ -99,9 +91,9 @@ class Rows:
         if w and w < self.seq_len:
             ends = np.append(starts[1:], x.shape[0])
             starts = np.unique(np.concatenate([np.arange(s, e, w) for s, e in zip(starts, ends)]))
-        return self.finish(x, y, starts, kd, self.count - 1, self.seq_len)
+        return self.finish(x, y, starts, self.count - 1, self.seq_len)
 
-    def finish(self, x, y, starts, kd, b, max_len):
+    def finish(self, x, y, starts, b, max_len):
         n = x.shape[0]
         starts = np.union1d([0], starts)
         pos = np.arange(n) - np.repeat(starts, np.diff(np.append(starts, n)))
@@ -109,17 +101,11 @@ class Rows:
         pin = lambda a: torch.from_numpy(np.ascontiguousarray(a)).pin_memory()
         out = dict(x=pin(x), y=pin(y), cu32=pin(cu.astype(np.int32)), cu64=pin(cu), pos=pin(pos),
                    chunks=pin(chunk_indices(cu)), max_len=max_len)
-        if kd is not None:
-            kd = kd[:, :-1].reshape(n, -1)
-            out["kd_ids"] = pin(np.ascontiguousarray(kd[:, :2 * self.kd]).view(np.uint16).astype(np.int64))
-            out["kd_cnt"] = pin(kd[:, 2 * self.kd:].astype(np.float32) * (y >= 0)[:, None])
         count = self.sampled(b) if self.sampled else 0
         if count:
             from kernels.linear_ce import sampled_candidates
 
             labels = [y.ravel()]
-            if "kd_ids" in out:
-                labels.append(out["kd_ids"].numpy().ravel())
             if self.prefix is not None:
                 labels.append(np.where(y >= 0, self.prefix[np.clip(y, 0, None)], -1).ravel())
             if self.copy is not None:
@@ -135,7 +121,7 @@ class Rows:
             FLA_CHUNKS.append(((seq.cu64, 64), {"cu_seqlens_cpu": seq.cu_cpu}, g["chunks"]))
         for t in (seq.cu32, seq.cu64, seq.cu_cpu):
             torch._dynamo.mark_dynamic(t, 0)
-        return g["x"], g["y"], seq, {k: g[k] for k in ("kd_ids", "kd_cnt", "candidates") if k in g}
+        return g["x"], g["y"], seq, {k: g[k] for k in ("candidates",) if k in g}
 
     def batch(self):
         return self.to_device(self.cpu_batch())
@@ -170,13 +156,29 @@ def prefix_tokens(path, specials=16):
 
 
 class Prefetcher:
+    """Queue exactly one update at a time so prefetched rows cannot cross a timed phase."""
     def __init__(self, loader, depth=3):
         self.loader, self.q = loader, queue.Queue(maxsize=depth)
+        self.requests = queue.Queue()
         threading.Thread(target=self._run, daemon=True).start()
 
+    def begin(self, count, phase, mix, window, candidates):
+        self.requests.put((count, phase, mix, window, candidates))
+
     def _run(self):
-        while True:
-            self.q.put(self.loader.cpu_batch())
+        try:
+            while True:
+                count, phase, mix, window, candidates = self.requests.get()
+                self.loader.phases = [(0, phase, mix)]
+                self.loader.window = window if callable(window) else lambda _: window
+                self.loader.sampled = lambda _: candidates
+                for _ in range(count):
+                    self.q.put(self.loader.cpu_batch())
+        except Exception as exc:
+            self.q.put(exc)
 
     def batch(self):
-        return self.loader.to_device(self.q.get())
+        batch = self.q.get()
+        if isinstance(batch, Exception):
+            raise batch
+        return self.loader.to_device(batch)

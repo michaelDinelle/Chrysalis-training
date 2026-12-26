@@ -4,7 +4,7 @@ import { Board } from "./runs.ts";
 import { Telemetry } from "./telemetry.ts";
 
 const runs = join(import.meta.dir, "..", "..", "runs");
-const board = new Board(runs, 0.885, new Telemetry(join(runs, "telemetry.jsonl")).start());
+const board = new Board(runs, Number(process.env.HOURLY_USD ?? "0.469462963"), new Telemetry(join(runs, "telemetry.jsonl")).start());
 
 const server = Bun.serve({
   hostname: "127.0.0.1",

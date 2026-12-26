@@ -1,83 +1,20 @@
-import ast
-import json
-import os
-import shutil
-import socket
-import subprocess
-import sys
-import time
+"""One isolated trial per run command. No model or CUDA imports in the controller."""
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-RUNS = os.path.join(ROOT, "runs")
-CHAMPION, CHALLENGER, RECORD = os.path.join(RUNS, "champion"), os.path.join(RUNS, "challenger"), "champion.json"
-CODE = ("chrysalis", "kernels", "tokenizer", "train.py")
-CHECKPOINTS = (190, 380, 570, 760)
-NUMBERS = ("CORE answer loss", "MMLU bits per byte", "GSM8K bits per byte", "MATH bits per byte",
-           "HumanEval bits per byte", "Validation bits per byte")
-BOX_FREE_GB, MAC_FREE_GB, RETRIES = 8, 10, 10
+import argparse, ast, fcntl, hashlib, json, math, os, shutil, subprocess, sys, time
+from pathlib import Path
+from budget import BATCH, BAG, COLD, DECAY_START, SECONDS
+from series import ROOT, SOURCES, append, current, digest, recipe
+from progress import render
 
-
-def wins(new, old):
-    return all(new["final"][k] < old["final"][k] for k in NUMBERS) and new["wall_clock_min"] < old["wall_clock_min"]
-
-
-def table(new, old):
-    rows = [(k, old["final"][k] if old else None, new["final"][k]) for k in NUMBERS]
-    rows.append(("Wall-clock (min)", old["wall_clock_min"] if old else None, new["wall_clock_min"]))
-    width = max(len(k) for k, _, _ in rows)
-    print(f"{'':{width}}  {'champion':>10}  {'challenger':>10}")
-    for k, a, b in rows:
-        print(f"{k:{width}}  {'—' if a is None else f'{a:.4f}':>10}  {b:>10.4f}")
-
-
-class Box:
-    def __init__(self):
-        self.host, self.port = open(os.path.join(ROOT, ".box")).read().split()
-        self.opts = ["-p", self.port, "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30"]
-        self.e = f"ssh {' '.join(self.opts)}"
-
-    def ssh(self, cmd, check=True):
-        for _ in range(RETRIES):
-            r = subprocess.run(["ssh", *self.opts, self.host, cmd], capture_output=True, text=True, stdin=subprocess.DEVNULL)
-            if r.returncode != 255:
-                break
-            time.sleep(30)
-        else:
-            raise SystemExit(f"lost the box: {r.stderr.strip()[-300:]}")
-        if check and r.returncode:
-            raise SystemExit(f"box: `{cmd}` failed: {r.stderr.strip()[-500:]}")
-        return r.stdout
-
-    def rsync(self, *args):
-        for _ in range(RETRIES):
-            if not subprocess.run(["rsync", "-a", "-e", self.e, *args], stdin=subprocess.DEVNULL).returncode:
-                return
-            time.sleep(30)
-        raise SystemExit(f"lost the box: rsync {' '.join(args)} kept failing")
-
-
-def free_gb(path):
-    return shutil.disk_usage(path).free / 1e9
-
-
-def preflight(box):
-    if box.ssh("nvidia-smi --query-compute-apps=pid --format=csv,noheader").strip():
-        raise SystemExit("not starting: something else is using the box's GPU")
-    if int(box.ssh("df -BG --output=avail /root | tail -1").strip().rstrip("G")) < BOX_FREE_GB:
-        raise SystemExit(f"not starting: the box has less than {BOX_FREE_GB} GB free for checkpoints")
-    if free_gb(ROOT) < MAC_FREE_GB:
-        raise SystemExit(f"not starting: the Mac has less than {MAC_FREE_GB} GB free for checkpoints")
-    if box.ssh("test -d chrysalis/data/train && echo ok", check=False).strip() != "ok":
-        raise SystemExit("not starting: the box has no training data; run box.sh first")
-
-
-def dashboard():
-    with socket.socket() as s:
-        if s.connect_ex(("127.0.0.1", 8686)) == 0:
-            return
-    bun = shutil.which("bun") or "/opt/homebrew/bin/bun"
-    subprocess.Popen([bun, "run", "src/server.ts"], cwd=os.path.join(ROOT, "dashboard"), start_new_session=True,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+RATE = 0.46946296296296297
+FROZEN = (
+    "train.py",
+    "budget.py",
+    "score.py",
+    "chrysalis/__init__.py",
+    "chrysalis/data.py",
+    "chrysalis/tok.py",
+)
 
 
 def constants(path):
@@ -85,7 +22,9 @@ def constants(path):
     for node in ast.parse(open(os.path.join(ROOT, path)).read()).body:
         if isinstance(node, ast.Assign) and len(node.targets) == 1:
             t, v = node.targets[0], node.value
-            for name, x in zip(t.elts, v.elts) if isinstance(t, ast.Tuple) and isinstance(v, ast.Tuple) else [(t, v)]:
+            for name, x in (
+                zip(t.elts, v.elts) if isinstance(t, ast.Tuple) and isinstance(v, ast.Tuple) else [(t, v)]
+            ):
                 if isinstance(x, ast.Call) and getattr(x.func, "id", None) == "dict":
                     x = ast.Dict([ast.Constant(k.arg) for k in x.keywords], [k.value for k in x.keywords])
                 elif isinstance(x, ast.Call) and getattr(x.func, "id", None) == "Config":
@@ -97,119 +36,267 @@ def constants(path):
     return found
 
 
-def settings(box):
-    m, t, o = constants("chrysalis/model.py"), constants("train.py"), constants("chrysalis/optim.py")
+def settings(out):
+    m, t, o = (
+        constants(out / "chrysalis/model.py"),
+        constants("train.py"),
+        constants(out / "chrysalis/optim.py"),
+    )
     d, layers, d_ff = m["CONFIG"]
     mix = lambda x: ",".join(f"{k}={v}" for k, v in x.items())
     pools = {}
-    for line in box.ssh("cd chrysalis/data/train && find -L . -name '*.bin' ! -name '*.kd.bin' ! -name val.bin -printf '%h %s\\n'").splitlines():
-        name, size = line.split()
-        pools[name[2:]] = pools.get(name[2:], 0) + int(size) // 2
-    return dict(config=dict(d=d, layers=layers, d_ff=d_ff, vocab=m["VOCAB"], heads=m["HEADS"], head_dim=m["HEAD_DIM"], kv_heads=m["KV_HEADS"],
-                            attn_every=m["ATTN_EVERY"], rope_frac=m["ROPE_FRAC"], attn_gate=True, sink=True, gated_norm=True,
-                            softcap=m["SOFTCAP"], moe_experts=m["EXPERTS"], moe_topk=m["TOPK"], moe_shared=1, moe_every=2,
-                            mome_rows=m["MOME_ROWS"], mome_slots=m["MOME_SLOTS"], residual="dar"),
-                args=dict(batch_tokens=t["BATCH"], seq_len=t["SEQ"], lr=o["LR"], warmup=t["WARMUP"], decay_frac=t["DECAY_FRAC"],
-                          wd=o["WD"], clip=t["CLIP"], eval_every=t["EVAL_EVERY"], mix=mix(t["MIX"]), decay_mix=mix(t["DECAY_MIX"])),
-                pools=pools)
+    for f in Path("data/train").glob("*/*.bin"):
+        if f.name != "val.bin":
+            pools[f.parent.name] = pools.get(f.parent.name, 0) + f.stat().st_size // 2
+    return dict(
+        config=dict(
+            d=d,
+            layers=layers,
+            d_ff=d_ff,
+            vocab=m["VOCAB"],
+            heads=m["HEADS"],
+            head_dim=m["HEAD_DIM"],
+            kv_heads=m["KV_HEADS"],
+            attn_every=m["ATTN_EVERY"],
+            rope_frac=m["ROPE_FRAC"],
+            attn_gate=True,
+            sink=True,
+            gated_norm=True,
+            softcap=m["SOFTCAP"],
+            moe_experts=m["EXPERTS"],
+            moe_topk=m["TOPK"],
+            moe_shared=1,
+            moe_every=2,
+            mome_rows=m["MOME_ROWS"],
+            mome_slots=m["MOME_SLOTS"],
+            residual="dar",
+        ),
+        args=dict(
+            batch_tokens=BATCH,
+            seq_len=t["SEQ"],
+            lr=o["LR"],
+            warmup=t["WARMUP"],
+            decay_frac=1 - DECAY_START,
+            wd=o["WD"],
+            clip=t["CLIP"],
+            mix=mix(t["MIX"]),
+            decay_mix=mix(t["DECAY_MIX"]),
+        ),
+        pools=pools,
+    )
 
 
-def launch(box):
-    for d in CODE:
-        src = os.path.join(ROOT, d)
-        slash = "/" if os.path.isdir(src) else ""
-        box.rsync("--delete", "--exclude", "__pycache__", src + slash, f"{box.host}:chrysalis/{d}{slash}")
-    box.ssh("cd chrysalis && (setsid nohup .venv/bin/python train.py > train.out 2>&1 < /dev/null &)")
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
 
 
-def log_records():
-    path = os.path.join(CHALLENGER, "log.jsonl")
-    text = open(path).read() if os.path.exists(path) else ""
-    return [json.loads(line) for line in text[:text.rfind("\n") + 1].splitlines() if line.strip()]
+def verify(root=ROOT):
+    for manifest in ("protocol.sha256", "fixed.sha256"):
+        subprocess.run(["sha256sum", "--quiet", "-c", manifest], cwd=root, check=True)
+    files = {str(p.relative_to(root)) for p in (root / "data/train").glob("*/*") if p.is_file()}
+    require(
+        files == {l.split(maxsplit=1)[1].strip() for l in (root / "data.sha256").read_text().splitlines()},
+        "unexpected data",
+    )
+    require(
+        len(files) == 92 and len(list((root / "data/train").glob("*/val.bin"))) == 20, "incomplete corpus"
+    )
+    best = current(root)
+    if best:
+        require(
+            best["weights"] == digest([root / best["checkpoint"] / "model.safetensors"]),
+            "checkpoint digest mismatch",
+        )
+        require(
+            best["protocol"] == digest([root / "protocol.sha256"])
+            and best["data"] == digest([root / "fixed.sha256"]),
+            "series mismatch",
+        )
+    return best
 
 
-def follow(box):
-    scorer = scoring = puller = pulling = None
-    failed = 0
-    path = lambda *p: os.path.join(CHALLENGER, *p)
-    while True:
-        alive = bool(box.ssh("pgrep -f '[p]ython train.py'", check=False).strip())
-        if box.ssh("test -f chrysalis/run/log.jsonl && echo ok", check=False).strip() == "ok":
-            box.rsync(f"{box.host}:chrysalis/run/log.jsonl", path("log.jsonl"))
-        if puller is not None and puller.poll() is not None:
-            remote, local = box.ssh(f"stat -c %s chrysalis/run/{pulling}/model.safetensors", check=False).strip(), \
-                path(f".{pulling}", "model.safetensors")
-            if puller.returncode or not os.path.exists(local) or os.path.getsize(local) != int(remote or -1):
-                failed += 1
-                if failed >= RETRIES:
-                    raise SystemExit(f"copying {pulling} from the box kept failing")
-            else:
-                os.replace(path(f".{pulling}"), path(pulling))
-                box.ssh(f"rm -rf chrysalis/run/{pulling}")
-                failed = 0
-            puller = None
-        if puller is None:
-            ready = [n for n in box.ssh("ls chrysalis/run", check=False).split() if n.startswith("step_") and not os.path.exists(path(n))]
-            if ready:
-                pulling = ready[0]
-                shutil.rmtree(path(f".{pulling}"), ignore_errors=True)
-                puller = subprocess.Popen(["rsync", "-a", "-e", box.e, f"{box.host}:chrysalis/run/{pulling}/", path(f".{pulling}") + "/"],
-                                          stdin=subprocess.DEVNULL)
-        scored = {r["step"] for r in map(json.loads, open(path("scores.jsonl")))} if os.path.exists(path("scores.jsonl")) else set()
-        if scorer is not None and scorer.poll() is not None:
-            out = open(path("score.out")).read().strip().splitlines()
-            if scorer.returncode or not out:
-                raise SystemExit(f"scoring step {scoring} failed: {open(path('score.err')).read()[-2000:]}")
-            with open(path("scores.jsonl"), "a") as f:
-                f.write(out[-1] + "\n")
-            os.remove(path("scoring.json"))
-            print(f"step {scoring}: {json.loads(out[-1])['bench']}", flush=True)
-            scorer = None
-            continue
-        waiting = [s for s in CHECKPOINTS if s not in scored and os.path.exists(path(f"step_{s:07d}"))]
-        if scorer is None and waiting:
-            scoring = waiting[0]
-            json.dump(dict(step=scoring, started=time.time()), open(path("scoring.json"), "w"))
-            scorer = subprocess.Popen([sys.executable, "score.py", path(f"step_{scoring:07d}")], cwd=ROOT,
-                                      stdout=open(path("score.out"), "w"), stderr=open(path("score.err"), "w"))
-        records = log_records()
-        done = any(r.get("event") == "done" for r in records)
-        if done and scorer is None and scored >= set(CHECKPOINTS):
-            start = next(r["time"] for r in records if r.get("event") == "start")
-            end = next(r["time"] for r in records if r.get("event") == "done")
-            scores = {r["step"]: r["bench"] for r in map(json.loads, open(path("scores.jsonl")))}
-            return dict(wall_clock_min=round((end - start) / 60, 2),
-                        scores={str(s): scores[s] for s in CHECKPOINTS}, final={k: scores[CHECKPOINTS[-1]][k] for k in NUMBERS})
-        if done and puller is None and scorer is None and not waiting:
-            raise SystemExit(f"the run ended without checkpoints at steps {sorted(set(CHECKPOINTS) - scored)}")
-        if not done and not alive:
-            raise SystemExit("training stopped before the end:\n" + box.ssh("tail -20 chrysalis/train.out", check=False))
-        time.sleep(30)
+def prepare(root=ROOT):
+    best = verify(root)
+    require(best, "Run the unmodified baseline first")
+    src = root / "runs" / best["run"] / "chrysalis"
+    draft = root / "candidate"
+    draft.mkdir()
+    for n in SOURCES:
+        shutil.copyfile(src / n, draft / n)
+    (draft / "parent").write_text(best["run"])
 
 
-def verdict(record):
-    path = os.path.join(ROOT, RECORD)
-    old = json.load(open(path)) if os.path.exists(path) else None
-    table(record, old)
-    if old is not None and not wins(record, old):
-        shutil.rmtree(CHALLENGER)
-        print(f"\nThe challenger lost and its files are gone. Bring back the champion's code with:\n"
-              f"git restore {' '.join(CODE)} && git clean -fd {' '.join(CODE)}")
-        return
-    json.dump(record, open(path, "w"), indent=1)
-    shutil.rmtree(CHAMPION, ignore_errors=True)
-    os.replace(CHALLENGER, CHAMPION)
-    print("\nThe challenger is the champion now. Commit its code with champion.json.")
+def device():
+    result = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=uuid,name,memory.used", "--format=csv,noheader,nounits"], text=True
+    )
+    uuid, name, mem = result.strip().split(", ")
+    require("RTX 5090" in name and int(mem) < 1024, "need one idle RTX 5090")
+    return hashlib.sha256(uuid.encode()).hexdigest()
+
+
+def process(out, script, timeout):
+    env = {**os.environ, "OMP_NUM_THREADS": "4", "TORCHINDUCTOR_COMPILE_THREADS": "4", "PYTHONPATH": ""}
+    with (out / (script + ".log")).open("w") as f:
+        proc = subprocess.Popen(
+            [sys.executable, "-B", script + ".py"],
+            cwd=out,
+            env=env,
+            stdout=f,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            if proc.wait(timeout=timeout):
+                raise RuntimeError(f"{script} failed, see {f.name}")
+        finally:
+            if proc.poll() is None:
+                import signal
+
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+
+
+def measured(out):
+    records = [json.loads(l) for l in (out / "log.jsonl").read_text().splitlines()]
+    start, end = records[0], records[-1]
+    require(
+        start["event"] == "start" and start["budget_seconds"] == SECONDS and start["cold_updates"] == COLD,
+        "wrong budget",
+    )
+    steps, bags = end["step"], end["bag_updates"]
+    require(
+        end["event"] == "done" and isinstance(steps, int) and steps > COLD and COLD <= bags <= steps,
+        "incomplete run",
+    )
+    require(0 <= end["previous"] < SECONDS <= end["elapsed"] < math.inf, "missed clock boundary")
+    require(
+        not any(r.get("event") == "skip" or not math.isfinite(r.get("loss", 0)) for r in records),
+        "invalid update",
+    )
+    require(
+        records[-2]["step"] == steps - 1 and records[-2]["skipped"] == 0 and "loss" in records[-2],
+        "missing last update",
+    )
+    tokens = (steps + bags * (BAG - 1)) * BATCH
+    meta = json.loads((out / "final/meta.json").read_text())
+    require(tokens == end["tokens_seen"] == meta["tokens_seen"] and steps == meta["step"], "wrong checkpoint")
+    require((out / "final/model.safetensors").stat().st_size > 0, "empty model")
+    return dict(
+        steps=steps,
+        tokens=tokens,
+        seconds=end["elapsed"],
+        positions_s=round((steps - COLD) * BATCH / end["elapsed"]),
+        flops=round(steps * BATCH * start["flops_per_token"]),
+    )
+
+
+def trial(description, root=ROOT):
+    name = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + os.urandom(3).hex()
+    out = root / "runs" / name
+    out.mkdir(parents=True)
+    print(name, flush=True)
+    began = time.monotonic()
+    row = dict(run=name, status="failed", description=" ".join(description.split()), usd_h=RATE)
+    try:
+        row.update(data=digest([root / "fixed.sha256"]), protocol=digest([root / "protocol.sha256"]))
+        best = verify(root)
+        row["gpu"] = device()
+        rate = float(os.environ.get("HOURLY_USD", RATE))
+        require(math.isfinite(rate) and rate > 0, "invalid rate")
+        row["usd_h"] = rate
+        require(shutil.disk_usage(root).free > 6e9, "insufficient space")
+        src = root / "chrysalis"
+        saved = out / "chrysalis"
+        if best:
+            require(row["gpu"] == best["gpu"], "GPU changed")
+            draft = root / "candidate"
+            require(not draft.is_symlink(), "invalid draft")
+            require((draft / "parent").read_text() == best["run"], "stale candidate")
+            require(
+                set(p.name for p in draft.iterdir()) == set(SOURCES) | {"parent"}
+                and all(p.is_file() and not p.is_symlink() for p in draft.iterdir()),
+                "unexpected candidate files",
+            )
+            require(recipe(draft) != best["code"], "unchanged candidate")
+            row["parent"] = best["run"]
+            draft.rename(saved)
+        else:
+            require(not (root / "candidate").exists(), "first run must be the stock baseline")
+            saved.mkdir()
+            for n in SOURCES:
+                shutil.copyfile(src / n, saved / n)
+        row["code"] = recipe(saved)
+        for n in FROZEN:
+            shutil.copyfile(root / n, out / n)
+        for n in ("kernels", "tokenizer", "data"):
+            (out / n).symlink_to("../../" + n, target_is_directory=True)
+        (out / "settings.json").write_text(json.dumps(settings(out)))
+        start = time.monotonic()
+        process(out, "train", 1800)
+        row.update(measured(out))
+        require(time.monotonic() - start >= row["seconds"], "training clock exceeds wall time")
+
+        def intact():
+            require(
+                all((out / n).resolve() == (root / n).resolve() for n in ("kernels", "tokenizer", "data")),
+                "changed inputs",
+            )
+            verify(root)
+            require(
+                recipe(saved) == row["code"]
+                and digest([out / n for n in FROZEN]) == digest([root / n for n in FROZEN]),
+                "trial files changed",
+            )
+
+        intact()
+        weights = digest([out / "final/model.safetensors"])
+        process(out, "score", 600)
+        scored = json.loads((out / "score.log").read_text().splitlines()[-1])
+        value = scored["val_bpb"]
+        require(
+            scored["step"] == row["steps"] and type(value) in (float, int) and 0 < value < math.inf,
+            "invalid final score",
+        )
+        intact()
+        require(
+            weights == digest([out / "final/model.safetensors"]) and measured(out)["steps"] == row["steps"],
+            "checkpoint changed during scoring",
+        )
+        if not best or value < float(best["val_bpb"]):
+            row.update(checkpoint=str(out.relative_to(root) / "final"), weights=weights, status="keep")
+        else:
+            row["status"] = "discard"
+        row["val_bpb"] = value
+    finally:
+        row["wall_s"] = round(time.monotonic() - began, 3)
+        row["cad"] = round(row["wall_s"] * row["usd_h"] * 1.4339 / 3600, 6)
+        append(root, row)
+        if row["status"] != "keep" and (out / "final").is_dir():
+            shutil.rmtree(out / "final")
+        if (out / ".cache").is_dir():
+            shutil.rmtree(out / ".cache")
+        render(root)
+        print(row["status"], row.get("val_bpb", ""), flush=True)
+    return row
 
 
 if __name__ == "__main__":
-    box, resumed = Box(), os.path.exists(CHALLENGER)
-    if not resumed:
-        preflight(box)
-        launch(box)
-        os.makedirs(CHALLENGER)
-        json.dump(settings(box), open(os.path.join(CHALLENGER, "settings.json"), "w"), indent=1)
-    subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
-    dashboard()
-    print(f"{'following' if resumed else 'launched'} the challenger; dashboard at http://localhost:8686", flush=True)
-    verdict(follow(box))
+    os.chdir(ROOT)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", choices=["verify", "prepare", "run"])
+    parser.add_argument("description", nargs="?")
+    args = parser.parse_args()
+    if args.command == "verify":
+        print(json.dumps(verify() or {"champion": None}, indent=2))
+    else:
+        Path("logs").mkdir(exist_ok=True)
+        with open("logs/trial.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if args.command == "prepare":
+                prepare()
+            elif args.description and args.description.strip():
+                trial(args.description)
+            else:
+                parser.error("run requires a description")

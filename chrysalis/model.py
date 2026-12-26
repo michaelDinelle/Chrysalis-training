@@ -1169,14 +1169,8 @@ class Model(nn.Module):
         return self.norm(o[0].sum(1))
 
 
-def soft_targets(y, kd_ids=None, kd_cnt=None, alpha=0.0, prefix=None, lam=0.0):
+def soft_targets(y, prefix=None, lam=0.0):
     ids, w = [y[:, None]], [torch.ones_like(y, dtype=torch.float32)[:, None]]
-    if kd_ids is not None and alpha > 0:
-        total = kd_cnt.sum(1, keepdim=True)
-        has = total > 0
-        w[0] = torch.where(has, 1 - alpha, 1.0)
-        ids.append(torch.where(kd_cnt > 0, kd_ids, -1))
-        w.append(alpha * kd_cnt / total.clamp(min=1))
     if prefix is not None and lam > 0:
         ids.append(torch.where(y >= 0, prefix[y.clamp(min=0)], -1)[:, None])
         w.append(torch.full_like(w[0], lam))
