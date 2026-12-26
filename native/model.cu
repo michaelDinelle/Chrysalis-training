@@ -20,6 +20,24 @@
 namespace fs=std::filesystem;
 constexpr int VOC=65536, SEQ=2048, GLOBAL=128*SEQ;
 
+// Repeated-pool regularization. Inverted dropout in groups of four BF16
+// channels. Use a counter per global microbatch and visit, including shared
+// recurrent weights. Replay the very same mask on the corresponding adjoint.
+// No random state is read from the host during CUDA graph replay.
+__global__ void channels(const B* src,B* dst,int groups,const V3OptStep* clock,
+                         const unsigned* micro,unsigned site,float rate){
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i>=groups)return;
+    unsigned a=i+0x9e3779b9u*(site+257u*clock->step)+0x85ebca6bu*micro[0];
+    a^=a>>16;a*=0x7feb352du;a^=a>>15;a*=0x846ca68bu;a^=a>>16;
+    const bool keep=float(a>>8)*0x1p-24f>=rate;
+    const B2 g=__float2bfloat162_rn(keep?1.f/(1.f-rate):0.f);
+    const B2* x=reinterpret_cast<const B2*>(src)+2*i;
+    B2* y=reinterpret_cast<B2*>(dst)+2*i;
+    y[0]=__hmul2(x[0],g);
+    y[1]=__hmul2(x[1],g);
+}
+
 template<bool Back>
 __global__ void embed(const int* ids,int n,int stride,int d,const B* table,B* out,
                       const B* dy,float* dw,float power){
@@ -217,6 +235,19 @@ struct Model {
     bool sense_here(int i)const{return sense && i+1==(split?cut(passes):depth());}
     size_t params()const{return total+lex_parameters(lex)+lex_parameters(sense);}
     bool training,weighted,graph_on,profile;
+    unsigned* micro_id=nullptr;
+    float feature_drop=0,residual_drop=0;
+    void drop(B* src,B* dst,int site,float rate){
+        if(!training||rate==0)return;
+        int groups=n*c.d/4;
+        channels<<<blocks(groups),256,0,s>>>(src,dst,groups,clock_d,micro_id,site,rate);
+    }
+    // Only the branch receives a mask. Preserve the residual stream's gradient.
+    B* branch_grad(int site){
+        if(residual_drop==0)return grad;
+        drop(grad,grad_q,site,residual_drop);
+        return grad_q;
+    }
     int rows,cap,n,phase=0,stride=1,micros,local,step=0,passes=1,world,rank;
     int optimizer,shortlist,smooth;
     int inner=1,ticks=1,sub=0;
@@ -337,6 +368,9 @@ struct Model {
             CU(cudaMemsetAsync(acc,0,total*sizeof(float),s));
             CU(cudaMemsetAsync(avg,0,total*sizeof(float),s));
             clock_d=arena.get<V3OptStep>(clock_h.size());
+            micro_id=arena.get<unsigned>(1);
+            feature_drop=ef("CH_FEATURE_DROP",0,0,.6f);
+            residual_drop=ef("CH_BRANCH_DROP",0,0,.6f);
             opt=v3opt_create(optimizer,clip,s);fail_if(!opt,"optimizer init");
         }
         for(auto* w:vars){
@@ -580,6 +614,7 @@ struct Model {
             else TRY(lex_add(lex,x,pos,n,stride,xi));
             prof.mark("lexical");
         }
+        drop(origin,origin,0,feature_drop);
         if(ple)rms(s,n,d,origin,joint);
         int ai=0,ri=0;
         for(int i=0;i<depth();i++){
@@ -593,6 +628,7 @@ struct Model {
                 if(kv4){TRY(fp4_forward(kv4,read_state,read_kv,s));}
                 else linear(stacked_kv,read_state,read_kv);
                 embed<false><<<blocks(z/2),256,0,s>>>(ids,n,stride,d,pred_emb.w,pred0,nullptr,nullptr,c.power);
+                drop(pred0,pred0,1,feature_drop);
                 xi=pred0;
             }
             if(boundary(i)&&c.skip)add_b<<<blocks(z/2),256,0,s>>>(xi,pred?pred0:origin,xi,z,c.skip);
@@ -634,10 +670,12 @@ struct Model {
                 ++ai;
             }
             linear(l.o,u.out,temp);
+            drop(temp,temp,2+2*i,residual_drop);
             add_b<<<blocks(z/2),256,0,s>>>(xi,temp,u.y,z);
             prof.mark("projection");
             rms(s,n,d,u.y,u.b);
             moe::forward(blas.h,s,routes,routing,n,d,l.sparse.args(),{u.expert_state,u.pre,u.act},u.b,temp,training);
+            drop(temp,temp,3+2*i,residual_drop);
             add_b<<<blocks(z/2),256,0,s>>>(u.y,temp,xo,z);
             prof.mark("ff");
             if(ple){
@@ -667,7 +705,7 @@ struct Model {
         for(int i=depth()-1;i>=0;--i){
             Layer& l=layers[index(i)];
             Hidden& u=states[i];
-            moe::backward(blas.h,s,routes,routing,n,d,l.sparse.args(),{u.expert_state,u.pre,u.act},u.b,grad,grad_tmp,1.f/local);
+            moe::backward(blas.h,s,routes,routing,n,d,l.sparse.args(),{u.expert_state,u.pre,u.act},u.b,branch_grad(3+2*i),grad_tmp,1.f/local);
             if(sense_here(i)){
                 prof.mark("ff_back");
                 blas.back(n,post,read_s,grad,dread_s);
@@ -686,7 +724,7 @@ struct Model {
             }
             rms(s,n,d,u.y,grad,grad_tmp,grad);
             prof.mark("ff_back");
-            blas.back(n,l.o,u.out,grad,grad_tmp);
+            blas.back(n,l.o,u.out,branch_grad(2+2*i),grad_tmp);
             prof.mark("projection_back");
             const bool pred=split&&i>=cut(passes);
             if(recurrent(i)){
@@ -709,6 +747,7 @@ struct Model {
             if(first){
                 if(passes>1&&c.skip&&c.begin>=c.l/2)
                     add_b<<<blocks(z/2),256,0,s>>>(grad,selected,grad,z);
+                drop(grad,grad,1,feature_drop);
                 embed<true><<<blocks(z/2),256,0,s>>>(x,n,stride,d,pred_emb.w,nullptr,grad,pred_emb.grad,c.power);
                 // GEMM reduces all per-layer K/V paths into the shared state.
                 blas.back(n,stacked_kv,read_state,dread_kv,grad_tmp);
@@ -718,6 +757,7 @@ struct Model {
         }
         if(passes>1&&c.skip&&(!split||c.begin<c.l/2))add_b<<<blocks(z/2),256,0,s>>>(grad,selected,grad,z);
         if(ple)rms(s,n,d,states.front().x,grad,djoint,grad);
+        drop(grad,grad,0,feature_drop);
         embed<true><<<blocks(z/2),256,0,s>>>(x,n,stride,d,emb.w,nullptr,grad,emb.grad,c.power);
         prof.mark("embed_back");
     }
@@ -822,6 +862,7 @@ struct Model {
         }
         prof.mark("loader");
         Attention* a=plan();
+        if(feature_drop||residual_drop)CU(cudaMemsetAsync(micro_id,world*i+rank,sizeof(unsigned),s));
         dispatch({0,n,nseq,maxseq,stride,k,passes},[&](){
             forward(a);predict(k,n,false);backward(a);
         });
@@ -889,10 +930,10 @@ struct Model {
         CU(cudaMemcpyAsync(p,host.data(),total*4,cudaMemcpyHostToDevice,s));
         CU(cudaStreamSynchronize(s));
     }
-    std::array<double,15> update_recipe() const {
+    std::array<double,17> update_recipe() const {
         return {double(rows),double(optimizer),double(weighted),double(shortlist),
                 lr,emb_lr,head_lr,clip,wd,bag_factor,full_start,ef("CH_GATE_LR",.002f,0,1),
-                double(en("CH_FP4",0,0,3)),double(micros),double(smooth)};
+                double(en("CH_FP4",0,0,3)),double(micros),double(smooth),feature_drop,residual_drop};
     }
     string reading()const{
         if(training)return resume+"/resume";
