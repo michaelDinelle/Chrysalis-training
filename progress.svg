@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1080" height="540" viewBox="0 0 1080 540" role="img" aria-labelledby="title desc">
-<title id="title">Chrysalis experiment history</title>
-<desc id="desc">Final scores by experiment, in chronological order. Green marks accepted runs, amber marks other scores. The green staircase tracks the best accepted validation loss. Geometry shows layers × width, query heads, active/total routed experts and stored parameters. The five diagnostics have independent scales.</desc>
+<title id="title">Chrysalis model history</title>
+<desc id="desc">The baseline and each published champion in chronological order. The green staircase tracks final validation loss. Geometry shows layers × width, query heads, active/total routed experts and stored parameters. The five diagnostics have independent scales.</desc>
 <rect width="1080" height="540" rx="12" fill="white"/>
 <g font-family="DejaVu Sans,Arial,sans-serif" style="font-variant-numeric:tabular-nums">
 <line x1="24" y1="241" x2="1056" y2="241" stroke="#dfe6ec" stroke-width="1"/>
@@ -8,346 +8,143 @@
 <g id="metric-0" transform="translate(24 0)"><title>Validation bits per byte · lower is better</title>
 <text x="0" y="30" fill="#14283b" font-size="24" font-weight="700" text-anchor="start">Validation loss</text>
 <text x="219" y="30" fill="#536679" font-size="17" font-weight="400" text-anchor="start">↓  bits / byte</text>
-<text x="663" y="30" fill="#ae5b12" font-size="17" font-weight="400" text-anchor="end">Latest #17 · 0.811677</text>
-<text x="889" y="30" fill="#007960" font-size="17" font-weight="400" text-anchor="end">Champion #16</text>
+<text x="889" y="30" fill="#007960" font-size="17" font-weight="400" text-anchor="end">Champion #2</text>
 <text x="1032" y="31" fill="#007960" font-size="23" font-weight="700" text-anchor="end">0.811070</text>
 <text x="0" y="58" fill="#14283b" font-size="16" font-weight="400" text-anchor="start">Baseline #1   ·   8L × 256d · 4H · MoE 3/128 · 390.7M</text>
-<text x="1032" y="58" fill="#007960" font-size="16" font-weight="600" text-anchor="end">Champion #16   ·   8L × 256d · 4H · MoE 3/128 · 1.11B</text>
-<text x="0" y="219" fill="#536679" font-size="15" font-weight="400" text-anchor="start">Experiment</text>
-<line x1="116" y1="194" x2="1018" y2="194" stroke="#dfe6ec" stroke-width="1"/>
-<text x="104" y="199" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.79</text>
-<line x1="116" y1="165.5" x2="1018" y2="165.5" stroke="#dfe6ec" stroke-width="1"/>
+<text x="1032" y="58" fill="#007960" font-size="16" font-weight="600" text-anchor="end">Champion #2   ·   8L × 256d · 4H · MoE 3/128 · 1.11B</text>
+<text x="0" y="219" fill="#536679" font-size="15" font-weight="400" text-anchor="start">Revision</text>
+<line x1="116" y1="194" x2="1019" y2="194" stroke="#dfe6ec" stroke-width="1"/>
+<text x="104" y="199" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.80</text>
+<line x1="116" y1="165.5" x2="1019" y2="165.5" stroke="#dfe6ec" stroke-width="1"/>
 <text x="104" y="170.5" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.82</text>
-<line x1="116" y1="137" x2="1018" y2="137" stroke="#dfe6ec" stroke-width="1"/>
-<text x="104" y="142" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.85</text>
-<line x1="116" y1="108.5" x2="1018" y2="108.5" stroke="#dfe6ec" stroke-width="1"/>
-<text x="104" y="113.5" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.88</text>
-<line x1="116" y1="80" x2="1018" y2="80" stroke="#dfe6ec" stroke-width="1"/>
-<text x="104" y="85" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.91</text>
+<line x1="116" y1="137" x2="1019" y2="137" stroke="#dfe6ec" stroke-width="1"/>
+<text x="104" y="142" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.84</text>
+<line x1="116" y1="108.5" x2="1019" y2="108.5" stroke="#dfe6ec" stroke-width="1"/>
+<text x="104" y="113.5" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.86</text>
+<line x1="116" y1="80" x2="1019" y2="80" stroke="#dfe6ec" stroke-width="1"/>
+<text x="104" y="85" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.88</text>
 <line x1="116" y1="80" x2="116" y2="194" stroke="#dfe6ec" stroke-width="1"/>
 <line x1="116" y1="194" x2="116" y2="198" stroke="#a5b4c0" stroke-width="1"/>
 <text x="116" y="219" fill="#536679" font-size="15" font-weight="400" text-anchor="middle">1</text>
-<line x1="172.375" y1="80" x2="172.375" y2="194" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="172.375" y1="194" x2="172.375" y2="198" stroke="#a5b4c0" stroke-width="1"/>
-<text x="172.375" y="219" fill="#536679" font-size="15" font-weight="400" text-anchor="middle">2</text>
-<line x1="285.125" y1="80" x2="285.125" y2="194" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="285.125" y1="194" x2="285.125" y2="198" stroke="#a5b4c0" stroke-width="1"/>
-<text x="285.125" y="219" fill="#536679" font-size="15" font-weight="400" text-anchor="middle">4</text>
-<line x1="397.875" y1="80" x2="397.875" y2="194" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="397.875" y1="194" x2="397.875" y2="198" stroke="#a5b4c0" stroke-width="1"/>
-<text x="397.875" y="219" fill="#536679" font-size="15" font-weight="400" text-anchor="middle">6</text>
-<line x1="510.625" y1="80" x2="510.625" y2="194" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="510.625" y1="194" x2="510.625" y2="198" stroke="#a5b4c0" stroke-width="1"/>
-<text x="510.625" y="219" fill="#536679" font-size="15" font-weight="400" text-anchor="middle">8</text>
-<line x1="623.375" y1="80" x2="623.375" y2="194" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="623.375" y1="194" x2="623.375" y2="198" stroke="#a5b4c0" stroke-width="1"/>
-<text x="623.375" y="219" fill="#536679" font-size="15" font-weight="400" text-anchor="middle">10</text>
-<line x1="736.125" y1="80" x2="736.125" y2="194" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="736.125" y1="194" x2="736.125" y2="198" stroke="#a5b4c0" stroke-width="1"/>
-<text x="736.125" y="219" fill="#536679" font-size="15" font-weight="400" text-anchor="middle">12</text>
-<line x1="848.875" y1="80" x2="848.875" y2="194" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="848.875" y1="194" x2="848.875" y2="198" stroke="#a5b4c0" stroke-width="1"/>
-<text x="848.875" y="219" fill="#536679" font-size="15" font-weight="400" text-anchor="middle">14</text>
-<line x1="1018" y1="80" x2="1018" y2="194" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="1018" y1="194" x2="1018" y2="198" stroke="#a5b4c0" stroke-width="1"/>
-<text x="1018" y="219" fill="#536679" font-size="15" font-weight="400" text-anchor="middle">17</text>
+<line x1="1019" y1="80" x2="1019" y2="194" stroke="#dfe6ec" stroke-width="1"/>
+<line x1="1019" y1="194" x2="1019" y2="198" stroke="#a5b4c0" stroke-width="1"/>
+<text x="1019" y="219" fill="#536679" font-size="15" font-weight="400" text-anchor="middle">2</text>
 <line x1="116" y1="80" x2="116" y2="194" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="116" y1="194" x2="1018" y2="194" stroke="#a5b4c0" stroke-width="1"/>
-<path id="record" d="M116.000 124.166H341.500V124.281H397.875V126.256H454.250V158.082H567.000V171.660H623.375V173.824H961.625V173.984H1018.000" fill="none" stroke="#007960" stroke-width="3" stroke-linejoin="round"/>
-<ellipse data-role="baseline" cx="116.000" cy="124.166" rx="9.40" ry="9.40" fill="none" stroke="#14283b" stroke-width="1.6"/>
-<circle data-experiment="1" data-value="0.8635092396388651" cx="116.000" cy="124.166" r="7.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · Validation bits per byte · 0.8635092396388651 · keep · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
-<circle data-experiment="3" data-value="0.8920545970144087" cx="228.750" cy="97.048" r="7.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#3 · 20261226T023547Z-1882ba · Validation bits per byte · 0.8920545970144087 · discard</title></circle>
-<circle data-experiment="4" data-value="0.8734592322647943" cx="285.125" cy="114.714" r="7.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#4 · 20261226T024254Z-b76b3a · Validation bits per byte · 0.8734592322647943 · discard</title></circle>
-<circle data-experiment="5" data-value="0.863388769225583" cx="341.500" cy="124.281" r="7.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#5 · 20261226T025108Z-5533a8 · Validation bits per byte · 0.863388769225583 · keep</title></circle>
-<circle data-experiment="6" data-value="0.8613094296219309" cx="397.875" cy="126.256" r="7.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#6 · 20261226T030028Z-1ce7cf · Validation bits per byte · 0.8613094296219309 · keep</title></circle>
-<circle data-experiment="7" data-value="0.8278079451557172" cx="454.250" cy="158.082" r="7.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#7 · 20261226T030726Z-a23b80 · Validation bits per byte · 0.8278079451557172 · keep</title></circle>
-<circle data-experiment="8" data-value="0.8341354978573051" cx="510.625" cy="152.071" r="7.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#8 · 20261226T031428Z-8a565f · Validation bits per byte · 0.8341354978573051 · discard</title></circle>
-<circle data-experiment="9" data-value="0.8135154522569703" cx="567.000" cy="171.660" r="7.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#9 · 20261226T032236Z-9d0ddb · Validation bits per byte · 0.8135154522569703 · keep</title></circle>
-<circle data-experiment="10" data-value="0.8112378628726749" cx="623.375" cy="173.824" r="7.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#10 · 20261226T032934Z-437a9d · Validation bits per byte · 0.8112378628726749 · keep</title></circle>
-<circle data-experiment="12" data-value="0.8165611886285591" cx="736.125" cy="168.767" r="7.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#12 · 20261226T034400Z-3d24ed · Validation bits per byte · 0.8165611886285591 · discard</title></circle>
-<circle data-experiment="13" data-value="0.8161459228762826" cx="792.500" cy="169.161" r="7.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#13 · 20261226T035125Z-c1a984 · Validation bits per byte · 0.8161459228762826 · discard</title></circle>
-<circle data-experiment="14" data-value="0.8137763363329897" cx="848.875" cy="171.412" r="7.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#14 · 20261226T035818Z-0e0780 · Validation bits per byte · 0.8137763363329897 · discard</title></circle>
-<circle data-experiment="15" data-value="0.8126997916826442" cx="905.250" cy="172.435" r="7.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#15 · 20261226T040538Z-246836 · Validation bits per byte · 0.8126997916826442 · discard</title></circle>
-<ellipse data-role="champion" cx="961.625" cy="173.984" rx="9.40" ry="9.40" fill="none" stroke="#007960" stroke-width="1.6"/>
-<circle data-experiment="16" data-value="0.8110696486357167" cx="961.625" cy="173.984" r="7.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#16 · 20261226T041245Z-7d70b0 · Validation bits per byte · 0.8110696486357167 · keep · 8L × 256d · 4H · MoE 3/128 · 1.11B</title></circle>
-<circle data-experiment="17" data-value="0.8116773685278819" cx="1018.000" cy="173.406" r="7.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#17 · 20261226T042002Z-842b17 · Validation bits per byte · 0.8116773685278819 · discard</title></circle>
+<line x1="116" y1="194" x2="1019" y2="194" stroke="#a5b4c0" stroke-width="1"/>
+<path id="record" d="M116.000 103.499H1019.000V178.226H1019.000" fill="none" stroke="#007960" stroke-width="3" stroke-linejoin="round"/>
+<ellipse data-role="baseline" cx="116.000" cy="103.499" rx="9.40" ry="9.40" fill="none" stroke="#14283b" stroke-width="1.6"/>
+<circle data-experiment="1" data-value="0.8635092396388651" cx="116.000" cy="103.499" r="7.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · Validation bits per byte · 0.8635092396388651 · keep · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<ellipse data-role="champion" cx="1019.000" cy="178.226" rx="9.40" ry="9.40" fill="none" stroke="#007960" stroke-width="1.6"/>
+<circle data-experiment="2" data-value="0.8110696486357167" cx="1019.000" cy="178.226" r="7.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · Validation bits per byte · 0.8110696486357167 · keep · 8L × 256d · 4H · MoE 3/128 · 1.11B</title></circle>
 </g>
 <g id="metric-1" transform="translate(24 241)"><title>CORE · higher is better</title>
 <text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">CORE</text>
 <text x="124" y="30" fill="#536679" font-size="14" font-weight="400" text-anchor="start">↑ centered accuracy</text>
-<text x="498" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">0.0896</text>
-<line x1="55" y1="107" x2="484" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.07</text>
-<line x1="55" y1="80" x2="484" y2="80" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.09</text>
-<line x1="55" y1="53" x2="484" y2="53" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.11</text>
-<line x1="55" y1="53" x2="55" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="55" y1="107" x2="55" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="55" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
-<line x1="108.625" y1="53" x2="108.625" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="108.625" y1="107" x2="108.625" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="108.625" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">3</text>
-<line x1="189.062" y1="53" x2="189.062" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="189.062" y1="107" x2="189.062" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="189.062" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">6</text>
-<line x1="269.5" y1="53" x2="269.5" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="269.5" y1="107" x2="269.5" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="269.5" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">9</text>
-<line x1="349.938" y1="53" x2="349.938" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="349.938" y1="107" x2="349.938" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="349.938" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">12</text>
-<line x1="430.375" y1="53" x2="430.375" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="430.375" y1="107" x2="430.375" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="430.375" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">15</text>
-<line x1="484" y1="53" x2="484" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="484" y1="107" x2="484" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="484" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">17</text>
-<line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="55" y1="107" x2="484" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<path d="M108.625 68.213L135.438 67.393" stroke="#315bbc" stroke-width="2"/>
-<path d="M135.438 67.393L162.250 87.529" stroke="#315bbc" stroke-width="2"/>
-<path d="M162.250 87.529L189.062 73.558" stroke="#315bbc" stroke-width="2"/>
-<path d="M189.062 73.558L215.875 84.432" stroke="#315bbc" stroke-width="2"/>
-<path d="M215.875 84.432L242.688 91.689" stroke="#315bbc" stroke-width="2"/>
-<path d="M242.688 91.689L269.500 65.794" stroke="#315bbc" stroke-width="2"/>
-<path d="M269.500 65.794L296.312 57.627" stroke="#315bbc" stroke-width="2"/>
-<path d="M349.938 97.225L376.750 69.764" stroke="#315bbc" stroke-width="2"/>
-<path d="M376.750 69.764L403.562 72.462" stroke="#315bbc" stroke-width="2"/>
-<path d="M403.562 72.462L430.375 60.849" stroke="#315bbc" stroke-width="2"/>
-<path d="M430.375 60.849L457.188 86.377" stroke="#315bbc" stroke-width="2"/>
-<path d="M457.188 86.377L484.000 80.473" stroke="#315bbc" stroke-width="2"/>
-<circle data-experiment="1" data-value="0.07879946092953682" cx="55.000" cy="95.121" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · CORE · 0.07879946092953682 · keep</title></circle>
-<circle data-experiment="3" data-value="0.09873093028308495" cx="108.625" cy="68.213" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#3 · 20261226T023547Z-1882ba · CORE · 0.09873093028308495 · discard</title></circle>
-<circle data-experiment="4" data-value="0.09933823260817637" cx="135.438" cy="67.393" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#4 · 20261226T024254Z-b76b3a · CORE · 0.09933823260817637 · discard</title></circle>
-<circle data-experiment="5" data-value="0.08442283266304072" cx="162.250" cy="87.529" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#5 · 20261226T025108Z-5533a8 · CORE · 0.08442283266304072 · keep</title></circle>
-<circle data-experiment="6" data-value="0.09477154878320362" cx="189.062" cy="73.558" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#6 · 20261226T030028Z-1ce7cf · CORE · 0.09477154878320362 · keep</title></circle>
-<circle data-experiment="7" data-value="0.08671709395730201" cx="215.875" cy="84.432" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#7 · 20261226T030726Z-a23b80 · CORE · 0.08671709395730201 · keep</title></circle>
-<circle data-experiment="8" data-value="0.08134167329634924" cx="242.688" cy="91.689" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#8 · 20261226T031428Z-8a565f · CORE · 0.08134167329634924 · discard</title></circle>
-<circle data-experiment="9" data-value="0.10052300696255423" cx="269.500" cy="65.794" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#9 · 20261226T032236Z-9d0ddb · CORE · 0.10052300696255423 · keep</title></circle>
-<circle data-experiment="10" data-value="0.10657283410259732" cx="296.312" cy="57.627" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#10 · 20261226T032934Z-437a9d · CORE · 0.10657283410259732 · keep</title></circle>
-<circle data-experiment="12" data-value="0.07724047173751958" cx="349.938" cy="97.225" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#12 · 20261226T034400Z-3d24ed · CORE · 0.07724047173751958 · discard</title></circle>
-<circle data-experiment="13" data-value="0.09758185257890042" cx="376.750" cy="69.764" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#13 · 20261226T035125Z-c1a984 · CORE · 0.09758185257890042 · discard</title></circle>
-<circle data-experiment="14" data-value="0.09558352618249875" cx="403.562" cy="72.462" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#14 · 20261226T035818Z-0e0780 · CORE · 0.09558352618249875 · discard</title></circle>
-<circle data-experiment="15" data-value="0.10418602218109924" cx="430.375" cy="60.849" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#15 · 20261226T040538Z-246836 · CORE · 0.10418602218109924 · discard</title></circle>
-<circle data-experiment="16" data-value="0.08527601328905296" cx="457.188" cy="86.377" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#16 · 20261226T041245Z-7d70b0 · CORE · 0.08527601328905296 · keep</title></circle>
-<circle data-experiment="17" data-value="0.08964999547112168" cx="484.000" cy="80.473" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#17 · 20261226T042002Z-842b17 · CORE · 0.08964999547112168 · discard</title></circle>
+<text x="498" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">0.0853</text>
+<line x1="60" y1="107" x2="485" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<text x="48" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.078</text>
+<line x1="60" y1="80" x2="485" y2="80" stroke="#dfe6ec" stroke-width="1"/>
+<text x="48" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.082</text>
+<line x1="60" y1="53" x2="485" y2="53" stroke="#dfe6ec" stroke-width="1"/>
+<text x="48" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.086</text>
+<line x1="60" y1="53" x2="60" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<line x1="60" y1="107" x2="60" y2="111" stroke="#a5b4c0" stroke-width="1"/>
+<text x="60" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
+<line x1="485" y1="53" x2="485" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<line x1="485" y1="107" x2="485" y2="111" stroke="#a5b4c0" stroke-width="1"/>
+<text x="485" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">2</text>
+<line x1="60" y1="53" x2="60" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<line x1="60" y1="107" x2="485" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<path d="M60.000 101.604L485.000 57.887" stroke="#315bbc" stroke-width="2"/>
+<circle data-experiment="1" data-value="0.07879946092953682" cx="60.000" cy="101.604" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · CORE · 0.07879946092953682 · keep</title></circle>
+<circle data-experiment="2" data-value="0.08527601328905296" cx="485.000" cy="57.887" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · CORE · 0.08527601328905296 · keep</title></circle>
 </g>
 <g id="metric-2" transform="translate(558 241)"><title>MMLU bits per byte · lower is better</title>
 <text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">MMLU</text>
 <text x="124" y="30" fill="#536679" font-size="14" font-weight="400" text-anchor="start">↓ bits / byte</text>
-<text x="498" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">1.3293</text>
-<line x1="55" y1="107" x2="484" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.32</text>
-<line x1="55" y1="80" x2="484" y2="80" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.37</text>
-<line x1="55" y1="53" x2="484" y2="53" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.42</text>
-<line x1="55" y1="53" x2="55" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="55" y1="107" x2="55" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="55" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
-<line x1="108.625" y1="53" x2="108.625" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="108.625" y1="107" x2="108.625" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="108.625" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">3</text>
-<line x1="189.062" y1="53" x2="189.062" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="189.062" y1="107" x2="189.062" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="189.062" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">6</text>
-<line x1="269.5" y1="53" x2="269.5" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="269.5" y1="107" x2="269.5" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="269.5" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">9</text>
-<line x1="349.938" y1="53" x2="349.938" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="349.938" y1="107" x2="349.938" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="349.938" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">12</text>
-<line x1="430.375" y1="53" x2="430.375" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="430.375" y1="107" x2="430.375" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="430.375" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">15</text>
-<line x1="484" y1="53" x2="484" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="484" y1="107" x2="484" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="484" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">17</text>
-<line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="55" y1="107" x2="484" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<path d="M108.625 61.822L135.438 65.459" stroke="#315bbc" stroke-width="2"/>
-<path d="M135.438 65.459L162.250 81.613" stroke="#315bbc" stroke-width="2"/>
-<path d="M162.250 81.613L189.062 78.974" stroke="#315bbc" stroke-width="2"/>
-<path d="M189.062 78.974L215.875 89.669" stroke="#315bbc" stroke-width="2"/>
-<path d="M215.875 89.669L242.688 91.919" stroke="#315bbc" stroke-width="2"/>
-<path d="M242.688 91.919L269.500 96.273" stroke="#315bbc" stroke-width="2"/>
-<path d="M269.500 96.273L296.312 95.134" stroke="#315bbc" stroke-width="2"/>
-<path d="M349.938 88.498L376.750 97.748" stroke="#315bbc" stroke-width="2"/>
-<path d="M376.750 97.748L403.562 98.843" stroke="#315bbc" stroke-width="2"/>
-<path d="M403.562 98.843L430.375 94.264" stroke="#315bbc" stroke-width="2"/>
-<path d="M430.375 94.264L457.188 99.775" stroke="#315bbc" stroke-width="2"/>
-<path d="M457.188 99.775L484.000 101.988" stroke="#315bbc" stroke-width="2"/>
-<circle data-experiment="1" data-value="1.3665134922740767" cx="55.000" cy="81.883" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · MMLU bits per byte · 1.3665134922740767 · keep</title></circle>
-<circle data-experiment="3" data-value="1.4036629883801117" cx="108.625" cy="61.822" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#3 · 20261226T023547Z-1882ba · MMLU bits per byte · 1.4036629883801117 · discard</title></circle>
-<circle data-experiment="4" data-value="1.3969274102411722" cx="135.438" cy="65.459" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#4 · 20261226T024254Z-b76b3a · MMLU bits per byte · 1.3969274102411722 · discard</title></circle>
-<circle data-experiment="5" data-value="1.3670132810847118" cx="162.250" cy="81.613" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#5 · 20261226T025108Z-5533a8 · MMLU bits per byte · 1.3670132810847118 · keep</title></circle>
-<circle data-experiment="6" data-value="1.3719006903403226" cx="189.062" cy="78.974" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#6 · 20261226T030028Z-1ce7cf · MMLU bits per byte · 1.3719006903403226 · keep</title></circle>
-<circle data-experiment="7" data-value="1.3520940106049086" cx="215.875" cy="89.669" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#7 · 20261226T030726Z-a23b80 · MMLU bits per byte · 1.3520940106049086 · keep</title></circle>
-<circle data-experiment="8" data-value="1.3479276224881918" cx="242.688" cy="91.919" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#8 · 20261226T031428Z-8a565f · MMLU bits per byte · 1.3479276224881918 · discard</title></circle>
-<circle data-experiment="9" data-value="1.3398650537063848" cx="269.500" cy="96.273" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#9 · 20261226T032236Z-9d0ddb · MMLU bits per byte · 1.3398650537063848 · keep</title></circle>
-<circle data-experiment="10" data-value="1.3419731689128902" cx="296.312" cy="95.134" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#10 · 20261226T032934Z-437a9d · MMLU bits per byte · 1.3419731689128902 · keep</title></circle>
-<circle data-experiment="12" data-value="1.3542625934005332" cx="349.938" cy="88.498" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#12 · 20261226T034400Z-3d24ed · MMLU bits per byte · 1.3542625934005332 · discard</title></circle>
-<circle data-experiment="13" data-value="1.337134191799658" cx="376.750" cy="97.748" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#13 · 20261226T035125Z-c1a984 · MMLU bits per byte · 1.337134191799658 · discard</title></circle>
-<circle data-experiment="14" data-value="1.3351061581228612" cx="403.562" cy="98.843" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#14 · 20261226T035818Z-0e0780 · MMLU bits per byte · 1.3351061581228612 · discard</title></circle>
-<circle data-experiment="15" data-value="1.3435853304143168" cx="430.375" cy="94.264" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#15 · 20261226T040538Z-246836 · MMLU bits per byte · 1.3435853304143168 · discard</title></circle>
-<circle data-experiment="16" data-value="1.3333798423887375" cx="457.188" cy="99.775" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#16 · 20261226T041245Z-7d70b0 · MMLU bits per byte · 1.3333798423887375 · keep</title></circle>
-<circle data-experiment="17" data-value="1.3292811675918403" cx="484.000" cy="101.988" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#17 · 20261226T042002Z-842b17 · MMLU bits per byte · 1.3292811675918403 · discard</title></circle>
-</g>
-<g id="metric-3" transform="translate(24 385)"><title>GSM8K bits per byte · lower is better</title>
-<text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">GSM8K</text>
-<text x="124" y="30" fill="#536679" font-size="14" font-weight="400" text-anchor="start">↓ bits / byte</text>
-<text x="320" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">1.2275</text>
-<line x1="55" y1="107" x2="306" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.17</text>
-<line x1="55" y1="80" x2="306" y2="80" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.27</text>
-<line x1="55" y1="53" x2="306" y2="53" stroke="#dfe6ec" stroke-width="1"/>
+<text x="498" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">1.3334</text>
+<line x1="55" y1="107" x2="485" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.33</text>
+<line x1="55" y1="80" x2="485" y2="80" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.35</text>
+<line x1="55" y1="53" x2="485" y2="53" stroke="#dfe6ec" stroke-width="1"/>
 <text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.37</text>
 <line x1="55" y1="53" x2="55" y2="107" stroke="#dfe6ec" stroke-width="1"/>
 <line x1="55" y1="107" x2="55" y2="111" stroke="#a5b4c0" stroke-width="1"/>
 <text x="55" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
-<line x1="117.75" y1="53" x2="117.75" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="117.75" y1="107" x2="117.75" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="117.75" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">5</text>
-<line x1="196.188" y1="53" x2="196.188" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="196.188" y1="107" x2="196.188" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="196.188" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">10</text>
-<line x1="306" y1="53" x2="306" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="306" y1="107" x2="306" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="306" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">17</text>
+<line x1="485" y1="53" x2="485" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<line x1="485" y1="107" x2="485" y2="111" stroke="#a5b4c0" stroke-width="1"/>
+<text x="485" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">2</text>
 <line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="55" y1="107" x2="306" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<path d="M86.375 69.864L102.062 58.722" stroke="#315bbc" stroke-width="2"/>
-<path d="M102.062 58.722L117.750 81.193" stroke="#315bbc" stroke-width="2"/>
-<path d="M117.750 81.193L133.438 74.279" stroke="#315bbc" stroke-width="2"/>
-<path d="M133.438 74.279L149.125 84.341" stroke="#315bbc" stroke-width="2"/>
-<path d="M149.125 84.341L164.812 82.905" stroke="#315bbc" stroke-width="2"/>
-<path d="M164.812 82.905L180.500 91.603" stroke="#315bbc" stroke-width="2"/>
-<path d="M180.500 91.603L196.188 93.153" stroke="#315bbc" stroke-width="2"/>
-<path d="M227.562 85.036L243.250 90.933" stroke="#315bbc" stroke-width="2"/>
-<path d="M243.250 90.933L258.938 95.777" stroke="#315bbc" stroke-width="2"/>
-<path d="M258.938 95.777L274.625 90.889" stroke="#315bbc" stroke-width="2"/>
-<path d="M274.625 90.889L290.312 102.979" stroke="#315bbc" stroke-width="2"/>
-<path d="M290.312 102.979L306.000 91.485" stroke="#315bbc" stroke-width="2"/>
-<circle data-experiment="1" data-value="1.25853341272637" cx="55.000" cy="83.096" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · GSM8K bits per byte · 1.25853341272637 · keep</title></circle>
-<circle data-experiment="3" data-value="1.307541945177504" cx="86.375" cy="69.864" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#3 · 20261226T023547Z-1882ba · GSM8K bits per byte · 1.307541945177504 · discard</title></circle>
-<circle data-experiment="4" data-value="1.3488076587674769" cx="102.062" cy="58.722" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#4 · 20261226T024254Z-b76b3a · GSM8K bits per byte · 1.3488076587674769 · discard</title></circle>
-<circle data-experiment="5" data-value="1.265581816669755" cx="117.750" cy="81.193" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#5 · 20261226T025108Z-5533a8 · GSM8K bits per byte · 1.265581816669755 · keep</title></circle>
-<circle data-experiment="6" data-value="1.2911894887508595" cx="133.438" cy="74.279" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#6 · 20261226T030028Z-1ce7cf · GSM8K bits per byte · 1.2911894887508595 · keep</title></circle>
-<circle data-experiment="7" data-value="1.2539213517062526" cx="149.125" cy="84.341" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#7 · 20261226T030726Z-a23b80 · GSM8K bits per byte · 1.2539213517062526 · keep</title></circle>
-<circle data-experiment="8" data-value="1.2592423141290336" cx="164.812" cy="82.905" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#8 · 20261226T031428Z-8a565f · GSM8K bits per byte · 1.2592423141290336 · discard</title></circle>
-<circle data-experiment="9" data-value="1.2270263870876708" cx="180.500" cy="91.603" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#9 · 20261226T032236Z-9d0ddb · GSM8K bits per byte · 1.2270263870876708 · keep</title></circle>
-<circle data-experiment="10" data-value="1.2212866289869089" cx="196.188" cy="93.153" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#10 · 20261226T032934Z-437a9d · GSM8K bits per byte · 1.2212866289869089 · keep</title></circle>
-<circle data-experiment="12" data-value="1.2513482759079044" cx="227.562" cy="85.036" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#12 · 20261226T034400Z-3d24ed · GSM8K bits per byte · 1.2513482759079044 · discard</title></circle>
-<circle data-experiment="13" data-value="1.2295089863094868" cx="243.250" cy="90.933" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#13 · 20261226T035125Z-c1a984 · GSM8K bits per byte · 1.2295089863094868 · discard</title></circle>
-<circle data-experiment="14" data-value="1.2115676210095983" cx="258.938" cy="95.777" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#14 · 20261226T035818Z-0e0780 · GSM8K bits per byte · 1.2115676210095983 · discard</title></circle>
-<circle data-experiment="15" data-value="1.2296722157046296" cx="274.625" cy="90.889" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#15 · 20261226T040538Z-246836 · GSM8K bits per byte · 1.2296722157046296 · discard</title></circle>
-<circle data-experiment="16" data-value="1.1848931676671486" cx="290.312" cy="102.979" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#16 · 20261226T041245Z-7d70b0 · GSM8K bits per byte · 1.1848931676671486 · keep</title></circle>
-<circle data-experiment="17" data-value="1.2274647811804154" cx="306.000" cy="91.485" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#17 · 20261226T042002Z-842b17 · GSM8K bits per byte · 1.2274647811804154 · discard</title></circle>
+<line x1="55" y1="107" x2="485" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<path d="M55.000 57.707L485.000 102.437" stroke="#315bbc" stroke-width="2"/>
+<circle data-experiment="1" data-value="1.3665134922740767" cx="55.000" cy="57.707" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · MMLU bits per byte · 1.3665134922740767 · keep</title></circle>
+<circle data-experiment="2" data-value="1.3333798423887375" cx="485.000" cy="102.437" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · MMLU bits per byte · 1.3333798423887375 · keep</title></circle>
+</g>
+<g id="metric-3" transform="translate(24 385)"><title>GSM8K bits per byte · lower is better</title>
+<text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">GSM8K</text>
+<text x="124" y="30" fill="#536679" font-size="14" font-weight="400" text-anchor="start">↓ bits / byte</text>
+<text x="320" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">1.1849</text>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.17</text>
+<line x1="55" y1="80" x2="307" y2="80" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.22</text>
+<line x1="55" y1="53" x2="307" y2="53" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.27</text>
+<line x1="55" y1="53" x2="55" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<line x1="55" y1="107" x2="55" y2="111" stroke="#a5b4c0" stroke-width="1"/>
+<text x="55" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
+<line x1="307" y1="53" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<line x1="307" y1="107" x2="307" y2="111" stroke="#a5b4c0" stroke-width="1"/>
+<text x="307" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">2</text>
+<line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<path d="M55.000 59.192L307.000 98.958" stroke="#315bbc" stroke-width="2"/>
+<circle data-experiment="1" data-value="1.25853341272637" cx="55.000" cy="59.192" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · GSM8K bits per byte · 1.25853341272637 · keep</title></circle>
+<circle data-experiment="2" data-value="1.1848931676671486" cx="307.000" cy="98.958" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · GSM8K bits per byte · 1.1848931676671486 · keep</title></circle>
 </g>
 <g id="metric-4" transform="translate(380 385)"><title>MATH bits per byte · lower is better</title>
 <text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">MATH</text>
 <text x="124" y="30" fill="#536679" font-size="14" font-weight="400" text-anchor="start">↓ bits / byte</text>
-<text x="320" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">0.8699</text>
-<line x1="55" y1="107" x2="306" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.84</text>
-<line x1="55" y1="80" x2="306" y2="80" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.92</text>
-<line x1="55" y1="53" x2="306" y2="53" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.00</text>
+<text x="320" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">0.8696</text>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.85</text>
+<line x1="55" y1="80" x2="307" y2="80" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.90</text>
+<line x1="55" y1="53" x2="307" y2="53" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.95</text>
 <line x1="55" y1="53" x2="55" y2="107" stroke="#dfe6ec" stroke-width="1"/>
 <line x1="55" y1="107" x2="55" y2="111" stroke="#a5b4c0" stroke-width="1"/>
 <text x="55" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
-<line x1="117.75" y1="53" x2="117.75" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="117.75" y1="107" x2="117.75" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="117.75" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">5</text>
-<line x1="196.188" y1="53" x2="196.188" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="196.188" y1="107" x2="196.188" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="196.188" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">10</text>
-<line x1="306" y1="53" x2="306" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="306" y1="107" x2="306" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="306" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">17</text>
+<line x1="307" y1="53" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<line x1="307" y1="107" x2="307" y2="111" stroke="#a5b4c0" stroke-width="1"/>
+<text x="307" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">2</text>
 <line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="55" y1="107" x2="306" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<path d="M86.375 60.213L102.062 68.146" stroke="#315bbc" stroke-width="2"/>
-<path d="M102.062 68.146L117.750 74.072" stroke="#315bbc" stroke-width="2"/>
-<path d="M117.750 74.072L133.438 74.235" stroke="#315bbc" stroke-width="2"/>
-<path d="M133.438 74.235L149.125 87.887" stroke="#315bbc" stroke-width="2"/>
-<path d="M149.125 87.887L164.812 84.977" stroke="#315bbc" stroke-width="2"/>
-<path d="M164.812 84.977L180.500 93.945" stroke="#315bbc" stroke-width="2"/>
-<path d="M180.500 93.945L196.188 97.774" stroke="#315bbc" stroke-width="2"/>
-<path d="M227.562 93.423L243.250 95.137" stroke="#315bbc" stroke-width="2"/>
-<path d="M243.250 95.137L258.938 95.161" stroke="#315bbc" stroke-width="2"/>
-<path d="M258.938 95.161L274.625 97.221" stroke="#315bbc" stroke-width="2"/>
-<path d="M274.625 97.221L290.312 97.001" stroke="#315bbc" stroke-width="2"/>
-<path d="M290.312 97.001L306.000 96.893" stroke="#315bbc" stroke-width="2"/>
-<circle data-experiment="1" data-value="0.9389212685467196" cx="55.000" cy="73.614" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · MATH bits per byte · 0.9389212685467196 · keep</title></circle>
-<circle data-experiment="3" data-value="0.9786286465458482" cx="86.375" cy="60.213" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#3 · 20261226T023547Z-1882ba · MATH bits per byte · 0.9786286465458482 · discard</title></circle>
-<circle data-experiment="4" data-value="0.9551228204479142" cx="102.062" cy="68.146" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#4 · 20261226T024254Z-b76b3a · MATH bits per byte · 0.9551228204479142 · discard</title></circle>
-<circle data-experiment="5" data-value="0.9375630931098489" cx="117.750" cy="74.072" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#5 · 20261226T025108Z-5533a8 · MATH bits per byte · 0.9375630931098489 · keep</title></circle>
-<circle data-experiment="6" data-value="0.937081569650019" cx="133.438" cy="74.235" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#6 · 20261226T030028Z-1ce7cf · MATH bits per byte · 0.937081569650019 · keep</title></circle>
-<circle data-experiment="7" data-value="0.8966300729600626" cx="149.125" cy="87.887" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#7 · 20261226T030726Z-a23b80 · MATH bits per byte · 0.8966300729600626 · keep</title></circle>
-<circle data-experiment="8" data-value="0.9052523389277346" cx="164.812" cy="84.977" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#8 · 20261226T031428Z-8a565f · MATH bits per byte · 0.9052523389277346 · discard</title></circle>
-<circle data-experiment="9" data-value="0.878680048930127" cx="180.500" cy="93.945" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#9 · 20261226T032236Z-9d0ddb · MATH bits per byte · 0.878680048930127 · keep</title></circle>
-<circle data-experiment="10" data-value="0.8673358300872871" cx="196.188" cy="97.774" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#10 · 20261226T032934Z-437a9d · MATH bits per byte · 0.8673358300872871 · keep</title></circle>
-<circle data-experiment="12" data-value="0.8802284067022078" cx="227.562" cy="93.423" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#12 · 20261226T034400Z-3d24ed · MATH bits per byte · 0.8802284067022078 · discard</title></circle>
-<circle data-experiment="13" data-value="0.8751510775997885" cx="243.250" cy="95.137" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#13 · 20261226T035125Z-c1a984 · MATH bits per byte · 0.8751510775997885 · discard</title></circle>
-<circle data-experiment="14" data-value="0.8750782408228834" cx="258.938" cy="95.161" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#14 · 20261226T035818Z-0e0780 · MATH bits per byte · 0.8750782408228834 · discard</title></circle>
-<circle data-experiment="15" data-value="0.8689745253930118" cx="274.625" cy="97.221" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#15 · 20261226T040538Z-246836 · MATH bits per byte · 0.8689745253930118 · discard</title></circle>
-<circle data-experiment="16" data-value="0.8696269843327872" cx="290.312" cy="97.001" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#16 · 20261226T041245Z-7d70b0 · MATH bits per byte · 0.8696269843327872 · keep</title></circle>
-<circle data-experiment="17" data-value="0.869948114571328" cx="306.000" cy="96.893" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#17 · 20261226T042002Z-842b17 · MATH bits per byte · 0.869948114571328 · discard</title></circle>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<path d="M55.000 58.983L307.000 96.401" stroke="#315bbc" stroke-width="2"/>
+<circle data-experiment="1" data-value="0.9389212685467196" cx="55.000" cy="58.983" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · MATH bits per byte · 0.9389212685467196 · keep</title></circle>
+<circle data-experiment="2" data-value="0.8696269843327872" cx="307.000" cy="96.401" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · MATH bits per byte · 0.8696269843327872 · keep</title></circle>
 </g>
 <g id="metric-5" transform="translate(736 385)"><title>HumanEval bits per byte · lower is better</title>
 <text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">HumanEval</text>
 <text x="124" y="30" fill="#536679" font-size="14" font-weight="400" text-anchor="start">↓ bits / byte</text>
-<text x="320" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">0.7071</text>
-<line x1="55" y1="107" x2="306" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.66</text>
-<line x1="55" y1="80" x2="306" y2="80" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.74</text>
-<line x1="55" y1="53" x2="306" y2="53" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.82</text>
+<text x="320" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">0.7075</text>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.70</text>
+<line x1="55" y1="80" x2="307" y2="80" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.73</text>
+<line x1="55" y1="53" x2="307" y2="53" stroke="#dfe6ec" stroke-width="1"/>
+<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.76</text>
 <line x1="55" y1="53" x2="55" y2="107" stroke="#dfe6ec" stroke-width="1"/>
 <line x1="55" y1="107" x2="55" y2="111" stroke="#a5b4c0" stroke-width="1"/>
 <text x="55" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
-<line x1="117.75" y1="53" x2="117.75" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="117.75" y1="107" x2="117.75" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="117.75" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">5</text>
-<line x1="196.188" y1="53" x2="196.188" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="196.188" y1="107" x2="196.188" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="196.188" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">10</text>
-<line x1="306" y1="53" x2="306" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="306" y1="107" x2="306" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="306" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">17</text>
+<line x1="307" y1="53" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
+<line x1="307" y1="107" x2="307" y2="111" stroke="#a5b4c0" stroke-width="1"/>
+<text x="307" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">2</text>
 <line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="55" y1="107" x2="306" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<path d="M86.375 61.958L102.062 70.106" stroke="#315bbc" stroke-width="2"/>
-<path d="M102.062 70.106L117.750 75.951" stroke="#315bbc" stroke-width="2"/>
-<path d="M117.750 75.951L133.438 74.898" stroke="#315bbc" stroke-width="2"/>
-<path d="M133.438 74.898L149.125 88.740" stroke="#315bbc" stroke-width="2"/>
-<path d="M149.125 88.740L164.812 85.923" stroke="#315bbc" stroke-width="2"/>
-<path d="M164.812 85.923L180.500 91.750" stroke="#315bbc" stroke-width="2"/>
-<path d="M180.500 91.750L196.188 93.316" stroke="#315bbc" stroke-width="2"/>
-<path d="M227.562 92.012L243.250 94.425" stroke="#315bbc" stroke-width="2"/>
-<path d="M243.250 94.425L258.938 93.186" stroke="#315bbc" stroke-width="2"/>
-<path d="M258.938 93.186L274.625 95.600" stroke="#315bbc" stroke-width="2"/>
-<path d="M274.625 95.600L290.312 90.985" stroke="#315bbc" stroke-width="2"/>
-<path d="M290.312 90.985L306.000 91.105" stroke="#315bbc" stroke-width="2"/>
-<circle data-experiment="1" data-value="0.751085580445728" cx="55.000" cy="76.259" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · HumanEval bits per byte · 0.751085580445728 · keep</title></circle>
-<circle data-experiment="3" data-value="0.7934589606465781" cx="86.375" cy="61.958" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#3 · 20261226T023547Z-1882ba · HumanEval bits per byte · 0.7934589606465781 · discard</title></circle>
-<circle data-experiment="4" data-value="0.7693156980367112" cx="102.062" cy="70.106" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#4 · 20261226T024254Z-b76b3a · HumanEval bits per byte · 0.7693156980367112 · discard</title></circle>
-<circle data-experiment="5" data-value="0.7519965782321256" cx="117.750" cy="75.951" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#5 · 20261226T025108Z-5533a8 · HumanEval bits per byte · 0.7519965782321256 · keep</title></circle>
-<circle data-experiment="6" data-value="0.7551169767141738" cx="133.438" cy="74.898" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#6 · 20261226T030028Z-1ce7cf · HumanEval bits per byte · 0.7551169767141738 · keep</title></circle>
-<circle data-experiment="7" data-value="0.7141047227208089" cx="149.125" cy="88.740" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#7 · 20261226T030726Z-a23b80 · HumanEval bits per byte · 0.7141047227208089 · keep</title></circle>
-<circle data-experiment="8" data-value="0.7224495372669079" cx="164.812" cy="85.923" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#8 · 20261226T031428Z-8a565f · HumanEval bits per byte · 0.7224495372669079 · discard</title></circle>
-<circle data-experiment="9" data-value="0.7051863448414111" cx="180.500" cy="91.750" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#9 · 20261226T032236Z-9d0ddb · HumanEval bits per byte · 0.7051863448414111 · keep</title></circle>
-<circle data-experiment="10" data-value="0.7005448662373748" cx="196.188" cy="93.316" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#10 · 20261226T032934Z-437a9d · HumanEval bits per byte · 0.7005448662373748 · keep</title></circle>
-<circle data-experiment="12" data-value="0.7044089479509209" cx="227.562" cy="92.012" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#12 · 20261226T034400Z-3d24ed · HumanEval bits per byte · 0.7044089479509209 · discard</title></circle>
-<circle data-experiment="13" data-value="0.6972595494457926" cx="243.250" cy="94.425" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#13 · 20261226T035125Z-c1a984 · HumanEval bits per byte · 0.6972595494457926 · discard</title></circle>
-<circle data-experiment="14" data-value="0.700931384389873" cx="258.938" cy="93.186" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#14 · 20261226T035818Z-0e0780 · HumanEval bits per byte · 0.700931384389873 · discard</title></circle>
-<circle data-experiment="15" data-value="0.6937774656241871" cx="274.625" cy="95.600" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#15 · 20261226T040538Z-246836 · HumanEval bits per byte · 0.6937774656241871 · discard</title></circle>
-<circle data-experiment="16" data-value="0.7074517201630627" cx="290.312" cy="90.985" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#16 · 20261226T041245Z-7d70b0 · HumanEval bits per byte · 0.7074517201630627 · keep</title></circle>
-<circle data-experiment="17" data-value="0.7070967844207098" cx="306.000" cy="91.105" r="5.00" fill="#ae5b12" stroke="white" stroke-width="1.60"><title>#17 · 20261226T042002Z-842b17 · HumanEval bits per byte · 0.7070967844207098 · discard</title></circle>
+<line x1="55" y1="107" x2="307" y2="107" stroke="#a5b4c0" stroke-width="1"/>
+<path d="M55.000 61.023L307.000 100.293" stroke="#315bbc" stroke-width="2"/>
+<circle data-experiment="1" data-value="0.751085580445728" cx="55.000" cy="61.023" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · HumanEval bits per byte · 0.751085580445728 · keep</title></circle>
+<circle data-experiment="2" data-value="0.7074517201630627" cx="307.000" cy="100.293" r="5.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · HumanEval bits per byte · 0.7074517201630627 · keep</title></circle>
 </g>
 </g></svg>

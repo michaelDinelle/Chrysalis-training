@@ -2,9 +2,9 @@
 
 Train from scratch on one RTX 5090. A trial becomes champion only when its **final validation bits per byte** is lower than the previous best at the same budget.
 
-![Validation loss and five diagnostics by completed experiment](progress.svg)
+![Validation loss and five diagnostics by published model revision](progress.svg)
 
-Each point is a final measurement. Green marks a win and amber marks a tie or loss. The staircase follows the champion. CORE measures accuracy relative to chance. Higher is better. The other five charts measure bits per byte. Lower is better.
+The first point is the baseline. Each later point is the final champion shipped in one model revision. Intermediate trials and housekeeping commits add no points. CORE measures accuracy relative to chance. Higher is better. The other five charts measure bits per byte. Lower is better.
 
 ## Where things live
 

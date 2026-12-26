@@ -48,8 +48,8 @@ def chart(state):
     height = 540 if rows else 108
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="{height}" viewBox="0 0 1080 {height}" role="img" aria-labelledby="title desc">',
-        '<title id="title">Chrysalis experiment history</title>',
-        '<desc id="desc">Final scores by experiment, in chronological order. Green marks accepted runs, amber marks other scores. The green staircase tracks the best accepted validation loss. Geometry shows layers × width, query heads, active/total routed experts and stored parameters. The five diagnostics have independent scales.</desc>',
+        '<title id="title">Chrysalis model history</title>',
+        '<desc id="desc">The baseline and each published champion in chronological order. The green staircase tracks final validation loss. Geometry shows layers × width, query heads, active/total routed experts and stored parameters. The five diagnostics have independent scales.</desc>',
         f'<rect width="1080" height="{height}" rx="12" fill="white"/>',
         '<g font-family="DejaVu Sans,Arial,sans-serif" style="font-variant-numeric:tabular-nums">',
     ]
@@ -95,7 +95,7 @@ def chart(state):
                 text(0, 58, f'Baseline #{baseline["experiment"]}   ·   {baseline["geometry"]}', 16, INK)
             if best and best != baseline and best.get("geometry"):
                 text(width, 58, f'Champion #{best["experiment"]}   ·   {best["geometry"]}', 16, GREEN, 600, "end")
-            text(0, b+25, "Experiment", 15)
+            text(0, b+25, "Revision", 15)
         else:
             text(0, 30, label, 18, INK, 700)
             text(124, 30, f"{arrow} {unit}", 14)

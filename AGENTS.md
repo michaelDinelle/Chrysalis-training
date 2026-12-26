@@ -1,6 +1,12 @@
 # Chrysalis
 
-Lower final held-out bits per byte (BPB) at the same compute budget. Every published trial should contain the recipe that can train the surviving champion from scratch. Keep the tree small. For each file, identify the behavior it enables or protects. Remove dead paths and put small helpers beside their callers.
+Lower final held-out bits per byte (BPB) at the same compute budget. Each published model revision must reproduce its champion from scratch. Keep the tree small. For each file, identify the behavior it enables or protects. Remove dead paths and put small helpers beside their callers.
+
+## One published model revision, one point
+
+Keep the original baseline and exactly one final champion per published model improvement. A research session may try many candidates. Intermediate winners, losses, ties and failures are temporary. Documentation, cleanup and other commits that ship no new champion add zero points.
+
+Before publishing, preserve all previously published points and their checkpoints. After evaluation, use `delete_run.delete_run` to remove only this session’s temporary rows and run directories, including superseded checkpoints. Set the new winner’s parent to the previous published champion with `series.write_rows`. If nothing improved, keep the published history unchanged. Verify the remaining checkpoints, dashboard, `results.tsv` and all six SVG panels agree before committing the final recipe and results together. Never hide a row only in the graph.
 
 ## Working agreement
 
@@ -19,7 +25,7 @@ Lower final held-out bits per byte (BPB) at the same compute budget. Every publi
 
 ## What counts
 
-`results.tsv` is the only run history. The first valid trial establishes the baseline. Only a strict improvement in unrounded final validation BPB wins. A tie or loss remains visible. Failed attempts earn no points. Training curves are diagnostic. A confirmed deletion removes the row and its files and clears direct parent links. A change of champion updates the tracked model and optimizer from the winning source. GitHub reflects the last published commit.
+`results.tsv` is the only run history. The first valid trial establishes the baseline. Only a strict improvement in unrounded final validation BPB wins. During research, trial rows are provisional until the publication cleanup above. Training curves are diagnostic. A confirmed deletion removes the row and its files and clears direct parent links. A change of champion updates the tracked model and optimizer from the winning source. GitHub reflects the last published commit.
 
 Each update covers 262,144 positions. The first 11 updates affect the weights and use the original context ramp. The continuous 300-second clock starts afterward and includes later compilation and host overhead. Finish the update crossing the limit. The number of steps can vary. Keep the schedule in `chrysalis/recipe.py` and `train.py`. Checkpoint writing, validation and diagnostics are outside the clock. Report both `wall_s` and `diag_s` and sum `cad` and `diag_cad` for estimated run cost.
 
