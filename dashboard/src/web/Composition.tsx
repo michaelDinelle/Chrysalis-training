@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { bagAt, bagLabel, tokensRead, type Run, type Source } from "../types.ts";
+import type { Run } from "./format.ts";
+import { bagAt, bagLabel, tokensRead, type Source } from "../types.ts";
 import { LANE } from "./Chart.tsx";
 import { fmt, int, pct, short } from "./format.ts";
 
@@ -45,11 +46,12 @@ function rows(sources: Source[], by: string): Row[] {
   return [...cats.values()].sort((a, b) => ORDER.indexOf(a.key) - ORDER.indexOf(b.key));
 }
 
-export function Composition({ runs, colors }: { runs: Run[]; colors: string[] }) {
+export function Composition({ runs }: { runs: Run[] }) {
   const [by, setBy] = useState("category");
   const [mode, setMode] = useState("share");
-  const [pick, setPick] = useState(0);
-  const i = Math.min(pick, runs.length - 1), run = runs[i];
+  const [pick, setPick] = useState(runs[0]?.name);
+  const available = runs.filter((r) => r.sources.length);
+  const run = available.find((r) => r.name === pick) ?? available[0];
   if (!run?.sources.length) return null;
   const s = run.schedule, list = rows(run.sources, by), phase = run.step >= s.decayStart ? "decay" : "stable";
   const bag = bagAt(s, run.step);
@@ -61,8 +63,13 @@ export function Composition({ runs, colors }: { runs: Run[]; colors: string[] })
       <h2 className="section">batch composition <span className="muted">what each step's batch is made of</span></h2>
       <div className="controls">
         <Seg label="by" options={["category", "source"]} value={by} onChange={setBy} />
-        {runs.length > 1 && <Seg label="run" options={runs.map((r) => r.title)} value={runs[i]!.title}
-          onChange={(t) => setPick(runs.findIndex((r) => r.title === t))} colors={colors} />}
+        <span className="seg">
+          {available.map((r) => (
+            <button key={r.name} title={r.title} className={r === run ? "on" : ""} onClick={() => setPick(r.name)}>
+              <span className="ldot" style={{ background: r.color }} />{r.label}
+            </button>
+          ))}
+        </span>
         <Seg options={["share", "tokens"]} value={mode} onChange={setMode} />
       </div>
       <div className="split">
@@ -74,7 +81,7 @@ export function Composition({ runs, colors }: { runs: Run[]; colors: string[] })
               <span key={r.key} className="lentry"><span className="ldot" style={{ background: r.color }} />{r.name}</span>
             ))}</div>
           </div>
-          <Bars run={run} color={colors[i]!} list={list} mode={mode} />
+          <Bars run={run} color={run.color} list={list} mode={mode} />
         </div>
         <div className="chart">
           <div className="chead">
@@ -127,16 +134,16 @@ const delta = (r: Row) => {
   return Math.abs(d) < 1e-9 ? null : <span className="ldelta">{d > 0 ? "▲" : "▼"}{(100 * Math.abs(d)).toFixed(1)}</span>;
 };
 
-function Seg({ label, options, value, onChange, colors }: {
-  label?: string; options: string[]; value: string; onChange: (v: string) => void; colors?: string[];
+function Seg({ label, options, value, onChange }: {
+  label?: string; options: string[]; value: string; onChange: (v: string) => void;
 }) {
   return (
     <span className="segwrap">
       {label && <span className="muted">{label}</span>}
       <span className="seg">
-        {options.map((o, k) => (
+        {options.map((o) => (
           <button key={o} className={o === value ? "on" : ""} onClick={() => onChange(o)}>
-            {colors && <span className="ldot" style={{ background: colors[k] }} />}{o}
+            {o}
           </button>
         ))}
       </span>

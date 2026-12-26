@@ -1,12 +1,11 @@
-set -e
+set -euo pipefail
 sed -i "s|http:|https:|g" /etc/apt/sources.list.d/ubuntu.sources
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y -qq ca-certificates python3-dev python3-venv build-essential >/tmp/pkg.log
-python3 -m venv .venv
-.venv/bin/pip install -q uv
+python3.12 -m venv .venv
+.venv/bin/pip install -q uv==0.14.0
 export UV_NO_CACHE=1
-.venv/bin/uv pip install torch==2.14.0 --index-url https://download.pytorch.org/whl/cu130
-.venv/bin/uv pip install fla-core==0.5.2 einops numpy pyyaml jinja2 safetensors tokenizers==0.22.2
+.venv/bin/uv pip install --python .venv/bin/python torch==2.14.0 --index-url https://download.pytorch.org/whl/cu130
+.venv/bin/uv pip install --python .venv/bin/python fla-core==0.5.2 einops==0.8.2 numpy==2.5.5 pyyaml==6.0.5 jinja2==3.1.6 safetensors==0.8.0 tokenizers==0.22.2 triton==3.8.0
 df -h .
 .venv/bin/uv pip check
-.venv/bin/uv pip freeze >freeze.txt

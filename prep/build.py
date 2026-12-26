@@ -1,14 +1,17 @@
-import os, sys, io, json, time, random, zlib, bisect, hashlib, traceback, requests, zstandard
-from urllib.parse import urlparse, quote
+import hashlib, io, json, os, sys, time, zlib
+from urllib.parse import quote
 from pathlib import Path
-from prep import data
-import numpy as np, pyarrow.parquet as pq
 
-sys.path.insert(0, ".")
+import numpy as np
+import pyarrow.parquet as pq
+import requests
+import zstandard
+
+from prep import data
+from prep.plan import plan
 from chrysalis.tok import load
 from prep.selection import pieces, best_fit
 
-data.EVAL = np.load("eval.npy", mmap_mode="r")
 tok = load("./tokenizer")
 
 
@@ -19,8 +22,7 @@ def encode(ts):
 
 tok.encode_np = encode
 assert encode(["test"])[0][0] == 0
-catalog = json.load(open("catalog.json"))
-plan = json.load(open("plan.json"))
+
 
 
 class Range(io.RawIOBase):
@@ -80,19 +82,13 @@ class Range(io.RawIOBase):
         return self.buf[p - self.start : self.pos - self.start]
 
 
-def stream(name, record, val):
-    key = {"code_py": "code", "tpt": "reason_math_qwen"}.get(name, name)
-    r, rev, files = catalog[key]
-    if key == "code":
-        files = [f for f in files if ("/py/" in f) == (name == "code_py")]
-    _, _, suffix, columns, extract = data.SOURCES[key]
-    if columns and key in data.URLS:
-        columns = columns + ["url"]
+def stream(name, val):
+    r, columns, extract, files = data.SOURCES[name]
+    rev = data.REVISIONS[r]
     for f in files[:1] if val or len(files) == 1 else files[1:]:
-        record.append(f)
         print(name, "reading", f, flush=True)
         fh = Range(f"https://huggingface.co/datasets/{r}/resolve/{rev}/{quote(f)}")
-        if suffix == ".parquet":
+        if f.endswith(".parquet"):
             pf = pq.ParquetFile(fh)
             rows = (row for b in pf.iter_batches(batch_size=256, columns=columns) for row in b.to_pylist())
         else:
@@ -105,17 +101,14 @@ def stream(name, record, val):
                 yield t, row.get("url") or ""
 
 
-def build(name):
-    folder = Path("packed") / name
-    folder.mkdir(parents=True, exist_ok=True)
-    if (folder / "meta.json").exists():
-        return
+def build(name, sizes, destination):
+    folder = destination / name
+    folder.mkdir(parents=True)
     rng = np.random.default_rng(0)
     seen = set()
-    meta = {"train": [], "val": [], "dirty": 0}
     for split in ["val", "train"]:
-        docs = stream(name, meta[split], split == "val")
-        for ph, num in plan[name].items():
+        docs = stream(name, split == "val")
+        for ph, num in sizes.items():
             if (ph == "val") != (split == "val"):
                 continue
             width = 2049 * (8 if ph == "bag" else 1)
@@ -131,7 +124,6 @@ def build(name):
                         continue
                     seen.add(h)
                     if data.dirty(t):
-                        meta["dirty"] += 1
                         continue
                     chunk.append((t, u))
                     sz += len(t)
@@ -163,14 +155,12 @@ def build(name):
             assert arr.shape == (num, width)
             path = folder / (ph + ".bin")
             arr.tofile(path)
-            meta[ph + ".bin"] = [num, width, hashlib.sha256(arr).hexdigest(), float((arr == 2).mean())]
-            print(name, ph, num, meta[ph + ".bin"][-1], flush=True)
-    (folder / "meta.json").write_text(json.dumps(meta, indent=1))
+            print(name, ph, num, float((arr == 2).mean()), flush=True)
 
 
 if __name__ == "__main__":
+    scratch = Path(os.environ["PACK_DIR"])
+    data.EVAL = np.load(scratch / "overlap.npy", mmap_mode="r")
+    sizes = plan()
     for name in sys.argv[1:]:
-        try:
-            build(name)
-        except Exception:
-            traceback.print_exc()
+        build(name, sizes[name], scratch / "train")

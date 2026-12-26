@@ -1,3 +1,5 @@
+import type { Run as ApiRun, State as ApiState } from "../types.ts";
+
 export const fmt = (v: number | null | undefined, d = 3): string =>
   v == null || Number.isNaN(v) ? "—" : Math.abs(v) >= 1e9 ? `${(v / 1e9).toFixed(2)}B` : Math.abs(v) >= 1e6
     ? `${(v / 1e6).toFixed(1)}M` : Math.abs(v) >= 1e4 ? `${(v / 1e3).toFixed(1)}k` : v.toFixed(d);
@@ -37,3 +39,21 @@ export const ema = (ys: (number | null)[], a: number): (number | null)[] => {
   let last = 0, n = 0;
   return ys.map((y) => (y == null ? null : ((last = a * last + (1 - a) * y), n++, last / (1 - a ** n))));
 };
+
+export type Run = ApiRun & { label: string; color: string; dash?: number[] };
+export type State = Omit<ApiState, "runs"> & { runs: Run[] };
+
+const palette = ["#a5a5a5", "#d2a8ff", "#3fb950", "#4f8ff7", "#e3b341", "#56d4bc", "#f778ba", "#f0703c"];
+const dashes = [undefined, [6, 4], [2, 3], [8, 3, 2, 3]];
+
+export function displayState(state: ApiState): State {
+  const runs = state.runs.map((r) => {
+    // FNV-1a over the entire immutable ID. Use separate bits for source chart dashes.
+    let hash = 2166136261;
+    for (const c of r.name) hash = Math.imul(hash ^ c.charCodeAt(0), 16777619);
+    hash ^= hash >>> 16;
+    const label = r.name.split("-").at(-1)!;
+    return { ...r, label, color: palette[(hash >>> 0) % palette.length]!, dash: dashes[(hash >>> 8) % dashes.length] };
+  });
+  return { ...state, runs };
+}

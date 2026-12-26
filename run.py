@@ -1,20 +1,14 @@
 """One isolated trial per run command. No model or CUDA imports in the controller."""
 
-import argparse, ast, fcntl, hashlib, json, math, os, shutil, subprocess, sys, time
+import signal, tempfile
+import argparse, ast, fcntl, json, math, os, shutil, subprocess, sys, time
 from pathlib import Path
 from budget import BATCH, BAG, COLD, DECAY_START, SECONDS
-from series import ROOT, SOURCES, append, current, digest, recipe
+from series import ROOT, SOURCES, append, current, history, add_report, complete, improves
 from progress import render
+from prep.verify import FROZEN, inputs, nonempty
 
 RATE = 0.46946296296296297
-FROZEN = (
-    "train.py",
-    "budget.py",
-    "score.py",
-    "chrysalis/__init__.py",
-    "chrysalis/data.py",
-    "chrysalis/tok.py",
-)
 
 
 def constants(path):
@@ -92,34 +86,16 @@ def require(ok, reason):
 
 
 def verify(root=ROOT):
-    for manifest in ("protocol.sha256", "fixed.sha256"):
-        subprocess.run(["sha256sum", "--quiet", "-c", manifest], cwd=root, check=True)
-    files = {str(p.relative_to(root)) for p in (root / "data/train").glob("*/*") if p.is_file()}
-    require(
-        files == {l.split(maxsplit=1)[1].strip() for l in (root / "data.sha256").read_text().splitlines()},
-        "unexpected data",
-    )
-    require(
-        len(files) == 92 and len(list((root / "data/train").glob("*/val.bin"))) == 20, "incomplete corpus"
-    )
-    best = current(root)
-    if best:
-        require(
-            best["weights"] == digest([root / best["checkpoint"] / "model.safetensors"]),
-            "checkpoint digest mismatch",
-        )
-        require(
-            best["protocol"] == digest([root / "protocol.sha256"])
-            and best["data"] == digest([root / "fixed.sha256"]),
-            "series mismatch",
-        )
-    return best
+    inputs(root)
+    for name in ("train.py", "score.py", "diagnostics.py", "budget.py", "chrysalis/model.py", "chrysalis/optim.py"):
+        nonempty(root / name)
+    return current(root)
 
 
 def prepare(root=ROOT):
     best = verify(root)
     require(best, "Run the unmodified baseline first")
-    src = root / "runs" / best["run"] / "chrysalis"
+    src = root / best["source"]
     draft = root / "candidate"
     draft.mkdir()
     for n in SOURCES:
@@ -129,33 +105,52 @@ def prepare(root=ROOT):
 
 def device():
     result = subprocess.check_output(
-        ["nvidia-smi", "--query-gpu=uuid,name,memory.used", "--format=csv,noheader,nounits"], text=True
+        ["nvidia-smi", "--query-gpu=name,memory.used", "--format=csv,noheader,nounits"], text=True
     )
-    uuid, name, mem = result.strip().split(", ")
+    name, mem = result.strip().split(", ")
     require("RTX 5090" in name and int(mem) < 1024, "need one idle RTX 5090")
-    return hashlib.sha256(uuid.encode()).hexdigest()
+    return name
+
+
+def child(out, args, timeout, **kwargs):
+    # A confirmed delete holds this directory exclusively while it waits for
+    # trial.lock. Only the controller that owns this child may stop its group.
+    fd = os.open(out, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        def check():
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("cancelled by run deletion") from None
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+        check()
+        proc = subprocess.Popen(args, cwd=out, start_new_session=True, **kwargs)
+        deadline = time.monotonic() + timeout
+        try:
+            while True:
+                try:
+                    status = proc.wait(timeout=0.25)
+                    break
+                except subprocess.TimeoutExpired:
+                    check()
+                    if time.monotonic() >= deadline:
+                        raise
+            if status:
+                raise subprocess.CalledProcessError(status, args)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+    finally:
+        os.close(fd)
 
 
 def process(out, script, timeout):
     env = {**os.environ, "OMP_NUM_THREADS": "4", "TORCHINDUCTOR_COMPILE_THREADS": "4", "PYTHONPATH": ""}
     with (out / (script + ".log")).open("w") as f:
-        proc = subprocess.Popen(
-            [sys.executable, "-B", script + ".py"],
-            cwd=out,
-            env=env,
-            stdout=f,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-        try:
-            if proc.wait(timeout=timeout):
-                raise RuntimeError(f"{script} failed, see {f.name}")
-        finally:
-            if proc.poll() is None:
-                import signal
-
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
+        child(out, [sys.executable, "-B", script + ".py"], timeout,
+              env=env, stdout=f, stderr=subprocess.STDOUT)
 
 
 def measured(out):
@@ -192,15 +187,80 @@ def measured(out):
     )
 
 
-def trial(description, root=ROOT):
+def pending(root):
+    return [r["run"] for r in history(root) if r["val_bpb"] and r["diag_state"] != "complete"]
+
+
+def check_snapshot(root, row):
+    verify(root)
+    out = root / "runs" / row["run"]
+    require(not out.is_symlink() and not (out / "final").is_symlink(), "unexpected trial link")
+    require(all((out / n).resolve() == (root / n).resolve() for n in ("kernels", "tokenizer", "data")),
+            "changed trial links")
+    require(row["source"] == f"runs/{row['run']}/chrysalis" and
+            row["checkpoint"] == f"runs/{row['run']}/final", "unexpected trial paths")
+    for n in (*FROZEN, "chrysalis/model.py", "chrysalis/optim.py", "final/model.safetensors", "final/meta.json"):
+        path = out / n
+        require(path.resolve() == path and path.is_file(), "missing or linked trial file")
+        if n != "chrysalis/__init__.py":
+            nonempty(path)
+    measured_run = measured(out)
+    require(all(measured_run[k] == int(row[k]) for k in ("steps", "tokens")), "different checkpoint")
+    return out
+
+
+def record_suite(root, row, result, elapsed, rate):
+    require(result["step"] == int(row["steps"]) and result["tokens"] == int(row["tokens"])
+            and complete(result["bench"]), "invalid diagnostics or checkpoint")
+    add_report(root, row["run"], result["bench"], elapsed, rate)
+
+
+def diagnose(name, root=ROOT):
+    require(name in pending(root), "no pending evaluation for that run")
+    row = next(r for r in history(root) if r["run"] == name)
+    out = check_snapshot(root, row)
+    require(device() == row["gpu"], "different GPU")
+    rate = float(os.environ.get("HOURLY_USD", RATE))
+    require(math.isfinite(rate) and rate > 0, "invalid rate")
+    start = time.monotonic()
+    try:
+        # Import the trial's model and scorer from its own directory.
+        with (out / "diagnostics.log").open("a") as log, (root / "diagnostics.py").open() as src, \
+                tempfile.TemporaryFile(mode="w+") as result:
+            child(out, [sys.executable, "-B", "-"], 2400, stdin=src, stdout=result, stderr=log,
+                  env={**os.environ, "OMP_NUM_THREADS":"4", "RAYON_NUM_THREADS":"3", "PYTHONPATH":""})
+            result.seek(0)
+            scored = json.loads(result.read().splitlines()[-1])
+        elapsed = time.monotonic() - start
+        check_snapshot(root, row)
+        record_suite(root, row, scored, elapsed, rate)
+    except (Exception, KeyboardInterrupt):
+        add_report(root, name, None, time.monotonic() - start, rate)
+        print(f"Incomplete diagnostics. Retry with .venv/bin/python run.py diagnose {name}", file=sys.stderr)
+        raise
+    render(root)
+    if row["status"] == "discard":
+        shutil.rmtree(out / "final")
+    print(json.dumps(scored["bench"]), flush=True)
+
+
+def trial(description, root=ROOT, lock=None):
+    waiting = pending(root)
+    if waiting:
+        raise RuntimeError(f"Finish evaluation first with .venv/bin/python run.py diagnose {waiting[0]}")
     name = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + os.urandom(3).hex()
     out = root / "runs" / name
     out.mkdir(parents=True)
+    if lock is not None:
+        lock.seek(0)
+        lock.truncate()
+        lock.write(name)
+        lock.flush()
+        fcntl.lockf(lock, fcntl.LOCK_EX, 0, 0)
     print(name, flush=True)
     began = time.monotonic()
     row = dict(run=name, status="failed", description=" ".join(description.split()), usd_h=RATE)
     try:
-        row.update(data=digest([root / "fixed.sha256"]), protocol=digest([root / "protocol.sha256"]))
         best = verify(root)
         row["gpu"] = device()
         rate = float(os.environ.get("HOURLY_USD", RATE))
@@ -219,7 +279,8 @@ def trial(description, root=ROOT):
                 and all(p.is_file() and not p.is_symlink() for p in draft.iterdir()),
                 "unexpected candidate files",
             )
-            require(recipe(draft) != best["code"], "unchanged candidate")
+            require(any((draft / n).read_bytes() != (root / best["source"] / n).read_bytes() for n in SOURCES),
+                    "unchanged candidate")
             row["parent"] = best["run"]
             draft.rename(saved)
         else:
@@ -227,7 +288,7 @@ def trial(description, root=ROOT):
             saved.mkdir()
             for n in SOURCES:
                 shutil.copyfile(src / n, saved / n)
-        row["code"] = recipe(saved)
+        row["source"] = str(saved.relative_to(root))
         for n in FROZEN:
             shutil.copyfile(root / n, out / n)
         for n in ("kernels", "tokenizer", "data"):
@@ -238,20 +299,8 @@ def trial(description, root=ROOT):
         row.update(measured(out))
         require(time.monotonic() - start >= row["seconds"], "training clock exceeds wall time")
 
-        def intact():
-            require(
-                all((out / n).resolve() == (root / n).resolve() for n in ("kernels", "tokenizer", "data")),
-                "changed inputs",
-            )
-            verify(root)
-            require(
-                recipe(saved) == row["code"]
-                and digest([out / n for n in FROZEN]) == digest([root / n for n in FROZEN]),
-                "trial files changed",
-            )
-
-        intact()
-        weights = digest([out / "final/model.safetensors"])
+        trial_paths = dict(row, checkpoint=str(out.relative_to(root) / "final"))
+        check_snapshot(root, trial_paths)
         process(out, "score", 600)
         scored = json.loads((out / "score.log").read_text().splitlines()[-1])
         value = scored["val_bpb"]
@@ -259,44 +308,45 @@ def trial(description, root=ROOT):
             scored["step"] == row["steps"] and type(value) in (float, int) and 0 < value < math.inf,
             "invalid final score",
         )
-        intact()
-        require(
-            weights == digest([out / "final/model.safetensors"]) and measured(out)["steps"] == row["steps"],
-            "checkpoint changed during scoring",
-        )
-        if not best or value < float(best["val_bpb"]):
-            row.update(checkpoint=str(out.relative_to(root) / "final"), weights=weights, status="keep")
-        else:
-            row["status"] = "discard"
-        row["val_bpb"] = value
+        check_snapshot(root, trial_paths)
+        row.update(val_bpb=value, checkpoint=trial_paths["checkpoint"], diag_state="pending",
+                   status="keep" if improves(value, best) else "discard")
     finally:
         row["wall_s"] = round(time.monotonic() - began, 3)
         row["cad"] = round(row["wall_s"] * row["usd_h"] * 1.4339 / 3600, 6)
         append(root, row)
-        if row["status"] != "keep" and (out / "final").is_dir():
+        if row["status"] == "failed" and (out / "final").is_dir():
             shutil.rmtree(out / "final")
         if (out / ".cache").is_dir():
             shutil.rmtree(out / ".cache")
         render(root)
         print(row["status"], row.get("val_bpb", ""), flush=True)
-    return row
+    diagnose(name, root)
+    return history(root)[-1]
 
 
 if __name__ == "__main__":
     os.chdir(ROOT)
     parser = argparse.ArgumentParser()
-    parser.add_argument("command", choices=["verify", "prepare", "run"])
+    parser.add_argument("command", choices=["verify", "prepare", "run", "diagnose"])
     parser.add_argument("description", nargs="?")
     args = parser.parse_args()
     if args.command == "verify":
-        print(json.dumps(verify() or {"champion": None}, indent=2))
+        if pending(ROOT):
+            print("Pending diagnostics:", *pending(ROOT), file=sys.stderr)
+        try:
+            print(json.dumps(verify() or {"champion": None}, indent=2))
+        except (FileNotFoundError, ValueError) as exc:
+            parser.exit(1, f"Verification failed: {exc}. View recorded scores with python3 series.py.\n")
     else:
         Path("logs").mkdir(exist_ok=True)
         with open("logs/trial.lock", "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if args.command == "prepare":
                 prepare()
+            elif args.command == "diagnose":
+                diagnose(args.description)
             elif args.description and args.description.strip():
-                trial(args.description)
+                trial(args.description, lock=lock)
             else:
                 parser.error("run requires a description")

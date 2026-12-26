@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { statSync } from "node:fs";
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { lstatSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { flopsRead, tokensRead, type EvalPoint, type Level, type Notice, type Pt, type Run as RunData, type Schedule,
   type Source, type State, type Status, type TrainPoint, type ValPoint } from "./types.ts";
@@ -78,7 +78,7 @@ export class Run {
   }
 
   schedule(r: Rec = this.head()): Schedule {
-    const a = { ...r.schedule, ...r.args }, c = { layers: r.schedule?.layers, ...r.config }, steps = Number(this.result?.steps || this.records.findLast(x => x.event === "done")?.step || 0), batch = a.batch_tokens ?? 0;
+    const a = { ...r.schedule, ...r.args }, c = { layers: r.schedule?.layers, ...r.config }, steps = this.result?.steps ?? this.records.findLast(x => x.event === "done")?.step ?? 0, batch = a.batch_tokens ?? 0;
     const bagEnd = this.records.find(x => x.phase === "tok")?.step ?? this.records.findLast(x => x.event === "done")?.bag_updates ?? 0, growStep = a.grow_at ? Math.floor(a.grow_at * steps) : null;
     const layers = c.layers ?? 0, g = c.attn_every ?? 4, grow = this.records.findLast((x) => x.event === "grow");
     const grownLayers = growStep == null ? layers : grow?.layers ?? a.grown_layers ?? 2 * layers - g;
@@ -119,8 +119,8 @@ export class Run {
 
   private evalRecords(): Rec[] {
     const r = this.result;
-    return r?.val_bpb ? [{step: Number(r.steps), tokens: Number(r.tokens),
-      bench: {"Validation bits per byte": Number(r.val_bpb)}}] : [];
+    return r?.state === "done" ? [{step: Number(r.steps), tokens: Number(r.tokens),
+      bench: r.bench, diag_state: r.diag_state}] : [];
   }
 
   evaluating(now = Date.now() / 1000): { step: number; started: number } | null {
@@ -129,8 +129,8 @@ export class Run {
   }
 
   evals(tr = this.train()): EvalPoint[] {
-    const when = (step: number) => tr.findLast((p) => p.step < step)?.t ?? null;
-    return this.evalRecords().map((r) => ({ step: r.step, tokens: r.tokens, t: when(r.step), bench: r.bench }));
+    const when = (step: number) => tr.findLast((p) => p.step < step)?.t ?? this.result?.finished ?? null;
+    return this.evalRecords().map((r) => ({ step: r.step, tokens: r.tokens, t: when(r.step), bench: r.bench, diagnostics: r.diag_state }));
   }
 
   notices(title = this.title(), now = Date.now() / 1000): Notice[] {
@@ -169,7 +169,9 @@ export class Run {
       k = j + 13;
     }
     for (const e of evals)
-      add(tr.at(-1)?.t ?? null, "note", "Final validation BPB " + e.bench["Validation bits per byte"] + " · " + this.result?.status);
+      add(tr.at(-1)?.t ?? this.result?.finished ?? null, "note", "Final validation BPB " + e.bench["Validation bits per byte"] + " · " + this.result?.status);
+    if (this.result?.state === "done" && this.result.diag_state !== "complete")
+      add(tr.at(-1)?.t ?? null, "warn", "Benchmark diagnostics " + this.result.diag_state);
     if (this.result?.status === "failed") add(tr.at(-1)?.t ?? null, "alert", "Trial failed");
     const manual = join(this.dir, "notices.jsonl");
     if (existsSync(manual))
@@ -192,7 +194,7 @@ export class Run {
       return Object.fromEntries(Object.entries(m).map(([k, v]) => [k, s ? v / s : 0]));
     };
     const stable = norm(parse(a.mix)), decayRaw = parse(a.decay_mix), decay = norm(Object.keys(decayRaw).length ? decayRaw : parse(a.mix));
-    const step = tr.length ? tr.at(-1)!.step + 1 : 0;
+    const step = this.result?.steps ?? (tr.length ? tr.at(-1)!.step + 1 : 0);
     let stableTok = 0, decayTok = 0;
     const ss = this.sessions();
     ss.forEach(({ r }, k) => {
@@ -210,29 +212,30 @@ export class Run {
   }
 
   data(price: number, now = Date.now() / 1000): RunData {
+    const dir = lstatSync(this.dir, { bigint: true, throwIfNoEntry: false });
     const h = this.head(), tr = this.train(), va = this.val(tr), sch = this.schedule();
-    const done = Boolean(this.result?.val_bpb);
-    const last = Math.max(0, ...this.records.map((_, i) => this.t(i) ?? 0));
-    const running = !this.result && now - last < 600;
-    const status: Status = done ? "done" : running ? "running" : "stopped";
+    const started = this.result?.started ?? this.t(0);
+    const last = this.result ? this.result.finished : this.t(this.records.length - 1) ?? now;
+    const status: Status = this.result?.state ?? "running";
+    const running = status === "running";
     const tokS = median(tr.slice(-12).filter((p) => p.step > 0 && p.tokS).map((p) => p.tokS!));
-    const tokens = tr.at(-1)?.tokens ?? 0, steps = sch.steps;
+    const tokens = this.result?.tokens ?? tr.at(-1)?.tokens ?? 0, steps = sch.steps;
     const flopRate = median(tr.slice(-60).filter((p) => p.step > 0 && p.tokS)
       .map((p) => (flopsRead(sch, p.step, p.step + 1) * p.tokS!) / tokensRead(sch, p.step, p.step + 1)));
-    const step = tr.length ? tr.at(-1)!.step + 1 : 0;
+    const step = this.result?.steps ?? (tr.length ? tr.at(-1)!.step + 1 : 0);
     let busy = 0;
     for (let k = 1; k < tr.length; k++) {
       const a = tr[k - 1]!.t, b = tr[k]!.t;
       if (a != null && b != null && b - a < 3600) busy += Math.max(0, b - a);
     }
-    if (this.result) busy = Number(this.result.wall_s);
+    if (this.result) busy = this.result.seconds;
     const bagEnd = this.at(sch.bagEnd, tr, sch);
     if (bagEnd.t == null && running && flopRate) bagEnd.t = last + flopsRead(sch, step, sch.bagEnd) / flopRate;
     return {
-      name: this.name, title: this.title(), status, step, steps,
-      tokens, target: this.at(steps, tr, sch).tokens!, tokS,
+      name: this.name, title: this.title(), status, deletionKey: dir?.isDirectory() ? [dir.dev, dir.ino, dir.birthtimeNs].join("-") : this.result?.recordKey, step, steps,
+      tokens, target: this.result?.tokens ?? this.at(steps, tr, sch).tokens!, tokS,
       eta: running ? Math.max(0,h.budget_seconds - (this.records.at(-1)?.elapsed ?? 0)) : null,
-      started: this.t(0), last, gpuHours: busy / 3600, cost: (busy / 3600) * price,
+      started, last, gpuHours: busy / 3600, cost: (busy / 3600) * price,
       params: this.size().params ?? null, active: h.active_non_embed ?? null, schedule: sch,
       bagPhase: sch.bagEnd > 0 ? { from: this.at(0, tr, sch), to: bagEnd } : null,
       train: tr, val: va, evals: this.evals(tr), evaluating: this.evaluating(now), sources: this.sources(tr, va),
@@ -246,39 +249,30 @@ export class Board {
 
   constructor(readonly root: string, readonly price: number, readonly telemetry: Telemetry) {}
 
-  scan() {
-    for (const name of readdirSync(this.root).sort()) {
-      if (!existsSync(join(this.root, name, "log.jsonl"))) continue;
-      if (!this.runs.has(name)) this.runs.set(name, new Run(this.root, name));
-      try { this.runs.get(name)!.refresh(); } catch { }
-    }
-    for (const name of this.runs.keys()) if (!existsSync(join(this.root, name, "log.jsonl"))) this.runs.delete(name);
-  }
-
-  private version = "";
-  private ledger: Rec[] = [];
-
   state(): State & { history: Rec[], champion: string | null } {
     const cwd = join(this.root, "..");
-    const file = statSync(join(cwd,"results.tsv"));
-    const version = file.size + "/" + file.mtimeMs;
-    if (version !== this.version) {
-      this.ledger = JSON.parse(execFileSync("python3",["-B","series.py"],{cwd, encoding:"utf8"}));
-      this.version = version;
-    }
-    this.scan();
-    const byId = new Map(this.ledger.map(r => [r.run,r]));
-    for (const run of this.runs.values()) run.result = byId.get(run.name);
+    const ledger = JSON.parse(execFileSync("python3", ["-B","series.py"], {cwd, encoding:"utf8", maxBuffer: 16*1024*1024}));
+    this.runs.clear();
+    const add = (name: string, row?: Rec) => {
+      const run = new Run(this.root, name);
+      run.result = row;
+      if (lstatSync(run.dir, {throwIfNoEntry: false})?.isDirectory()) {
+        try { run.refresh(); } catch { /* Ledger results survive missing traces. */ }
+      } else if (!row) return;
+      this.runs.set(name, run);
+    };
+    for (const row of ledger.rows) add(row.run, row);
+    if (ledger.live && !this.runs.has(ledger.live)) add(ledger.live);
     const now = Date.now() / 1000;
     const active = (r: RunData) => (r.status === "running" ? 0 : 1);
-    const runs = [...this.runs.values()].filter((r) => r.records.length).map((r) => r.data(this.price, now))
+    const runs = [...this.runs.values()]
+      .map(r => r.data(this.price, now))
       .sort((a, b) => active(a) - active(b) || (b.started ?? 0) - (a.started ?? 0));
     const t0 = Math.min(now - 3600, ...runs.map((r) => r.started ?? now));
     const tel = this.telemetry.samples.filter((s) => s.time >= t0 - 60);
     const stride = Math.max(1, Math.floor(tel.length / 1500));
     return {
-      champion: this.ledger.findLast(r => r.status === "keep")?.run ?? null,
-      history: this.ledger.flatMap((r,i) => r.val_bpb ? [{experiment:i+1,bpb:Number(r.val_bpb)}] : []),
+      champion: ledger.champion, history: ledger.history,
       now, gpu: this.telemetry.gpu, price: this.price, runs,
       notices: runs.flatMap((r) => this.runs.get(r.name)!.notices(r.title, now)).sort((a, b) => b.time - a.time).slice(0, 100),
       telemetry: tel.filter((_, i) => i % stride === 0).slice(-1500),

@@ -1,14 +1,14 @@
-import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { useLayoutEffect, useMemo, useRef } from "react";
 import uPlot from "uplot";
 import "uplot/dist/uPlot.min.css";
-import { short, val } from "./format.ts";
+import { type Run, short, val } from "./format.ts";
 
 export type Series = {
   label: string; x: number[]; y: (number | null)[]; color: string;
   dash?: number[]; width?: number; faint?: boolean; points?: boolean;
-  row?: string; col?: number;
+  run?: Run; row?: string;
 };
-export type Col = { label: string; color: string; dash?: number[] };
+export type Col = Run;
 export type Ref = { label: string; y: number };
 export type Band = { from: number; to: number; label: string; color: string };
 
@@ -33,7 +33,7 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
   const zoomed = useRef(false);
   const live = series.filter((s) => s.x.length && s.y.some((v) => v != null));
   const mains = live.map((s, i) => ({ s, i })).filter(({ s }) => !s.faint);
-  const side = mains.length > 3, ends = !side;
+  const side = !!cols || mains.length > 3, ends = !side;
   const data = useMemo(() => {
     if (!live.length) return null;
     const parts = live.map((s) => [s.x, log ? s.y.map((v) => (v != null && v > 0 ? v : null)) : s.y] as uPlot.AlignedData);
@@ -41,15 +41,16 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
     return uPlot.join(parts);
   }, [series, log, xMax]);
   const lane = bands.length ? LANE : 0;
-  const shape = JSON.stringify([live.map((s) => [s.label, s.color, s.dash, s.faint, s.points, s.width]), log, theme, refs, xName,
+  const shape = JSON.stringify([cols?.map((r) => r.name), live.map((s) => [s.run?.name, s.label, s.color, s.dash, s.faint, s.points, s.width]), log, theme, refs, xName,
     xLabel, yLabel, tail, zero, xMax != null, lane]);
-  const sig = live.map((s) => `${s.x.length},${s.x.at(-1)},${s.y.at(-1)}`).join("|") + `|${xMax}|${JSON.stringify(bands)}`;
   const bandsNow = useRef(bands);
   bandsNow.current = bands;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = box.current;
     if (!el || !data) return;
+    zoomed.current = false;
+    if (xread.current) xread.current.textContent = "";
     const dpr = devicePixelRatio, grid = cssVar("--border"), muted = cssVar("--muted"), faint = cssVar("--faint");
     const font = "10.5px ui-monospace, Menlo, monospace";
     const axis = { stroke: muted, font, grid: { stroke: grid, width: 1 }, ticks: { stroke: grid, width: 1, size: 3 },
@@ -157,25 +158,28 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
     return () => { ro.disconnect(); u.destroy(); plot.current = null; };
   }, [shape]);
 
-  useLayoutEffect(() => { if (plot.current && data) plot.current.setData(data, !zoomed.current); }, [sig]);
+  useLayoutEffect(() => {
+    const u = plot.current;
+    if (u && data && u.data !== data) u.setData(data, !zoomed.current);
+  }, [data]);
 
   const [group, name] = title.includes(" / ") ? title.split(" / ") : ["", title];
-  const highlight = (row: string | null) => {
+  const highlight = (match?: (s: Series) => boolean) => {
     const u = plot.current;
     if (!u) return;
-    live.forEach((s, k) => { u.series[k + 1]!.alpha = row == null || s.row === row ? 1 : 0.15; });
+    live.forEach((s, k) => { u.series[k + 1]!.alpha = !match || match(s) ? 1 : 0.15; });
     u.redraw(false, false);
   };
   const rows = [...new Set(mains.map(({ s }) => s.row ?? s.label))];
-  const at = new Map(mains.map(({ s, i }) => [`${s.row}|${s.col}`, { s, i }]));
-  const table = cols && side && (
-    <table className="ltable">
+  const at = new Map(mains.map(({ s, i }) => [`${s.row}|${s.run?.name}`, { s, i }]));
+  const table = cols && (
+    <table className="ltable" style={{ minWidth: 120 * cols.length }}>
       <thead>
         <tr>
           <th />
-          {cols.map((c, j) => (
-            <th key={j} title={c.label}>
-              <span className="ldot" style={{ background: c.color }} />
+          {cols.map((c) => (
+            <th key={c.name} title={c.title} onMouseEnter={() => highlight((s) => s.run === c)} onMouseLeave={() => highlight()}>
+              <span className="ldot" style={{ background: c.color }} />{c.label}
               <svg width="16" height="6"><line x1="0" y1="3" x2="16" y2="3" stroke="currentColor" strokeWidth="1.5"
                 strokeDasharray={c.dash?.join(" ")} /></svg>
             </th>
@@ -184,13 +188,13 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
       </thead>
       <tbody>
         {rows.map((row) => (
-          <tr key={row} onMouseEnter={() => highlight(row)} onMouseLeave={() => highlight(null)}>
+          <tr key={row} onMouseEnter={() => highlight((s) => s.row === row)} onMouseLeave={() => highlight()}>
             <td className="lrow" title={row}>
               <span className="ldot" style={{ background: mains.find(({ s }) => s.row === row)?.s.color }} />{row}
             </td>
-            {cols.map((_, j) => {
-              const c = at.get(`${row}|${j}`);
-              return c ? <td key={j} className="lval" data-i={c.i} /> : <td key={j} className="lval">—</td>;
+            {cols.map((run) => {
+              const c = at.get(`${row}|${run.name}`);
+              return c ? <td key={run.name} className="lval" data-i={c.i} /> : <td key={run.name} className="lval">—</td>;
             })}
           </tr>
         ))}
@@ -201,9 +205,10 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
     const j = lastIdx(s.y), k = lastIdx(s.y, j);
     const d = delta && j >= 0 && k >= 0 ? s.y[j]! - s.y[k]! : null;
     return (
-      <span key={s.label} className="lentry" title={s.label}>
+      <span key={s.run?.name ?? s.label} className="lentry" title={s.run?.title ?? s.label}
+        onMouseEnter={() => highlight((other) => s.run ? other.run === s.run : other === s)} onMouseLeave={() => highlight()}>
         <span className="ldot" style={{ background: s.color }} />
-        {(side || mains.length > 1) && <span className="lname">{s.label}</span>}
+        <span className="lname">{s.label}</span>
         <span className="lval" data-i={i} />
         {d != null && <span className="ldelta">{d >= 0 ? "▲" : "▼"}{val(Math.abs(d))}</span>}
       </span>
@@ -217,7 +222,7 @@ export function Chart({ title, sub, hint, series, xName, xLabel, yLabel, xFmt = 
         {!side && <div className="clegend" ref={legend}>{entries}</div>}
       </div>
       {live.length ? (
-        <div className={side ? (table ? "cbody side wide" : "cbody side") : "cbody"}>
+        <div className={side ? (cols && cols.length > 1 ? "cbody side wide" : "cbody side") : "cbody"}>
           <div className="plot"><div ref={box} /><span className="xread" ref={xread} /></div>
           {side && <div className="lside" ref={legend}>{table || entries}</div>}
         </div>

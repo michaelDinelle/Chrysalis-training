@@ -1,27 +1,31 @@
 """The ledger is the only durable experiment index. No GPU imports."""
 
 import csv
-import hashlib
+import fcntl
+import re
+from datetime import datetime, timezone
 import json
 import math
 import os
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-FIELDS = "run parent status val_bpb steps tokens seconds wall_s positions_s flops usd_h cad gpu data protocol code checkpoint weights description".split()
+COLUMNS = {
+    "core": "CORE", "core_answer_loss": "CORE answer loss", "mmlu_accuracy": "MMLU",
+    "mmlu_bpb": "MMLU bits per byte", "gsm8k_bpb": "GSM8K bits per byte",
+    "math_bpb": "MATH bits per byte", "humaneval_bpb": "HumanEval bits per byte",
+}
+METRICS = tuple(COLUMNS.values())
+FIELDS = ["run", "parent", "status", "val_bpb", *COLUMNS,
+          "diag_state", "steps", "tokens", "seconds", "wall_s", "diag_s", "positions_s",
+          "flops", "usd_h", "cad", "diag_cad", "gpu", "source", "checkpoint", "description"]
 SOURCES = ("model.py", "optim.py")
+PRIMARY = "Validation bits per byte"
 
 
-def digest(paths):
-    h = hashlib.sha256()
-    for p in paths:
-        with p.open("rb") as f:
-            h.update(hashlib.file_digest(f, "sha256").digest())
-    return h.hexdigest()
-
-
-def recipe(path):
-    return digest([path / n for n in SOURCES])
+def improves(value, best):
+    return best is None or value < float(best["val_bpb"])
 
 
 def history(root=ROOT):
@@ -36,73 +40,157 @@ def history(root=ROOT):
     best = None
     seen = set()
     for r in rows:
-        if (
-            None in r
-            or None in r.values()
-            or r["run"] in seen
-            or not r["run"]
-            or Path(r["run"]).name != r["run"]
-        ):
+        name = r["run"]
+        if (None in r or None in r.values() or name in seen
+                or not re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{6}", name)):
             raise ValueError("malformed attempt")
-        seen.add(r["run"])
-        if r["status"] not in ("keep", "discard"):
-            if r["status"] != "failed" or r["val_bpb"] or r["checkpoint"]:
-                raise ValueError("invalid failed attempt")
+        seen.add(name)
+        if r["source"] and r["source"] != f"runs/{name}/chrysalis":
+            raise ValueError("invalid source path")
+        if r["checkpoint"] and r["checkpoint"] != f"runs/{name}/final":
+            raise ValueError("invalid checkpoint path")
+        if r["parent"] and (not best or r["parent"] != best["run"]):
+            raise ValueError("invalid parent")
+        if r["status"] == "failed":
+            if r["val_bpb"] or r["checkpoint"] or any(r[k] for k in COLUMNS):
+                raise ValueError("failed attempt has scores")
             continue
-        if not best and r["parent"] or (r["status"] == "keep") != bool(r["checkpoint"] and r["weights"]):
-            raise ValueError("invalid lineage or checkpoint")
         val = float(r["val_bpb"])
-        if not math.isfinite(val) or val <= 0:
-            raise ValueError("invalid BPB")
-        if best and (r["parent"] != best["run"] or any(r[k] != best[k] for k in ("data", "gpu", "protocol"))):
-            raise ValueError("mixed experiment series")
-        win = best is None or val < float(best["val_bpb"])
-        if win != (r["status"] == "keep"):
-            raise ValueError("invalid decision")
-        if win:
+        if not math.isfinite(val) or val <= 0 or r["status"] not in ("keep", "discard"):
+            raise ValueError("invalid result")
+        # A blank parent can mean the original comparison was removed.
+        # A discard never acquires a checkpoint or becomes a winner retroactively.
+        if r["status"] == "keep":
+            if not improves(val, best) or not r["checkpoint"]:
+                raise ValueError("invalid winner")
             best = r
+        elif r["parent"] and improves(val, best):
+            raise ValueError("invalid discard")
+        if r["diag_state"] not in ("pending", "incomplete", "complete"):
+            raise ValueError("invalid evaluation state")
+        if r["diag_state"] == "complete" and not complete(diagnostics(r)):
+            raise ValueError("incomplete measurements")
     return rows
 
 
+def winner(rows):
+    return next((r for r in reversed(rows) if r["status"] == "keep"), None)
+
+
 def champion(root=ROOT):
-    return next((r for r in reversed(history(root)) if r["status"] == "keep"), None)
+    return winner(history(root))
 
 
 def current(root=ROOT):
     best = champion(root)
     if not best:
         return None
-    path = root / "runs" / best["run"]
-    if (
-        best["checkpoint"] != str(Path("runs") / best["run"] / "final")
-        or recipe(path / "chrysalis") != best["code"]
-    ):
-        raise ValueError("accepted recipe mismatch")
-    final = path / "final"
-    meta = json.loads((final / "meta.json").read_text())
-    if (
-        meta["step"] != int(best["steps"])
-        or meta["tokens_seen"] != int(best["tokens"])
-        or not (final / "model.safetensors").is_file()
-    ):
+    out = root / "runs" / best["run"]
+    if out.resolve() != out or not best["source"]:
+        raise ValueError("unsafe or missing champion source")
+    for path in [*(out / "chrysalis" / n for n in SOURCES), out / "final/model.safetensors",
+                 out / "final/meta.json"]:
+        if path.resolve() != path or not path.is_file() or not path.stat().st_size:
+            raise FileNotFoundError(str(path))
+    meta = json.loads((out / "final/meta.json").read_text())
+    if meta["step"] != int(best["steps"]) or meta["tokens_seen"] != int(best["tokens"]):
         raise ValueError("accepted checkpoint mismatch")
     return best
 
 
-def append(root, row):
-    with (root / "results.tsv").open("a") as f:
-        writer = csv.DictWriter(
-            f, FIELDS, delimiter="\t", lineterminator="\n", quoting=csv.QUOTE_NONE, quotechar=None
-        )
-        if not f.tell():
+def complete(bench):
+    return (isinstance(bench, dict) and set(bench) == set(METRICS)
+            and all(type(v) in (float, int) and math.isfinite(v) for v in bench.values()))
+
+
+def diagnostics(row):
+    return {label: float(row[field]) for field, label in COLUMNS.items() if row[field] != ""}
+
+
+def write_rows(root, rows):
+    # Call only under the trial lock. Readers see either the old or the new ledger.
+    path = root / "results.tsv"
+    with tempfile.NamedTemporaryFile(dir=root, mode="w", delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            writer = csv.DictWriter(f, FIELDS, delimiter="\t", lineterminator="\n",
+                                    quoting=csv.QUOTE_NONE, quotechar=None)
             writer.writeheader()
-        writer.writerow(row)
-        f.flush()
-        os.fsync(f.fileno())
+            writer.writerows(rows)
+            f.flush()
+            os.fsync(f.fileno())
+            if path.exists():
+                tmp.chmod(path.stat().st_mode & 0o777)
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def append(root, row):
+    rows = history(root)
+    if any(r["run"] == row["run"] for r in rows):
+        raise ValueError("duplicate attempt")
+    write_rows(root, [*rows, row])
+
+
+def add_report(root, name, bench, elapsed, rate):
+    rows = history(root)
+    row = next(r for r in rows if r["run"] == name)
+    if not row["val_bpb"] or row["diag_state"] == "complete":
+        raise ValueError("no missing diagnostics for this attempt")
+    if bench is not None and not complete(bench):
+        raise ValueError("invalid diagnostic set")
+    row.update(diag_state="complete" if bench else "incomplete",
+               diag_s=round(float(row.get("diag_s") or 0) + elapsed, 3),
+               diag_cad=round(float(row.get("diag_cad") or 0) + elapsed * rate * 1.4339 / 3600, 6),
+               **{field: bench[label] if bench else "" for field,label in COLUMNS.items()})
+    if bench and row["status"] == "discard":
+        row["checkpoint"] = ""
+    write_rows(root, rows)
+
+
+def snapshot(root=ROOT):
+    """One projection of the ledger for every results consumer. No filesystem discovery."""
+    rows = history(root)
+    best = winner(rows)
+    visible, points = [], []
+    for number, row in enumerate(rows, 1):
+        bench = {}
+        if row["val_bpb"]:
+            bench = {**diagnostics(row), PRIMARY: float(row["val_bpb"])}
+            points.append(dict(experiment=number, bpb=bench[PRIMARY]))
+        started = datetime.strptime(row["run"][:16], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+        visible.append(dict(run=row["run"], experiment=number, status=row["status"],
+                            state="done" if bench else "stopped", bench=bench,
+                            diag_state=row["diag_state"], started=started.timestamp(),
+                            finished=started.timestamp() + float(row["wall_s"] or 0),
+                            steps=int(row["steps"] or 0), tokens=int(row["tokens"] or 0),
+                            seconds=float(row["wall_s"] or 0) + float(row["diag_s"] or 0),
+                            recordKey="record-" + str((root / "results.tsv").stat().st_ino)))
+    return dict(champion=best["run"] if best else None, rows=visible, history=points, attempts=len(rows))
+
+
+def live_run(root=ROOT):
+    # A controller holds a POSIX record lock only during this trial. Even after
+    # an abrupt exit a stale directory or lock file cannot create a live run.
+    try:
+        with (root / "logs/trial.lock").open() as f:
+            try:
+                fcntl.lockf(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                name = f.read().strip()
+                if re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{6}", name):
+                    return name
+    except FileNotFoundError:
+        pass
+    return None
 
 
 def checkpoints(root=ROOT):
-    best = current(root)
+    try:
+        best = current(root)
+    except FileNotFoundError:
+        return {}
     if not best:
         return {}
     path = root / best["checkpoint"]
@@ -117,10 +205,10 @@ def checkpoints(root=ROOT):
             title="Chrysalis · champion",
             step=int(best["steps"]),
             tokens=int(best["tokens"]),
-            core=None,
+            core=diagnostics(best).get("CORE"),
         )
     }
 
 
 if __name__ == "__main__":
-    print(json.dumps(history()))
+    print(json.dumps(dict(snapshot(), live=live_run())))

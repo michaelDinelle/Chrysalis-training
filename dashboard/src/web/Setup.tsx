@@ -58,7 +58,7 @@ export function Setup({ runs }: { runs: Run[] }) {
       <h2 className="section">setup <span className="muted">what is being trained, and how</span></h2>
       {runs.map((r) => (
         <section className="card" key={r.name}>
-          {runs.length > 1 && <h3>{r.title}</h3>}
+          <h3>{r.title}</h3>
           <dl className="setup">
             {describe(r).map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}
           </dl>

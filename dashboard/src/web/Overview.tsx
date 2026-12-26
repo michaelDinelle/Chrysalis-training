@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { Run, State } from "../types.ts";
+import type { Run, State } from "./format.ts";
 import { Chart, type Ref } from "./Chart.tsx";
 import { bands, Controls, evalSeries, Grid, hardware, training, type View, xFmt, xLabel } from "./Charts.tsx";
 import { Composition } from "./Composition.tsx";
@@ -37,20 +37,20 @@ const BENCH: Record<string, { sub: string; hint: string; y: string; core?: boole
     hint: "loss on held-out rows from every training source, per byte; the mean over sources" },
 };
 
-export function Overview({ state, colors, view, setView, theme }: {
-  state: State; colors: string[]; view: View; setView: (v: View) => void; theme: string;
+export function Overview({ state, view, setView, theme }: {
+  state: State; view: View; setView: (v: View) => void; theme: string;
 }) {
   return (
     <>
       <Notices state={state} />
-      {state.runs.map((r, i) => <RunCard key={r.name} r={r} color={state.runs.length > 1 ? colors[i]! : null} now={state.now} />)}
-      <Benchmarks state={state} colors={colors} view={view} theme={theme} />
+      {state.runs.map((r) => <RunCard key={r.name} r={r} champion={state.champion === r.name} now={state.now} />)}
+      <Benchmarks state={state} view={view} theme={theme} />
       <h2 className="section">training</h2>
-      <Controls view={view} setView={setView} runs={state.runs} colors={colors} />
-      <Grid list={training(state, colors, view)} state={state} colors={colors} view={view} theme={theme} />
+      <Controls view={view} setView={setView} runs={state.runs} />
+      <Grid list={training(state, view)} state={state} view={view} theme={theme} />
       <h2 className="section">throughput and hardware</h2>
-      <Grid list={hardware(state, colors, view)} state={state} colors={colors} view={view} theme={theme} />
-      <Composition runs={state.runs} colors={colors} />
+      <Grid list={hardware(state, view)} state={state} view={view} theme={theme} />
+      <Composition runs={state.runs} />
       <Setup runs={state.runs} />
     </>
   );
@@ -65,7 +65,7 @@ function Notices({ state }: { state: State }) {
       {list.map((n, i) => (
         <div className="notice" key={i}>
           <span className="ago">{ago(n.time, state.now)}</span>
-          <span className={`lvl-${n.level}`}>{state.runs.length > 1 && <span className="muted">{n.run} · </span>}{n.text}</span>
+          <span className={`lvl-${n.level}`}><span className="muted">{n.run} · </span>{n.text}</span>
         </div>
       ))}
       {!state.notices.length && <div className="ago">none</div>}
@@ -76,18 +76,38 @@ function Notices({ state }: { state: State }) {
   );
 }
 
-function RunCard({ r, color, now }: { r: Run; color: string | null; now: number }) {
+function RunCard({ r, now, champion }: { r: Run; champion: boolean; now: number }) {
   const v = r.val.at(-1)?.mean ?? null, prev = r.val.at(-2), v0 = prev?.mean ?? null;
   const e = r.evals.at(-1), core = e?.bench.CORE ?? null, core0 = r.evals.at(-2)?.bench.CORE ?? null;
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const remove = async () => {
+    if (!window.confirm("Permanently delete run " + r.name + "?\n\n" +
+      "This stops its training or evaluation and removes its logs, source snapshot, weights and scores from this rental. " +
+      "Shared inputs and other runs stay.\n\n" +
+      (champion ? "This is the current champion. " : "") +
+      "If champion, the previous surviving winner takes its place, or there will be no champion. This cannot be undone.")) return;
+    setBusy(true);
+    setError("");
+    try {
+      const res = await fetch("/api/runs/" + encodeURIComponent(r.name),
+        { method: "DELETE", headers: { "X-Confirm-Run": r.name, "If-Match": '"' + r.deletionKey + '"' } });
+      if (res.status !== 204) throw new Error((await res.text()) || "Deletion failed.");
+      window.location.reload();
+    } catch (e) {
+      setError(String(e));
+      setBusy(false);
+    }
+  };
   const running = r.status === "running";
   const elapsed = r.started ? (running ? now : r.last) - r.started : null;
   return (
     <section className="card run">
       <div className="runhead">
         <span className="runname">
-          <span className={`dot ${r.status}`} title={r.status} />{color && <span className="swatch" style={{ background: color }} />}{r.title}
+          <span className="swatch" style={{ background: r.color }} />{r.title}
         </span>
-        <span className={`status ${r.status}`}>{r.status}</span>
+        <span className={`status ${r.status}`}>{r.status}{champion && " · champion"}</span>
         <span className="big">step {int(r.step)}<span className="muted"> / {int(r.steps)}</span></span>
         <span className="num">{dur(elapsed)}</span>
         <span className="muted">
@@ -95,7 +115,16 @@ function RunCard({ r, color, now }: { r: Run; color: string | null; now: number 
           {running && r.step < r.schedule.bagEnd && ` · bag phase until step ${int(r.schedule.bagEnd)}`}
           {running && r.eta ? ` · training ends ~${local(now + r.eta)}` : r.status === "done" ? ` · finished ${local(r.last)}` : ""}
         </span>
+        <button className="trash" disabled={busy} onClick={remove}
+          aria-label={"Delete run " + r.name} title={"Delete run " + r.name}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+            strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7" />
+          </svg>
+        </button>
       </div>
+      {busy && <div role="status" className="muted">Deleting {r.name}… Waiting for the current operation to finish safely.</div>}
+      {error && <div role="alert" className="lvl-alert">{error}</div>}
       <div className="tiles">
         <Tile label={prev ? `val loss · Δ vs step ${int(prev.step)}` : "val loss"} value={fmt(v, 4)}
           d={v != null && v0 != null ? v - v0 : null} />
@@ -118,29 +147,29 @@ function Tile({ label, value, d }: { label: string; value: string; d?: number | 
   );
 }
 
-const unscored = (evals: State["runs"][number]["evals"], key: string) => {
-  const steps = evals.filter((e) => e.bench[key] == null && Object.values(e.bench).some((v) => v != null)).map((e) => int(e.step));
-  return steps.length ? ` · no score at step ${steps.join(", ")}` : "";
+const unscored = (r: Run, key: string) => {
+  const steps = r.evals.filter((e) => e.bench[key] == null && Object.values(e.bench).some((v) => v != null)).map((e) => int(e.step));
+  return steps.length ? ` · ${r.label} no score at step ${steps.join(", ")}` : "";
 };
 
-function Benchmarks({ state, colors, view, theme }: { state: State; colors: string[]; view: View; theme: string }) {
+function Benchmarks({ state, view, theme }: { state: State; view: View; theme: string }) {
   const evals = state.runs.flatMap((r) => r.evals);
   const keys = [...new Set(evals.flatMap((e) => Object.keys(e.bench)))].filter((k) => k in BENCH);
   const cores = evals.map((e) => e.bench.CORE).filter((x): x is number => x != null);
   const now = Math.max(...state.runs.map((r) => (view.x === "tokens" ? r.tokens : view.x === "step" ? r.step
     : r.started ? (r.last - r.started) / 3600 : 0)));
-  const live = state.runs.map((r) => r.evaluating).find((e) => e != null);
+  const live = state.runs.filter((r) => r.evaluating);
   return (
     <>
-      <h2 className="section">benchmarks{live && (
-        <span className="muted">scoring step {int(live.step)} now · {dur(state.now - live.started)} so far</span>
-      )}</h2>
+      <h2 className="section">benchmarks{live.map((r) => (
+        <span key={r.name} className="muted">{r.label} scoring step {int(r.evaluating!.step)} now · {dur(state.now - r.evaluating!.started)} so far</span>
+      ))}</h2>
       {keys.length ? (
         <div className="grid">
           {keys.map((k) => (
-            <Chart key={k} title={k} sub={(BENCH[k]?.sub ?? "") + unscored(evals, k)} hint={BENCH[k]?.hint}
-              series={evalSeries(state.runs, colors, k, view.x)} xName={view.x} xLabel={xLabel(view.x)} yLabel={BENCH[k]?.y ?? k}
-              xFmt={xFmt(view.x)} bands={bands(state, colors, view.x)} theme={theme} delta xMax={now} zero={BENCH[k]?.core}
+            <Chart key={k} title={k} sub={(BENCH[k]?.sub ?? "") + state.runs.map((r) => unscored(r, k)).join("")} hint={BENCH[k]?.hint}
+              series={evalSeries(state.runs, k, view.x)} xName={view.x} xLabel={xLabel(view.x)} yLabel={BENCH[k]?.y ?? k}
+              xFmt={xFmt(view.x)} bands={bands(state, view.x)} theme={theme} delta xMax={now} zero={BENCH[k]?.core}
               refs={BENCH[k]?.core ? refsFor(cores.length ? Math.max(...cores) : null) : []} />
           ))}
         </div>

@@ -1,29 +1,15 @@
-"""Source extraction and fixed evaluation overlap filter from 24d3f5d4."""
-
-import argparse
+"""Seed-0 source selections and evaluation overlap filter for the frozen 20-pool corpus."""
 import ast
-import io
-import itertools
+import hashlib
 import json
-import os
-import random
 import re
-import time
+import tempfile
 import urllib.request
 import zipfile
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import numpy as np
-import pyarrow.parquet as pq
-import zstandard
-
-DATA = os.environ.get("CHRYSALIS_DATA", "/root/data")
-VOCAB = 65536  # ids fit in uint16
-SPECIALS = ["<|bos|>", "<|eos|>", "<|pad|>"] + [f"<|reserved_{i}|>" for i in range(13)]
-# Llama-3-style pre-tokenizer split, except digits are split one at a time (as Qwen/DeepSeek do) for arithmetic.
-SPLIT = r"""(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"""
-SHARD = 2**27  # tokens per shard file (256 MiB)
 
 
 def finephrase_text(row):
@@ -33,40 +19,6 @@ def finephrase_text(row):
         if r.get("finish_reason") == "stop" and len(text) > 200:  # drops failed rollouts ("No answer")
             return text
     return None
-
-
-# Essential-Web v1.0 document types that are rarely worth learning from (labels from its eai_taxonomy).
-EW_SKIP_TYPES = {
-    1,
-    5,
-    6,
-    11,
-    17,
-    19,
-    20,
-    21,
-    22,
-    24,
-}  # about-org, comments, listings, legal, product, spam, data, support, truncated, reviews
-
-
-def ew_hq(row):
-    """Our own high-quality tier from Essential-Web's per-document labels: clean extraction, some reasoning, not
-    technically flawed, informative document type. Keeps ~15% of documents (measured on CC-MAIN-2024-38)."""
-    t = row["eai_taxonomy"] or {}
-
-    def c(k):  # a missing label counts as failing the filter
-        code = ((t.get(k) or {}).get("primary") or {}).get("code")
-        return int(code) if code is not None else -99
-
-    ok = (
-        c("extraction_artifacts") == 0
-        and c("missing_content") == 0
-        and c("reasoning_depth") in (2, 3, 4)
-        and c("technical_correctness") not in (1, 2)
-        and c("document_type_v2") not in EW_SKIP_TYPES
-    )
-    return row["text"] if ok else None
 
 
 def qa(question, answer):
@@ -85,167 +37,108 @@ def nemo_post(row):
     return qa(user, reply.split("</think>")[-1])
 
 
-# name: (repo, file prefix, file suffix, columns to read, row -> text)
+# Immutable Hugging Face revisions. Paths below are exactly the consumed
+# prefix of each sorted, seed-0 shuffled listing. First path is validation.
+REVISIONS = {
+    "HuggingFaceFW/finepdfs-edu": "9cfabe2127faca99b3d5c4dc6d1fcb397399ebde",
+    "HuggingFaceFW/finephrase": "78cf4a5ed0099214979c094c963e699c19163838",
+    "IFM/Math-Reasoning": "e249295774c3a66943e1483dbf53e0c811bc41dd",
+    "TIGER-Lab/WebInstructSub": "559b33b6bcd34da3da047bb235532941026955a4",
+    "karpathy/climbmix-400b-shuffle": "915333b4f8b8684f39aeaafea600fea6f43fb703",
+    "mlfoundations/dclm-baseline-1.0": "a3b142c183aebe5af344955ae20836eb34dcf69b",
+    "nvidia/Nemotron-Post-Training-Dataset-v1": "74e23eb6f830fef4a9e96a92f6f6262214cbb9a8",
+    "nvidia/Nemotron-Pretraining-Specialized-v1.2": "26596ceb5e32355d31efb6703c6b960eeab0c275",
+    "nvidia/OpenMathInstruct-2": "469216e3f46f4dacf476b382e192485ea51a143e",
+    "openbmb/Ultra-FineWeb-L3": "bc3b1ba986fcaef6871b9790a413b16267c2de0f",
+    "openbmb/UltraData-Code": "8ce985cfd4522832c8b986e05968c87fffa0c66a",
+    "openbmb/UltraData-Math": "fe10db8efd35597fd7fcff8ff576b5ec4ea5ff87"
+}
+
+# Repository, columns (None reads JSON), document extractor, ordered shards.
 SOURCES = {
-    "dclm": ("mlfoundations/dclm-baseline-1.0", "global-shard_", ".jsonl.zst", None, lambda r: r["text"]),
-    "finephrase": ("HuggingFaceFW/finephrase", "", ".parquet", ["rollout_results"], finephrase_text),
-    "finepdfs": (
-        "HuggingFaceFW/finepdfs-edu",
-        "data/eng_Latn/train/",
-        ".parquet",
-        ["text"],
-        lambda r: r["text"],
-    ),
-    "math": (
-        "openbmb/UltraData-Math",
-        "data/UltraData-Math-L3/",
-        ".parquet",
-        ["content"],
-        lambda r: r["content"],
-    ),
-    "code": (
-        "openbmb/UltraData-Code",
-        "data/UltraData-Code-L3/",
-        ".parquet",
-        ["full_content"],
-        lambda r: r["full_content"],
-    ),
-    "ew_hq": ("EssentialAI/essential-web-v1.0", "data/crawl=", ".parquet", ["text", "eai_taxonomy"], ew_hq),
-    "ufw_qa": (
-        "openbmb/Ultra-FineWeb-L3",
-        "data/ultrafineweb_en_l3/qa/",
-        ".parquet",
-        ["content"],
-        lambda r: r["content"],
-    ),
-    "ufw_style": (
-        "openbmb/Ultra-FineWeb-L3",
-        "data/ultrafineweb_en_l3/multi_style/",
-        ".parquet",
-        ["content"],
-        lambda r: r["content"],
-    ),
-    "nemo_spec": (
-        "nvidia/Nemotron-Pretraining-Specialized-v1.2",
-        "Nemotron-Pretraining-",
-        ".parquet",
-        ["text"],
-        lambda r: r["text"],
-    ),  # CC-BY, ungated
-    # research/10: knowledge and reading data by format, and reasoning data (Apache or MIT generators only)
-    "finephrase_faq": ("HuggingFaceFW/finephrase", "faq/", ".parquet", ["rollout_results"], finephrase_text),
-    "finephrase_table": (
-        "HuggingFaceFW/finephrase",
-        "table/",
-        ".parquet",
-        ["rollout_results"],
-        finephrase_text,
-    ),
-    "finephrase_tutorial": (
-        "HuggingFaceFW/finephrase",
-        "tutorial/",
-        ".parquet",
-        ["rollout_results"],
-        finephrase_text,
-    ),
-    "nemo_fact": (
-        "nvidia/Nemotron-Pretraining-Specialized-v1.2",
-        "Nemotron-Pretraining-Fact-Seeking/",
-        ".parquet",
-        ["text"],
-        lambda r: r["text"],
-    ),  # multiple-choice fact QA, CC-BY-4.0
-    "nemo_mc": (
-        "nvidia/Nemotron-Pretraining-Specialized-v1.2",
-        "Nemotron-Pretraining-Multiple-Choice/",
-        ".parquet",
-        ["text"],
-        lambda r: r["text"],
-    ),
-    "nemo_gen": (
-        "nvidia/Nemotron-Pretraining-Specialized-v1.2",
-        "Nemotron-Pretraining-Generative/",
-        ".parquet",
-        ["text"],
-        lambda r: r["text"],
-    ),  # task-seeded open QA (seeded from benchmarks' train splits)
-    # Chrysalis 6 (research/10x/2026-10-05): the web base, the fourth structured FinePhrase format, and diverse short
-    # worked Q&A (math, STEM, code)
-    "climbmix": ("karpathy/climbmix-400b-shuffle", "shard_", ".parquet", ["text"], lambda r: r["text"]),
-    "finephrase_math": (
-        "HuggingFaceFW/finephrase",
-        "math/",
-        ".parquet",
-        ["rollout_results"],
-        finephrase_text,
-    ),
-    "reason_omi2": (
-        "nvidia/OpenMathInstruct-2",
-        "data/",
-        ".parquet",
-        ["problem", "generated_solution"],
-        lambda r: qa(r["problem"], r["generated_solution"]),
-    ),
-    "reason_web": (
-        "TIGER-Lab/WebInstructSub",
-        "data/",
-        ".parquet",
-        ["question", "answer"],
-        lambda r: qa(r["question"], r["answer"]),
-    ),
-    "reason_stem": (
-        "nvidia/Nemotron-Post-Training-Dataset-v1",
-        "data/stem-",
-        ".parquet",
-        ["messages"],
-        nemo_post,
-    ),
-    "reason_nmath": (
-        "nvidia/Nemotron-Post-Training-Dataset-v1",
-        "data/math-",
-        ".parquet",
-        ["messages"],
-        nemo_post,
-    ),
-    "reason_ncode": (
-        "nvidia/Nemotron-Post-Training-Dataset-v1",
-        "data/code-",
-        ".parquet",
-        ["messages"],
-        nemo_post,
-    ),
-    "reason_math_qwen": (
-        "IFM/Math-Reasoning",
-        "math-thinking-qwen/",
-        ".parquet",
-        ["text"],
-        lambda r: r["text"],
-    ),  # Apache-2.0
-    "reason_math_oss": (
-        "IFM/Math-Reasoning",
-        "math-thinking-oss/",
-        ".parquet",
-        ["text"],
-        lambda r: r["text"],
-    ),
-    "reason_code": (
-        "nvidia/OpenCodeReasoning",
-        "split_0/",
-        ".parquet",
-        ["input", "output"],  # CC-BY-4.0, DeepSeek-R1
-        lambda r: r["input"] + "\n\n" + r["output"],
-    ),
-    # Nemotron-CC v2.1 (gated; NVIDIA Data Agreement: training OK, models ours, the data itself and our shards must
-    # never be redistributed, so they stay on the training box). Needs `hf auth login` on the box.
-    "nemo_hq": ("nvidia/Nemotron-CC-v2.1", "High-Quality/", ".parquet", ["text"], lambda r: r["text"]),
-    "nemo_syn": (
-        "nvidia/Nemotron-CC-v2.1",
-        "High-Quality-Synthetic/",
-        ".parquet",
-        ["text"],
-        lambda r: r["text"],
-    ),
-    "nemo_dqa": ("nvidia/Nemotron-CC-v2.1", "High-Quality-DQA/", ".parquet", ["text"], lambda r: r["text"]),
+    "climbmix": ("karpathy/climbmix-400b-shuffle", ['text'], lambda r: r["text"], (
+        "shard_00194.parquet",
+        "shard_04384.parquet",
+        "shard_00182.parquet",
+    )),
+    "code": ("openbmb/UltraData-Code", ['full_content'], lambda r: r["full_content"], (
+        "data/UltraData-Code-L3/java/UltraData-Code-L3-java-part-00092-of-00137.parquet",
+        "data/UltraData-Code-L3/java/UltraData-Code-L3-java-part-00041-of-00137.parquet",
+    )),
+    "code_py": ("openbmb/UltraData-Code", ['full_content'], lambda r: r["full_content"], (
+        "data/UltraData-Code-L3/py/UltraData-Code-L3-py-part-00061-of-00147.parquet",
+        "data/UltraData-Code-L3/py/UltraData-Code-L3-py-part-00124-of-00147.parquet",
+    )),
+    "dclm": ("mlfoundations/dclm-baseline-1.0", None, lambda r: r["text"], (
+        "global-shard_06_of_10/local-shard_6_of_10/shard_00000000_processed.jsonl.zst",
+        "global-shard_04_of_10/local-shard_2_of_10/shard_00000251_processed.jsonl.zst",
+    )),
+    "finepdfs": ("HuggingFaceFW/finepdfs-edu", ['text', 'url'], lambda r: r["text"], (
+        "data/eng_Latn/train/000_00023.parquet",
+        "data/eng_Latn/train/000_00008.parquet",
+    )),
+    "finephrase_faq": ("HuggingFaceFW/finephrase", ['rollout_results', 'url'], finephrase_text, (
+        "faq/000_00011_11.parquet",
+        "faq/000_00010_2.parquet",
+    )),
+    "finephrase_math": ("HuggingFaceFW/finephrase", ['rollout_results', 'url'], finephrase_text, (
+        "math/001_00013_13.parquet",
+        "math/001_00057_29.parquet",
+        "math/000_00020_2.parquet",
+    )),
+    "finephrase_table": ("HuggingFaceFW/finephrase", ['rollout_results', 'url'], finephrase_text, (
+        "table/001_00066_14.parquet",
+        "table/001_00066_4.parquet",
+        "table/001_00039_10.parquet",
+        "table/000_00081_1.parquet",
+    )),
+    "finephrase_tutorial": ("HuggingFaceFW/finephrase", ['rollout_results', 'url'], finephrase_text, (
+        "tutorial/001_00069_17.parquet",
+        "tutorial/000_00097_10.parquet",
+    )),
+    "math": ("openbmb/UltraData-Math", ['content'], lambda r: r["content"], (
+        "data/UltraData-Math-L3/QA-Synthetic/UltraData-Math-L3-QA-Synthetic-part-0031-of-50.parquet",
+        "data/UltraData-Math-L3/Textbook-Exercise-Synthetic/UltraData-Math-L3-Textbook-Exercise-Synthetic-part-0031-of-50.parquet",
+    )),
+    "nemo_fact": ("nvidia/Nemotron-Pretraining-Specialized-v1.2", ['text'], lambda r: r["text"], (
+        "Nemotron-Pretraining-Fact-Seeking/part_000060.parquet",
+        "Nemotron-Pretraining-Fact-Seeking/part_000024.parquet",
+    )),
+    "nemo_gen": ("nvidia/Nemotron-Pretraining-Specialized-v1.2", ['text'], lambda r: r["text"], (
+        "Nemotron-Pretraining-Generative/part_000000.parquet",
+    )),
+    "nemo_mc": ("nvidia/Nemotron-Pretraining-Specialized-v1.2", ['text'], lambda r: r["text"], (
+        "Nemotron-Pretraining-Multiple-Choice/part_000010.parquet",
+        "Nemotron-Pretraining-Multiple-Choice/part_000014.parquet",
+    )),
+    "reason_ncode": ("nvidia/Nemotron-Post-Training-Dataset-v1", ['messages'], nemo_post, (
+        "data/code-00177-of-00183.parquet",
+        "data/code-00165-of-00183.parquet",
+    )),
+    "reason_nmath": ("nvidia/Nemotron-Post-Training-Dataset-v1", ['messages'], nemo_post, (
+        "data/math-00095-of-00159.parquet",
+        "data/math-00012-of-00159.parquet",
+    )),
+    "reason_omi2": ("nvidia/OpenMathInstruct-2", ['problem', 'generated_solution'], lambda r: qa(r["problem"], r["generated_solution"]), (
+        "data/train-00029-of-00032.parquet",
+        "data/train-00012-of-00032.parquet",
+    )),
+    "reason_stem": ("nvidia/Nemotron-Post-Training-Dataset-v1", ['messages'], nemo_post, (
+        "data/stem-00630-of-00660.parquet",
+        "data/stem-00421-of-00660.parquet",
+    )),
+    "reason_web": ("TIGER-Lab/WebInstructSub", ['question', 'answer'], lambda r: qa(r["question"], r["answer"]), (
+        "data/train-00001-of-00013.parquet",
+        "data/train-00010-of-00013.parquet",
+    )),
+    "tpt": ("IFM/Math-Reasoning", ['text'], lambda r: r["text"], (
+        "math-thinking-qwen/math_qwen_no_think_dataset_filtered.chunk0-c5b2085db4-00026.parquet",
+        "math-thinking-qwen/math_qwen_no_think_dataset_filtered.chunk0-c5b2085db4-00114.parquet",
+    )),
+    "ufw_qa": ("openbmb/Ultra-FineWeb-L3", ['content'], lambda r: r["content"], (
+        "data/ultrafineweb_en_l3/qa/part-00490-37dc9f21-f87f-4f43-8dd2-134424f1537a-c000.snappy.parquet",
+        "data/ultrafineweb_en_l3/qa/part-00468-37dc9f21-f87f-4f43-8dd2-134424f1537a-c000.snappy.parquet",
+    )),
 }
 
 
@@ -287,11 +180,18 @@ def eval_ngrams(max_rows=50):
     is left out so it can't flag innocent documents. SQuAD and CoQA repeat a passage across at most ~20 questions."""
     import yaml
 
-    bundle = f"{DATA}/eval_bundle"
-    if not os.path.exists(bundle):
-        urllib.request.urlretrieve(BUNDLE_URL, f"{DATA}/eval_bundle.zip")
-        with zipfile.ZipFile(f"{DATA}/eval_bundle.zip") as z:
-            z.extractall(DATA)
+    bundle = Path("data/eval_bundle")
+    if not bundle.exists():
+        bundle.parent.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=bundle.parent) as scratch:
+            archive = Path(scratch) / "bundle.zip"
+            urllib.request.urlretrieve(BUNDLE_URL, archive)
+            with archive.open("rb") as f:
+                if hashlib.file_digest(f, "sha256").hexdigest() != "90a7c19e28ee7a52b4f6e1f87658deb9fde7f63deba2379045bdb1fe9ea5d200":
+                    raise ValueError("Unexpected evaluation archive")
+            with zipfile.ZipFile(archive) as z:
+                z.extractall(scratch)
+            (Path(scratch) / "eval_bundle").rename(bundle)
     per_row = []
     for uri in sorted(
         {t["dataset_uri"] for t in yaml.safe_load(open(f"{bundle}/core.yaml"))["icl_tasks"]} | set(SUITE)

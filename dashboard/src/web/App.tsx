@@ -1,11 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
-import type { State } from "../types.ts";
+import { useEffect, useState } from "react";
+import { displayState, local, type State } from "./format.ts";
 import type { View } from "./Charts.tsx";
-import { local } from "./format.ts";
 import { Overview } from "./Overview.tsx";
 import { HowItWorks } from "./Setup.tsx";
-
-const RUN_COLORS = ["#f0703c", "#4f8ff7", "#3fb950", "#d2a8ff", "#e3b341", "#56d4bc", "#f778ba", "#a5a5a5"];
 
 const stored = (k: string) => { try { return localStorage.getItem(k); } catch { return null; } };
 const store = (k: string, v: string) => { try { localStorage.setItem(k, v); } catch { } };
@@ -17,24 +14,24 @@ export function App() {
   const [state, setState] = useState<State | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const poll = useCallback(async () => {
-    try {
-      const r = await fetch("/api/state");
-      if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
-      setState(await r.json());
-      setError(null);
-    } catch (e) {
-      setError(String(e));
+  useEffect(() => {
+    const controller = new AbortController();
+    let id: ReturnType<typeof setTimeout>;
+    async function poll() {
+      try {
+        const r = await fetch("/api/state", { signal: controller.signal });
+        if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+        setState(displayState(await r.json()));
+        setError(null);
+      } catch (e) {
+        if (!controller.signal.aborted) setError(String(e));
+      }
+      if (!controller.signal.aborted) id = setTimeout(poll, 5000);
     }
+    poll();
+    return () => { controller.abort(); clearTimeout(id); };
   }, []);
 
-  useEffect(() => {
-    poll();
-    const id = setInterval(poll, 5000);
-    return () => clearInterval(id);
-  }, [poll]);
-
-  const colors = state?.runs.map((_, i) => RUN_COLORS[i % RUN_COLORS.length]!) ?? [];
   const since = state && Math.min(...state.runs.map((r) => r.started ?? Infinity));
   return (
     <>
@@ -42,7 +39,7 @@ export function App() {
       <main>
         {!state ? <div className="card muted">{error ?? "loading…"}</div> : !state.runs.length ? (
           <div className="card muted">No runs yet: this page shows each runs/&lt;name&gt;/ that train.py writes.</div>
-        ) : <Overview state={state} colors={colors} view={view} setView={setView} theme={theme} />}
+        ) : <Overview state={state} view={view} setView={setView} theme={theme} />}
       </main>
       <footer>
         {error ? <span className="lvl-alert">connection lost: {error}</span> : state && (

@@ -53,10 +53,3 @@ def pieces(tok, texts, urls, source, width, meta):
         body, step = ids[1:], width - len(head)
         out.extend(np.concatenate([head, body[s : s + step]]) for s in range(0, max(1, len(body)), step))
     return out
-
-
-# Procedural pre-pretraining's tokens: the 24 ids no text holds, <|reserved_2|> to <|reserved_12|> (0-4 are <|bos|>,
-# <|eos|>, <|pad|> and the metadata brackets) and the 13 bytes UTF-8 never uses (0xC0, 0xC1, 0xF5-0xFF). Too few for a
-# token per bracket (the papers have 128), so a bracket is two tokens, as each of Yamaguchi et al.'s integers is: open
-# or close with its type's high octal digit (16 ids), then the type's low digit (8 ids).
-DYCK_IDS = np.array([*range(5, 16), 140, 141, *range(193, 204)])

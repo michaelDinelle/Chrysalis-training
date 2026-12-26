@@ -11,7 +11,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from series import checkpoints, current, digest
+from series import checkpoints, current
 from chrysalis.generate import ALTERNATIVES, PRESETS, Sampling, device, generate, load, tokenizer, warm
 
 
@@ -23,8 +23,6 @@ def accepted_model(name):
     if not best or name != best["run"] + "/final":
         raise ValueError("Refresh the champion list")
     path = Path(best["checkpoint"])
-    if digest([path / "model.safetensors"]) != best["weights"]:
-        raise ValueError("Champion checksum mismatch")
     spec = importlib.util.spec_from_file_location("chrysalis.accepted", path.parent / "chrysalis/model.py")
     arch = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = arch

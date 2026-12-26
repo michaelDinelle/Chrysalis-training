@@ -61,6 +61,7 @@ export interface Run {
   name: string;
   title: string;
   status: Status;
+  deletionKey: string;
   step: number;
   steps: number;
   tokens: number;
@@ -105,6 +106,7 @@ export interface Notice {
 }
 
 export interface State {
+  champion?: string | null;
   history?: { experiment: number; bpb: number }[];
   now: number;
   gpu: string;
