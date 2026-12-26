@@ -836,6 +836,36 @@ export function pruneUnneeded(root:string,id:string) {
   });
 }
 
+// A complete investigative trial may release only its unearned intermediate
+// weights. A later winner cannot justify pruning an older record. Compare
+// against the strict prefix that finished scoring before this trial.
+export function releaseStudy(root:string, group:Row[]){
+  return writer(root,()=>{
+    const state=ledger(root),t=verifyEvidence(root,group);
+    check((t.final.engine==="v3"||t.final.engine==="adaptive")&&!t.entry.length&&
+      !state.rows.concat(state.matched??[]).some(r=>r.run===t.id||r.parent===t.id),
+      "Cannot release a retained, historical or reference model");
+    const scored=(id:string)=>lstatSync(plainFile(root,"runs/"+id+"/at-3600/scores"),{bigint:true}).mtimeNs;
+    const when=scored(t.id);
+    const before=decide(state.matched??[]).history.filter(x=>scored(x.id)<when);
+    const prior=before.flatMap(x=>x.rows);
+    const plan=decisionFor(prior,group);
+    check(before.length>0&&!plan.retain&&plan.reason==="investigate","Earlier record or incomplete comparison");
+    for(const arch of before)for(const row of arch.rows)if(row.checkpoint)available(root,row);
+    const paths:string[]=[];
+    for(const row of t.rows.slice(0,-1)){
+      for(const file of checkpoints(row)){
+        const name=row.checkpoint+"/"+file;
+        const p=plainFile(root,exists(join(root,name))?name:packedName(name));
+        check(lstatSync(p).nlink===1,"Unexpected shared snapshot");
+        paths.push(p);
+      }
+    }
+    for(const p of paths)unlinkSync(p);
+    return paths.length;
+  });
+}
+
 // Cold storage never makes a retention decision. Moving an evaluated
 // snapshot to a reversible representation requires a bytewise read-back.
 export function archiveIntermediate(root:string,group:Row[],cohort:Cohort=ACTIVE) {

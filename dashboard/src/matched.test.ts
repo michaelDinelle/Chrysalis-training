@@ -1,8 +1,8 @@
 import {afterEach,beforeEach,expect,test} from "bun:test";
-import {existsSync,readFileSync,mkdirSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
+import {utimesSync,existsSync,readFileSync,mkdirSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
-import {ACTIVE,HORIZONS,archiveIntermediate,releasePilot,matchedChart,admit,available,backfill,chart,decide,decisionFor,deleteRun,identity,ledger,
+import {ACTIVE,HORIZONS,archiveIntermediate,releasePilot,releaseStudy,matchedChart,admit,available,backfill,chart,decide,decisionFor,deleteRun,identity,ledger,
   pruneUnneeded,selected,snapshot,updateRows,verifyEvidence,type Row} from "./series.ts";
 import {packVerified,packedName,restore,checkpointInfo} from "./storage.ts";
 import {champion} from '../../playground/src/server.ts';
@@ -239,4 +239,27 @@ test("a new cohort on other hardware cannot displace the current leader",()=>{
   expect(decide(joined).overall?.id).toBe(tag(3));
   expect(decide(joined,other).overall?.id).toBe(tag(6));
   expect(decide(joined,{...ACTIVE,protocol:"unseen"}).overall).toBeNull();
+});
+
+test("study cleanup uses earlier winners only and keeps every measurement and the final model",()=>{
+  const init=cohort();
+  backfill(root,init);
+  const later=values(5,[1.01,.97,.89,.84],2);
+  const update=(g:Row[],seconds:number)=>utimesSync(join(root,g[3]!.checkpoint,"scores"),seconds,seconds);
+  const now=Math.floor(Date.now()/1000)+100;
+  update(later,now+2);
+  expect(()=>releaseStudy(root,init[4]!)).toThrow();
+  const possible=values(6,[.96,.99,.96,.83],2);
+  update(possible,now+3);
+  const winner=values(7,[.92,.88,.90,.60],2);
+  update(winner,now+4);
+  expect(admit(root,winner).retain).toBeTrue();
+  expect(()=>releaseStudy(root,possible)).toThrow();
+  expect(()=>releaseStudy(root,later.slice(0,3))).toThrow();
+  expect(releaseStudy(root,later)).toBe(9);
+  for(const r of later){
+    expect(existsSync(join(root,r.checkpoint,"model"))).toBe(+r.target_s===3600);
+    expect(existsSync(join(root,r.checkpoint,"scores"))).toBeTrue();
+  }
+  verify();
 });

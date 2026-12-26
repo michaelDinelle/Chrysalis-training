@@ -1,172 +1,233 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="540" viewBox="0 0 1080 540" role="img" aria-labelledby="title desc">
-<title id="title">Chrysalis model history</title>
-<desc id="desc">The baseline and each published champion in chronological order. Straight lines connect measured validation losses. Geometry shows layers × width, query heads, active/total routed experts and stored parameters. The five diagnostics have independent scales. A dotted line marks the separate time-matched nanochat reference when available.</desc>
-<rect width="1080" height="540" rx="12" fill="white"/>
-<g font-family="DejaVu Sans,Arial,sans-serif" style="font-variant-numeric:tabular-nums">
-<line x1="24" y1="241" x2="1056" y2="241" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="24" y1="385" x2="1056" y2="385" stroke="#dfe6ec" stroke-width="1"/>
-<g id="metric-0" transform="translate(24 0)"><title>Validation bits per byte · lower is better</title>
-<text x="0" y="30" fill="#14283b" font-size="24" font-weight="700" text-anchor="start">Validation loss</text>
-<text x="219" y="30" fill="#536679" font-size="17" font-weight="400" text-anchor="start">↓  bits / byte</text>
-<text x="523" y="29" fill="#14283b" font-size="16" font-weight="600" text-anchor="middle">1 × RTX 5090   ·   5 min timed</text>
-<text x="888" y="30" fill="#536679" font-size="21" font-weight="400" text-anchor="end">0.863509  →</text>
-<text x="1032" y="31" fill="#007960" font-size="23" font-weight="700" text-anchor="end">0.811070</text>
-<text x="0" y="58" fill="#14283b" font-size="15" font-weight="400" text-anchor="start">Baseline #1   ·   8L × 256d · 4H · MoE 3/128 · 390.7M</text>
-<text x="1032" y="58" fill="#007960" font-size="15" font-weight="600" text-anchor="end">Champion #2   ·   8L × 256d · 4H · MoE 3/128 · 1.11B</text>
-<text x="0" y="80" fill="#536679" font-size="14" font-weight="400" text-anchor="start">300.54 s · 536 steps · 324.0M tokens</text>
-<text x="1032" y="80" fill="#536679" font-size="14" font-weight="400" text-anchor="end">300.54 s · 476 steps · 302.8M tokens</text>
-<line x1="436" x2="460" y1="53.000" y2="53.000" stroke="#ae5b12" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="0 6"/>
-<text x="468" y="58" fill="#ae5b12" font-size="15" font-weight="700" text-anchor="start">nanochat d6</text>
-<text x="516" y="80" fill="#ae5b12" font-size="14" font-weight="400" text-anchor="middle">300.34 s · 677 steps · 428.9M tokens · 0.854582 BPB</text>
-<text x="0" y="223" fill="#536679" font-size="15" font-weight="400" text-anchor="start">Revision</text>
-<line x1="116" y1="198" x2="1019" y2="198" stroke="#dfe6ec" stroke-width="1"/>
-<text x="104" y="203" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.80</text>
-<line x1="116" y1="174" x2="1019" y2="174" stroke="#dfe6ec" stroke-width="1"/>
-<text x="104" y="179" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.82</text>
-<line x1="116" y1="150" x2="1019" y2="150" stroke="#dfe6ec" stroke-width="1"/>
-<text x="104" y="155" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.84</text>
-<line x1="116" y1="126" x2="1019" y2="126" stroke="#dfe6ec" stroke-width="1"/>
-<text x="104" y="131" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.86</text>
-<line x1="116" y1="102" x2="1019" y2="102" stroke="#dfe6ec" stroke-width="1"/>
-<text x="104" y="107" fill="#536679" font-size="15" font-weight="400" text-anchor="end">0.88</text>
-<line x1="116" y1="102" x2="116" y2="198" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="116" y1="198" x2="116" y2="202" stroke="#a5b4c0" stroke-width="1"/>
-<text x="116" y="223" fill="#536679" font-size="15" font-weight="400" text-anchor="middle">1</text>
-<line x1="1019" y1="102" x2="1019" y2="198" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="1019" y1="198" x2="1019" y2="202" stroke="#a5b4c0" stroke-width="1"/>
-<text x="1019" y="223" fill="#536679" font-size="15" font-weight="400" text-anchor="middle">2</text>
-<line x1="116" y1="102" x2="116" y2="198" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="116" y1="198" x2="1019" y2="198" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="116" x2="1019" y1="132.502" y2="132.502" stroke="#ae5b12" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="0 6" data-reference="nanochat d6" data-value="0.854581591144508"/>
-<path id="record" d="M116.000 121.789L1019.000 184.716" fill="none" stroke="#007960" stroke-width="3" stroke-linejoin="round"/>
-<ellipse data-role="baseline" cx="116.000" cy="121.789" rx="9.40" ry="9.40" fill="none" stroke="#14283b" stroke-width="1.6"/>
-<circle data-experiment="1" data-value="0.8635092396388651" cx="116.000" cy="121.789" r="7.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · Validation bits per byte · 0.8635092396388651 · keep · 300.54 s · 536 steps · 324.0M tokens · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
-<ellipse data-role="champion" cx="1019.000" cy="184.716" rx="9.40" ry="9.40" fill="none" stroke="#007960" stroke-width="1.6"/>
-<circle data-experiment="2" data-value="0.8110696486357167" cx="1019.000" cy="184.716" r="7.00" fill="#007960" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · Validation bits per byte · 0.8110696486357167 · keep · 300.54 s · 476 steps · 302.8M tokens · 8L × 256d · 4H · MoE 3/128 · 1.11B</title></circle>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="566" viewBox="0 0 1200 566" role="img" aria-labelledby="title desc">
+<title id="title">Chrysalis · matched training trajectories</title>
+<desc id="desc">Each revision trained once from scratch on a continuous one-hour schedule. Each color shows a separate timed horizon. The scaling panel compares measured models by elapsed training time. Lower validation bits per byte at sixty minutes selects the champion. The five diagnostic panels do not select models.</desc>
+<rect width="1200" height="566" fill="#fff" rx="12"/><g font-family="Inter,Segoe UI,Helvetica,Arial,sans-serif" font-variant-numeric="tabular-nums">
+<line x1="767" y1="19" x2="767" y2="332" stroke="#d9e3eb" stroke-width="1" />
+<line x1="20" y1="348" x2="1180" y2="348" stroke="#d9e3eb" stroke-width="1" />
+<text x="24" y="35" fill="#142c42" font-size="22" text-anchor="start" font-weight="700" >Validation BPB ↓</text>
+<text x="236" y="35" fill="#486071" font-size="16" text-anchor="start" font-weight="500" >by revision</text>
+<line x1="403" y1="30" x2="422" y2="30" stroke="#c16112" stroke-width="2.9" />
+<text x="430" y="35" fill="#c16112" font-size="15" text-anchor="start" font-weight="650" >5m</text>
+<line x1="490" y1="30" x2="509" y2="30" stroke="#2266bf" stroke-width="2.9" />
+<text x="517" y="35" fill="#2266bf" font-size="15" text-anchor="start" font-weight="650" >15m</text>
+<line x1="577" y1="30" x2="596" y2="30" stroke="#8a49ae" stroke-width="2.9" />
+<text x="604" y="35" fill="#8a49ae" font-size="15" text-anchor="start" font-weight="650" >30m</text>
+<line x1="664" y1="30" x2="683" y2="30" stroke="#00775f" stroke-width="2.9" />
+<text x="691" y="35" fill="#00775f" font-size="15" text-anchor="start" font-weight="650" >60m</text>
+<g id="metric-0">
+<line x1="77" y1="299" x2="647" y2="299" stroke="#dbe4e9" stroke-width="1" />
+<text x="68" y="304" fill="#486071" font-size="14" text-anchor="end" font-weight="500" data-tick="y">0.880</text>
+<line x1="77" y1="242.25" x2="647" y2="242.25" stroke="#dbe4e9" stroke-width="1" />
+<text x="68" y="247.25" fill="#486071" font-size="14" text-anchor="end" font-weight="500" data-tick="y">1.280</text>
+<line x1="77" y1="185.5" x2="647" y2="185.5" stroke="#dbe4e9" stroke-width="1" />
+<text x="68" y="190.5" fill="#486071" font-size="14" text-anchor="end" font-weight="500" data-tick="y">1.680</text>
+<line x1="77" y1="128.75" x2="647" y2="128.75" stroke="#dbe4e9" stroke-width="1" />
+<text x="68" y="133.75" fill="#486071" font-size="14" text-anchor="end" font-weight="500" data-tick="y">2.080</text>
+<line x1="77" y1="72" x2="647" y2="72" stroke="#dbe4e9" stroke-width="1" />
+<text x="68" y="77" fill="#486071" font-size="14" text-anchor="end" font-weight="500" data-tick="y">2.480</text>
+<line x1="77" y1="72" x2="77" y2="299" stroke="#eff3f6" stroke-width="1" />
+<text x="77" y="326" fill="#486071" font-size="14" text-anchor="middle" font-weight="500" data-tick="x">V1</text>
+<line x1="647" y1="72" x2="647" y2="299" stroke="#eff3f6" stroke-width="1" />
+<text x="647" y="326" fill="#486071" font-size="14" text-anchor="middle" font-weight="500" data-tick="x">V2</text>
+<path data-series="5m" d="M77 150.999L647 85.3893" fill="none" stroke="#c16112" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="15m" d="M77 285.744L647 284.144" fill="none" stroke="#2266bf" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="30m" d="M77 266.067L647 188.987" fill="none" stroke="#8a49ae" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="60m" d="M77 275.586L647 285.4" fill="none" stroke="#00775f" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="647" cy="284.144" r="4.32" fill="#2266bf" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="900" data-value="0.9847095523850824"><title>V2 · 15 min · 0.9847095523850824 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="77" cy="150.999" r="4" fill="#c16112" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="300" data-value="1.9231754609479998"><title>V1 · 5 min · 1.9231754609479998 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="647" cy="85.3893" r="4" fill="#c16112" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="300" data-value="2.3856264132307423"><title>V2 · 5 min · 2.3856264132307423 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="77" cy="285.744" r="4" fill="#2266bf" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="900" data-value="0.97343571133261375"><title>V1 · 15 min · 0.97343571133261375 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="77" cy="266.067" r="4" fill="#8a49ae" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="1800" data-value="1.1121261291174147"><title>V1 · 30 min · 1.1121261291174147 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="647" cy="188.987" r="4" fill="#8a49ae" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="1800" data-value="1.6554198334449661"><title>V2 · 30 min · 1.6554198334449661 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="77" cy="275.586" r="4" fill="#00775f" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="3600" data-value="1.0450295794528961"><title>V1 · 60 min · 1.0450295794528961 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="647" cy="285.4" r="2.48" fill="#00775f" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="3600" data-value="0.9758591399815788"><title>V2 · 60 min · 0.9758591399815788 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<path d="M650 85.3893 L661 85.3893 H667" fill="none" stroke="#c16112" stroke-width="1.2"/>
+<text x="671" y="90.3893" fill="#c16112" font-size="15" text-anchor="start" font-weight="650" data-series-label="horizon">2.38563</text>
+<path d="M650 284.144 L661 273 H667" fill="none" stroke="#2266bf" stroke-width="1.2"/>
+<text x="671" y="278" fill="#2266bf" font-size="15" text-anchor="start" font-weight="650" data-series-label="horizon">0.98471</text>
+<path d="M650 188.987 L661 188.987 H667" fill="none" stroke="#8a49ae" stroke-width="1.2"/>
+<text x="671" y="193.987" fill="#8a49ae" font-size="15" text-anchor="start" font-weight="650" data-series-label="horizon">1.65542</text>
+<path d="M650 285.4 L661 297 H667" fill="none" stroke="#00775f" stroke-width="1.2"/>
+<text x="671" y="302" fill="#00775f" font-size="15" text-anchor="start" font-weight="650" data-series-label="horizon">0.97586</text>
 </g>
-<g id="metric-1" transform="translate(24 241)"><title>CORE · higher is better</title>
-<text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">CORE</text>
-<text x="118" y="30" fill="#536679" font-size="13" font-weight="400" text-anchor="start">↑ centered accuracy</text>
-<line x1="346" x2="364" y1="25.000" y2="25.000" stroke="#ae5b12" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="0 6"/>
-<text x="420" y="30" fill="#ae5b12" font-size="13" font-weight="600" text-anchor="end">0.0745</text>
-<text x="498" y="30" fill="#315bbc" font-size="17" font-weight="700" text-anchor="end">0.0680</text>
-<line x1="60" y1="107" x2="485" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<text x="48" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.061</text>
-<line x1="60" y1="80" x2="485" y2="80" stroke="#dfe6ec" stroke-width="1"/>
-<text x="48" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.069</text>
-<line x1="60" y1="53" x2="485" y2="53" stroke="#dfe6ec" stroke-width="1"/>
-<text x="48" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.077</text>
-<line x1="60" y1="53" x2="60" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="60" y1="107" x2="60" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="60" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
-<line x1="485" y1="53" x2="485" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="485" y1="107" x2="485" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="485" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">2</text>
-<line x1="60" y1="53" x2="60" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="60" y1="107" x2="485" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="60" x2="485" y1="61.487" y2="61.487" stroke="#ae5b12" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="0 6" data-reference="nanochat d6" data-value="0.07448520920391068"/>
-<path d="M60.000 101.812L485.000 83.308" stroke="#315bbc" stroke-width="2"/>
-<circle data-experiment="1" data-value="0.06253720825424147" cx="60.000" cy="101.812" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · CORE · 0.06253720825424147 · keep · 300.54 s · 536 steps · 324.0M tokens</title></circle>
-<circle data-experiment="2" data-value="0.06801995228300338" cx="485.000" cy="83.308" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · CORE · 0.06801995228300338 · keep · 300.54 s · 476 steps · 302.8M tokens</title></circle>
+<text x="795" y="35" fill="#142c42" font-size="22" text-anchor="start" font-weight="700" >Scaling</text>
+<text x="907" y="35" fill="#486071" font-size="15" text-anchor="start" font-weight="500" >BPB ↓   ·   training time</text>
+<g id="scaling">
+<line x1="846" y1="299" x2="1078" y2="299" stroke="#dbe4e9" stroke-width="1" />
+<text x="837" y="304" fill="#486071" font-size="14" text-anchor="end" font-weight="500" data-tick="y">0.880</text>
+<line x1="846" y1="242.25" x2="1078" y2="242.25" stroke="#dbe4e9" stroke-width="1" />
+<text x="837" y="247.25" fill="#486071" font-size="14" text-anchor="end" font-weight="500" data-tick="y">1.280</text>
+<line x1="846" y1="185.5" x2="1078" y2="185.5" stroke="#dbe4e9" stroke-width="1" />
+<text x="837" y="190.5" fill="#486071" font-size="14" text-anchor="end" font-weight="500" data-tick="y">1.680</text>
+<line x1="846" y1="128.75" x2="1078" y2="128.75" stroke="#dbe4e9" stroke-width="1" />
+<text x="837" y="133.75" fill="#486071" font-size="14" text-anchor="end" font-weight="500" data-tick="y">2.080</text>
+<line x1="846" y1="72" x2="1078" y2="72" stroke="#dbe4e9" stroke-width="1" />
+<text x="837" y="77" fill="#486071" font-size="14" text-anchor="end" font-weight="500" data-tick="y">2.480</text>
+<line x1="846" y1="72" x2="846" y2="299" stroke="#eff3f6" stroke-width="1" />
+<text x="846" y="326" fill="#486071" font-size="14" text-anchor="middle" font-weight="500" data-tick="x">5m</text>
+<line x1="888.175" y1="72" x2="888.175" y2="299" stroke="#eff3f6" stroke-width="1" />
+<text x="888.175" y="326" fill="#486071" font-size="14" text-anchor="middle" font-weight="500" data-tick="x">15m</text>
+<line x1="951.438" y1="72" x2="951.438" y2="299" stroke="#eff3f6" stroke-width="1" />
+<text x="951.438" y="326" fill="#486071" font-size="14" text-anchor="middle" font-weight="500" data-tick="x">30m</text>
+<line x1="1077.96" y1="72" x2="1077.96" y2="299" stroke="#eff3f6" stroke-width="1" />
+<text x="1077.96" y="326" fill="#486071" font-size="14" text-anchor="middle" font-weight="500" data-tick="x">60m</text>
+<path data-series="nanochat" d="M846.002 118.416L888.197 282.511L951.438 265.654L1077.98 250.112" fill="none" stroke="#656c77" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="1 6"/>
+<path data-series="V1" d="M846.043 150.999L888.194 285.744L951.445 266.067L1077.97 275.586" fill="none" stroke="#8c9db2" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="V2" d="M846.027 85.3893L888.191 284.144L951.452 188.987L1078 285.4" fill="none" stroke="#1744b2" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="888.197" cy="282.511" r="5.544" fill="#656c77" stroke="white" stroke-width="0.7" data-run="20261226T112654Z-6cdafa" data-revision="nanochat" data-horizon="900" data-value="0.99622341168420336"><title>nanochat d6 · 15 min · 0.99622341168420336 · 6L × 384d · 3H · dense · 136.4M</title></circle>
+<circle cx="951.438" cy="265.654" r="3.888" fill="#656c77" stroke="white" stroke-width="0.7" data-run="20261226T112654Z-6cdafa" data-revision="nanochat" data-horizon="1800" data-value="1.1150391741340253"><title>nanochat d6 · 30 min · 1.1150391741340253 · 6L × 384d · 3H · dense · 136.4M</title></circle>
+<circle cx="888.194" cy="285.744" r="3.888" fill="#8c9db2" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="900" data-value="0.97343571133261375"><title>V1 · 15 min · 0.97343571133261375 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="846.002" cy="118.416" r="3.6" fill="#656c77" stroke="white" stroke-width="0.7" data-run="20261226T112654Z-6cdafa" data-revision="nanochat" data-horizon="300" data-value="2.1528379435468148"><title>nanochat d6 · 5 min · 2.1528379435468148 · 6L × 384d · 3H · dense · 136.4M</title></circle>
+<circle cx="1077.98" cy="250.112" r="3.6" fill="#656c77" stroke="white" stroke-width="0.7" data-run="20261226T112654Z-6cdafa" data-revision="nanochat" data-horizon="3600" data-value="1.2245854678382668"><title>nanochat d6 · 60 min · 1.2245854678382668 · 6L × 384d · 3H · dense · 136.4M</title></circle>
+<circle cx="846.043" cy="150.999" r="3.6" fill="#8c9db2" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="300" data-value="1.9231754609479998"><title>V1 · 5 min · 1.9231754609479998 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="1077.97" cy="275.586" r="3.6" fill="#8c9db2" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="3600" data-value="1.0450295794528961"><title>V1 · 60 min · 1.0450295794528961 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="846.027" cy="85.3893" r="3.6" fill="#1744b2" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="300" data-value="2.3856264132307423"><title>V2 · 5 min · 2.3856264132307423 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="951.452" cy="188.987" r="3.6" fill="#1744b2" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="1800" data-value="1.6554198334449661"><title>V2 · 30 min · 1.6554198334449661 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="1078" cy="285.4" r="3.6" fill="#1744b2" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="3600" data-value="0.9758591399815788"><title>V2 · 60 min · 0.9758591399815788 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="951.445" cy="266.067" r="2.232" fill="#8c9db2" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="1800" data-value="1.1121261291174147"><title>V1 · 30 min · 1.1121261291174147 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="888.191" cy="284.144" r="2.232" fill="#1744b2" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="900" data-value="0.9847095523850824"><title>V2 · 15 min · 0.9847095523850824 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<path d="M1080.98 250.112 L1092 190 H1098" fill="none" stroke="#656c77" stroke-width="1.2"/>
+<text x="1101" y="186" fill="#656c77" font-size="14" text-anchor="start" font-weight="650" data-series-label="model">nanochat</text>
+<text x="1101" y="206" fill="#142c42" font-size="14" text-anchor="start" font-weight="550" >1.22459</text>
+<path d="M1080.97 275.586 L1092 236 H1098" fill="none" stroke="#8c9db2" stroke-width="1.2"/>
+<text x="1101" y="232" fill="#536983" font-size="14" text-anchor="start" font-weight="650" data-series-label="model">V1 · prior</text>
+<text x="1101" y="252" fill="#142c42" font-size="14" text-anchor="start" font-weight="550" >1.04503</text>
+<path d="M1081 285.4 L1092 282 H1098" fill="none" stroke="#1744b2" stroke-width="1.2"/>
+<text x="1101" y="278" fill="#1744b2" font-size="14" text-anchor="start" font-weight="650" data-series-label="model">V2 · best</text>
+<text x="1101" y="298" fill="#142c42" font-size="14" text-anchor="start" font-weight="550" >0.97586</text>
 </g>
-<g id="metric-2" transform="translate(558 241)"><title>MMLU bits per byte · lower is better</title>
-<text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">MMLU</text>
-<text x="118" y="30" fill="#536679" font-size="13" font-weight="400" text-anchor="start">↓ BPB</text>
-<line x1="346" x2="364" y1="25.000" y2="25.000" stroke="#ae5b12" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="0 6"/>
-<text x="420" y="30" fill="#ae5b12" font-size="13" font-weight="600" text-anchor="end">1.3550</text>
-<text x="498" y="30" fill="#315bbc" font-size="17" font-weight="700" text-anchor="end">1.3334</text>
-<line x1="55" y1="107" x2="485" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.33</text>
-<line x1="55" y1="80" x2="485" y2="80" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.35</text>
-<line x1="55" y1="53" x2="485" y2="53" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.37</text>
-<line x1="55" y1="53" x2="55" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="55" y1="107" x2="55" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="55" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
-<line x1="485" y1="53" x2="485" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="485" y1="107" x2="485" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="485" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">2</text>
-<line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="55" y1="107" x2="485" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="55" x2="485" y1="73.190" y2="73.190" stroke="#ae5b12" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="0 6" data-reference="nanochat d6" data-value="1.3550446891025996"/>
-<path d="M55.000 57.707L485.000 102.437" stroke="#315bbc" stroke-width="2"/>
-<circle data-experiment="1" data-value="1.3665134922740767" cx="55.000" cy="57.707" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · MMLU bits per byte · 1.3665134922740767 · keep · 300.54 s · 536 steps · 324.0M tokens</title></circle>
-<circle data-experiment="2" data-value="1.3333798423887375" cx="485.000" cy="102.437" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · MMLU bits per byte · 1.3333798423887375 · keep · 300.54 s · 476 steps · 302.8M tokens</title></circle>
+<text x="22" y="386" fill="#142c42" font-size="17.5" text-anchor="start" font-weight="690" >CORE</text>
+<text x="226" y="386" fill="#486071" font-size="14" text-anchor="end" font-weight="550" >adjusted ↑</text>
+<g id="metric-1">
+<line x1="72" y1="514" x2="219" y2="514" stroke="#dbe4e9" stroke-width="1" />
+<text x="63" y="519" fill="#486071" font-size="13.5" text-anchor="end" font-weight="500" data-tick="y">0.01</text>
+<line x1="72" y1="463.5" x2="219" y2="463.5" stroke="#dbe4e9" stroke-width="1" />
+<text x="63" y="468.5" fill="#486071" font-size="13.5" text-anchor="end" font-weight="500" data-tick="y">0.05</text>
+<line x1="72" y1="413" x2="219" y2="413" stroke="#dbe4e9" stroke-width="1" />
+<text x="63" y="418" fill="#486071" font-size="13.5" text-anchor="end" font-weight="500" data-tick="y">0.09</text>
+<line x1="72" y1="413" x2="72" y2="514" stroke="#eff3f6" stroke-width="1" />
+<text x="72" y="541" fill="#486071" font-size="14" text-anchor="middle" font-weight="500" data-tick="x">V1</text>
+<line x1="219" y1="413" x2="219" y2="514" stroke="#eff3f6" stroke-width="1" />
+<text x="219" y="541" fill="#486071" font-size="14" text-anchor="middle" font-weight="500" data-tick="x">V2</text>
+<path data-series="5m" d="M72 504.377L219 504.301" fill="none" stroke="#c16112" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="15m" d="M72 447.533L219 445.147" fill="none" stroke="#2266bf" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="30m" d="M72 469.041L219 442.208" fill="none" stroke="#8a49ae" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="60m" d="M72 421.945L219 435.17" fill="none" stroke="#00775f" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="219" cy="445.147" r="3.132" fill="#2266bf" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="900" data-value="0.062537304536049776"><title>V2 · 15 min · 0.062537304536049776 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="72" cy="504.377" r="2.9" fill="#c16112" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="300" data-value="0.015621894360789913"><title>V1 · 5 min · 0.015621894360789913 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="219" cy="504.301" r="2.9" fill="#c16112" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="300" data-value="0.015682229335831518"><title>V2 · 5 min · 0.015682229335831518 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="72" cy="447.533" r="2.9" fill="#2266bf" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="900" data-value="0.060647005536157456"><title>V1 · 15 min · 0.060647005536157456 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="72" cy="469.041" r="2.9" fill="#8a49ae" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="1800" data-value="0.043611249775687068"><title>V1 · 30 min · 0.043611249775687068 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="72" cy="421.945" r="2.9" fill="#00775f" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="3600" data-value="0.080914862351543243"><title>V1 · 60 min · 0.080914862351543243 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="219" cy="435.17" r="2.9" fill="#00775f" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="3600" data-value="0.070439821410669734"><title>V2 · 60 min · 0.070439821410669734 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="219" cy="442.208" r="1.798" fill="#8a49ae" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="1800" data-value="0.064864745496843151"><title>V2 · 30 min · 0.064864745496843151 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
 </g>
-<g id="metric-3" transform="translate(24 385)"><title>GSM8K bits per byte · lower is better</title>
-<text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">GSM8K</text>
-<text x="118" y="30" fill="#536679" font-size="13" font-weight="400" text-anchor="start">↓ BPB</text>
-<line x1="168" x2="186" y1="25.000" y2="25.000" stroke="#ae5b12" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="0 6"/>
-<text x="242" y="30" fill="#ae5b12" font-size="13" font-weight="600" text-anchor="end">1.3421</text>
-<text x="320" y="30" fill="#315bbc" font-size="17" font-weight="700" text-anchor="end">1.1849</text>
-<line x1="55" y1="107" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.16</text>
-<line x1="55" y1="80" x2="307" y2="80" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.26</text>
-<line x1="55" y1="53" x2="307" y2="53" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">1.36</text>
-<line x1="55" y1="53" x2="55" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="55" y1="107" x2="55" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="55" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
-<line x1="307" y1="53" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="307" y1="107" x2="307" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="307" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">2</text>
-<line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="55" y1="107" x2="307" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="55" x2="307" y1="57.841" y2="57.841" stroke="#ae5b12" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="0 6" data-reference="nanochat d6" data-value="1.3420690801119062"/>
-<path d="M55.000 80.396L307.000 100.279" stroke="#315bbc" stroke-width="2"/>
-<circle data-experiment="1" data-value="1.25853341272637" cx="55.000" cy="80.396" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · GSM8K bits per byte · 1.25853341272637 · keep · 300.54 s · 536 steps · 324.0M tokens</title></circle>
-<circle data-experiment="2" data-value="1.1848931676671486" cx="307.000" cy="100.279" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · GSM8K bits per byte · 1.1848931676671486 · keep · 300.54 s · 476 steps · 302.8M tokens</title></circle>
+<line x1="245" y1="370" x2="245" y2="550" stroke="#d9e3eb" stroke-width="1" />
+<text x="259" y="386" fill="#142c42" font-size="17.5" text-anchor="start" font-weight="690" >MMLU</text>
+<text x="463" y="386" fill="#486071" font-size="14" text-anchor="end" font-weight="550" >BPB ↓</text>
+<g id="metric-2">
+<line x1="309" y1="514" x2="456" y2="514" stroke="#dbe4e9" stroke-width="1" />
+<text x="300" y="519" fill="#486071" font-size="13.5" text-anchor="end" font-weight="500" data-tick="y">1.24</text>
+<line x1="309" y1="463.5" x2="456" y2="463.5" stroke="#dbe4e9" stroke-width="1" />
+<text x="300" y="468.5" fill="#486071" font-size="13.5" text-anchor="end" font-weight="500" data-tick="y">1.84</text>
+<line x1="309" y1="413" x2="456" y2="413" stroke="#dbe4e9" stroke-width="1" />
+<text x="300" y="418" fill="#486071" font-size="13.5" text-anchor="end" font-weight="500" data-tick="y">2.44</text>
+<line x1="309" y1="413" x2="309" y2="514" stroke="#eff3f6" stroke-width="1" />
+<text x="309" y="541" fill="#486071" font-size="14" text-anchor="middle" font-weight="500" data-tick="x">V1</text>
+<line x1="456" y1="413" x2="456" y2="514" stroke="#eff3f6" stroke-width="1" />
+<text x="456" y="541" fill="#486071" font-size="14" text-anchor="middle" font-weight="500" data-tick="x">V2</text>
+<path data-series="5m" d="M309 456.443L456 436.622" fill="none" stroke="#c16112" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="15m" d="M309 503.833L456 501.945" fill="none" stroke="#2266bf" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="30m" d="M309 485.429L456 423.876" fill="none" stroke="#8a49ae" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="60m" d="M309 467.678L456 473.367" fill="none" stroke="#00775f" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="309" cy="456.443" r="2.9" fill="#c16112" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="300" data-value="1.9238425449540468"><title>V1 · 5 min · 1.9238425449540468 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="456" cy="436.622" r="2.9" fill="#c16112" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="300" data-value="2.1593377556906916"><title>V2 · 5 min · 2.1593377556906916 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="309" cy="503.833" r="2.9" fill="#2266bf" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="900" data-value="1.3607974990780118"><title>V1 · 15 min · 1.3607974990780118 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="456" cy="501.945" r="2.9" fill="#2266bf" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="900" data-value="1.3832236902545603"><title>V2 · 15 min · 1.3832236902545603 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="309" cy="485.429" r="2.9" fill="#8a49ae" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="1800" data-value="1.5794540774443109"><title>V1 · 30 min · 1.5794540774443109 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="456" cy="423.876" r="2.9" fill="#8a49ae" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="1800" data-value="2.3107783297344699"><title>V2 · 30 min · 2.3107783297344699 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="309" cy="467.678" r="2.9" fill="#00775f" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="3600" data-value="1.7903563497338555"><title>V1 · 60 min · 1.7903563497338555 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="456" cy="473.367" r="2.9" fill="#00775f" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="3600" data-value="1.7227634654938913"><title>V2 · 60 min · 1.7227634654938913 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
 </g>
-<g id="metric-4" transform="translate(380 385)"><title>MATH bits per byte · lower is better</title>
-<text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">MATH</text>
-<text x="118" y="30" fill="#536679" font-size="13" font-weight="400" text-anchor="start">↓ BPB</text>
-<line x1="168" x2="186" y1="25.000" y2="25.000" stroke="#ae5b12" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="0 6"/>
-<text x="242" y="30" fill="#ae5b12" font-size="13" font-weight="600" text-anchor="end">0.9051</text>
-<text x="320" y="30" fill="#315bbc" font-size="17" font-weight="700" text-anchor="end">0.8696</text>
-<line x1="55" y1="107" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.85</text>
-<line x1="55" y1="80" x2="307" y2="80" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.90</text>
-<line x1="55" y1="53" x2="307" y2="53" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.95</text>
-<line x1="55" y1="53" x2="55" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="55" y1="107" x2="55" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="55" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
-<line x1="307" y1="53" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="307" y1="107" x2="307" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="307" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">2</text>
-<line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="55" y1="107" x2="307" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="55" x2="307" y1="77.268" y2="77.268" stroke="#ae5b12" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="0 6" data-reference="nanochat d6" data-value="0.9050584002631981"/>
-<path d="M55.000 58.983L307.000 96.401" stroke="#315bbc" stroke-width="2"/>
-<circle data-experiment="1" data-value="0.9389212685467196" cx="55.000" cy="58.983" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · MATH bits per byte · 0.9389212685467196 · keep · 300.54 s · 536 steps · 324.0M tokens</title></circle>
-<circle data-experiment="2" data-value="0.8696269843327872" cx="307.000" cy="96.401" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · MATH bits per byte · 0.8696269843327872 · keep · 300.54 s · 476 steps · 302.8M tokens</title></circle>
+<line x1="482" y1="370" x2="482" y2="550" stroke="#d9e3eb" stroke-width="1" />
+<text x="496" y="386" fill="#142c42" font-size="17.5" text-anchor="start" font-weight="690" >GSM8K</text>
+<text x="700" y="386" fill="#486071" font-size="14" text-anchor="end" font-weight="550" >BPB ↓</text>
+<g id="metric-3">
+<line x1="546" y1="514" x2="693" y2="514" stroke="#dbe4e9" stroke-width="1" />
+<text x="537" y="519" fill="#486071" font-size="13.5" text-anchor="end" font-weight="500" data-tick="y">1.10</text>
+<line x1="546" y1="463.5" x2="693" y2="463.5" stroke="#dbe4e9" stroke-width="1" />
+<text x="537" y="468.5" fill="#486071" font-size="13.5" text-anchor="end" font-weight="500" data-tick="y">2.30</text>
+<line x1="546" y1="413" x2="693" y2="413" stroke="#dbe4e9" stroke-width="1" />
+<text x="537" y="418" fill="#486071" font-size="13.5" text-anchor="end" font-weight="500" data-tick="y">3.50</text>
+<line x1="546" y1="413" x2="546" y2="514" stroke="#eff3f6" stroke-width="1" />
+<text x="546" y="541" fill="#486071" font-size="14" text-anchor="middle" font-weight="500" data-tick="x">V1</text>
+<line x1="693" y1="413" x2="693" y2="514" stroke="#eff3f6" stroke-width="1" />
+<text x="693" y="541" fill="#486071" font-size="14" text-anchor="middle" font-weight="500" data-tick="x">V2</text>
+<path data-series="5m" d="M546 455.011L693 422.385" fill="none" stroke="#c16112" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="15m" d="M546 501.468L693 501.91" fill="none" stroke="#2266bf" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="30m" d="M546 492.565L693 463.198" fill="none" stroke="#8a49ae" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="60m" d="M546 480.284L693 486.812" fill="none" stroke="#00775f" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="546" cy="455.011" r="2.9" fill="#c16112" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="300" data-value="2.5017118629487003"><title>V1 · 5 min · 2.5017118629487003 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="693" cy="422.385" r="2.9" fill="#c16112" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="300" data-value="3.2769924311325864"><title>V2 · 5 min · 3.2769924311325864 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="546" cy="501.468" r="2.9" fill="#2266bf" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="900" data-value="1.3977923085126283"><title>V1 · 15 min · 1.3977923085126283 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="693" cy="501.91" r="2.9" fill="#2266bf" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="900" data-value="1.3872896198314164"><title>V2 · 15 min · 1.3872896198314164 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="546" cy="492.565" r="2.9" fill="#8a49ae" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="1800" data-value="1.6093365177964301"><title>V1 · 30 min · 1.6093365177964301 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="693" cy="463.198" r="2.9" fill="#8a49ae" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="1800" data-value="2.3071662869618965"><title>V2 · 30 min · 2.3071662869618965 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="546" cy="480.284" r="2.9" fill="#00775f" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="3600" data-value="1.9011698945460036"><title>V1 · 60 min · 1.9011698945460036 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="693" cy="486.812" r="2.9" fill="#00775f" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="3600" data-value="1.7460431099719866"><title>V2 · 60 min · 1.7460431099719866 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
 </g>
-<g id="metric-5" transform="translate(736 385)"><title>HumanEval bits per byte · lower is better</title>
-<text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">HumanEval</text>
-<text x="118" y="30" fill="#536679" font-size="13" font-weight="400" text-anchor="start">↓ BPB</text>
-<line x1="168" x2="186" y1="25.000" y2="25.000" stroke="#ae5b12" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="0 6"/>
-<text x="242" y="30" fill="#ae5b12" font-size="13" font-weight="600" text-anchor="end">0.7498</text>
-<text x="320" y="30" fill="#315bbc" font-size="17" font-weight="700" text-anchor="end">0.7075</text>
-<line x1="55" y1="107" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.70</text>
-<line x1="55" y1="80" x2="307" y2="80" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.73</text>
-<line x1="55" y1="53" x2="307" y2="53" stroke="#dfe6ec" stroke-width="1"/>
-<text x="43" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.76</text>
-<line x1="55" y1="53" x2="55" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="55" y1="107" x2="55" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="55" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
-<line x1="307" y1="53" x2="307" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<line x1="307" y1="107" x2="307" y2="111" stroke="#a5b4c0" stroke-width="1"/>
-<text x="307" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">2</text>
-<line x1="55" y1="53" x2="55" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="55" y1="107" x2="307" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<line x1="55" x2="307" y1="62.148" y2="62.148" stroke="#ae5b12" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="0 6" data-reference="nanochat d6" data-value="0.7498352859178684"/>
-<path d="M55.000 61.023L307.000 100.293" stroke="#315bbc" stroke-width="2"/>
-<circle data-experiment="1" data-value="0.751085580445728" cx="55.000" cy="61.023" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · HumanEval bits per byte · 0.751085580445728 · keep · 300.54 s · 536 steps · 324.0M tokens</title></circle>
-<circle data-experiment="2" data-value="0.7074517201630627" cx="307.000" cy="100.293" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · HumanEval bits per byte · 0.7074517201630627 · keep · 300.54 s · 476 steps · 302.8M tokens</title></circle>
+<line x1="719" y1="370" x2="719" y2="550" stroke="#d9e3eb" stroke-width="1" />
+<text x="733" y="386" fill="#142c42" font-size="17.5" text-anchor="start" font-weight="690" >MATH</text>
+<text x="937" y="386" fill="#486071" font-size="14" text-anchor="end" font-weight="550" >BPB ↓</text>
+<g id="metric-4">
+<line x1="783" y1="514" x2="930" y2="514" stroke="#dbe4e9" stroke-width="1" />
+<text x="774" y="519" fill="#486071" font-size="13.5" text-anchor="end" font-weight="500" data-tick="y">0.90</text>
+<line x1="783" y1="463.5" x2="930" y2="463.5" stroke="#dbe4e9" stroke-width="1" />
+<text x="774" y="468.5" fill="#486071" font-size="13.5" text-anchor="end" font-weight="500" data-tick="y">1.90</text>
+<line x1="783" y1="413" x2="930" y2="413" stroke="#dbe4e9" stroke-width="1" />
+<text x="774" y="418" fill="#486071" font-size="13.5" text-anchor="end" font-weight="500" data-tick="y">2.90</text>
+<line x1="783" y1="413" x2="783" y2="514" stroke="#eff3f6" stroke-width="1" />
+<text x="783" y="541" fill="#486071" font-size="14" text-anchor="middle" font-weight="500" data-tick="x">V1</text>
+<line x1="930" y1="413" x2="930" y2="514" stroke="#eff3f6" stroke-width="1" />
+<text x="930" y="541" fill="#486071" font-size="14" text-anchor="middle" font-weight="500" data-tick="x">V2</text>
+<path data-series="5m" d="M783 449.107L930 418.673" fill="none" stroke="#c16112" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="15m" d="M783 508.256L930 507.047" fill="none" stroke="#2266bf" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="30m" d="M783 502.781L930 478.25" fill="none" stroke="#8a49ae" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="60m" d="M783 502.775L930 506.621" fill="none" stroke="#00775f" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="783" cy="508.256" r="4.466" fill="#2266bf" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="900" data-value="1.0137367796689545"><title>V1 · 15 min · 1.0137367796689545 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="930" cy="507.047" r="3.132" fill="#2266bf" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="900" data-value="1.0376882049497871"><title>V2 · 15 min · 1.0376882049497871 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="783" cy="502.781" r="3.132" fill="#8a49ae" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="1800" data-value="1.1221569647180296"><title>V1 · 30 min · 1.1221569647180296 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="783" cy="449.107" r="2.9" fill="#c16112" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="300" data-value="2.1850066955019569"><title>V1 · 5 min · 2.1850066955019569 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="930" cy="418.673" r="2.9" fill="#c16112" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="300" data-value="2.7876619043571149"><title>V2 · 5 min · 2.7876619043571149 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="930" cy="478.25" r="2.9" fill="#8a49ae" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="1800" data-value="1.6079114449923761"><title>V2 · 30 min · 1.6079114449923761 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="783" cy="502.775" r="1.798" fill="#00775f" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="3600" data-value="1.1222807385558839"><title>V1 · 60 min · 1.1222807385558839 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="930" cy="506.621" r="1.798" fill="#00775f" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="3600" data-value="1.0461095008703598"><title>V2 · 60 min · 1.0461095008703598 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+</g>
+<line x1="956" y1="370" x2="956" y2="550" stroke="#d9e3eb" stroke-width="1" />
+<text x="970" y="386" fill="#142c42" font-size="17.5" text-anchor="start" font-weight="690" >HumanEval</text>
+<text x="1174" y="386" fill="#486071" font-size="14" text-anchor="end" font-weight="550" >BPB ↓</text>
+<g id="metric-5">
+<line x1="1020" y1="514" x2="1167" y2="514" stroke="#dbe4e9" stroke-width="1" />
+<text x="1011" y="519" fill="#486071" font-size="13.5" text-anchor="end" font-weight="500" data-tick="y">0.40</text>
+<line x1="1020" y1="463.5" x2="1167" y2="463.5" stroke="#dbe4e9" stroke-width="1" />
+<text x="1011" y="468.5" fill="#486071" font-size="13.5" text-anchor="end" font-weight="500" data-tick="y">1.90</text>
+<line x1="1020" y1="413" x2="1167" y2="413" stroke="#dbe4e9" stroke-width="1" />
+<text x="1011" y="418" fill="#486071" font-size="13.5" text-anchor="end" font-weight="500" data-tick="y">3.40</text>
+<line x1="1020" y1="413" x2="1020" y2="514" stroke="#eff3f6" stroke-width="1" />
+<text x="1020" y="541" fill="#486071" font-size="14" text-anchor="middle" font-weight="500" data-tick="x">V1</text>
+<line x1="1167" y1="413" x2="1167" y2="514" stroke="#eff3f6" stroke-width="1" />
+<text x="1167" y="541" fill="#486071" font-size="14" text-anchor="middle" font-weight="500" data-tick="x">V2</text>
+<path data-series="5m" d="M1020 449.201L1167 424.952" fill="none" stroke="#c16112" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="15m" d="M1020 500.065L1167 498.675" fill="none" stroke="#2266bf" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="30m" d="M1020 495.829L1167 481.945" fill="none" stroke="#8a49ae" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<path data-series="60m" d="M1020 488.855L1167 493.151" fill="none" stroke="#00775f" stroke-width="1.9" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="1020" cy="500.065" r="3.132" fill="#2266bf" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="900" data-value="0.81391861949568944"><title>V1 · 15 min · 0.81391861949568944 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="1167" cy="498.675" r="3.132" fill="#2266bf" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="900" data-value="0.85519599341036445"><title>V2 · 15 min · 0.85519599341036445 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="1020" cy="449.201" r="2.9" fill="#c16112" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="300" data-value="2.3247362306227046"><title>V1 · 5 min · 2.3247362306227046 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="1167" cy="424.952" r="2.9" fill="#c16112" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="300" data-value="3.0449985051025181"><title>V2 · 5 min · 3.0449985051025181 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="1167" cy="481.945" r="2.9" fill="#8a49ae" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="1800" data-value="1.3521326536983995"><title>V2 · 30 min · 1.3521326536983995 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
+<circle cx="1020" cy="488.855" r="2.9" fill="#00775f" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="3600" data-value="1.1468941516923272"><title>V1 · 60 min · 1.1468941516923272 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="1020" cy="495.829" r="1.798" fill="#8a49ae" stroke="white" stroke-width="0.7" data-run="20261226T090914Z-16c351" data-revision="V1" data-horizon="1800" data-value="0.93974594681085999"><title>V1 · 30 min · 0.93974594681085999 · 8L × 256d · 4H · MoE 3/128 · 390.7M</title></circle>
+<circle cx="1167" cy="493.151" r="1.798" fill="#00775f" stroke="white" stroke-width="0.7" data-run="20261226T141357Z-c9fdba" data-revision="V2" data-horizon="3600" data-value="1.0192834202779784"><title>V2 · 60 min · 1.0192834202779784 · 8L × 256d · 4H · MoE 3/128 · 1.11B · V2 stabilized</title></circle>
 </g>
 </g></svg>

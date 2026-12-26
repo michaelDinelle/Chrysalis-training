@@ -2,11 +2,11 @@
 
 Chrysalis measures how much a language model learns in an hour on one RTX 5090. Lower held-out validation bits per byte (BPB) wins. Each model starts from scratch with seed 0.
 
-![Historical five-minute revisions pending the complete matched comparison](progress.svg)
+![Four training budgets across published revisions, the scaling comparison and five diagnostic histories](progress.svg)
 
-The current graph and [results table](results.tsv) preserve the historical standalone five-minute runs while the matched cohort is collected. The original model stays selected until backfill is verified. The matched chart compares snapshots at 5, 15, 30 and 60 minutes and the adapted [nanochat d6](https://github.com/karpathy/nanochat/tree/92d63d4e8bb4df75c3b71618f31ddde2378b2bcd) reference.
+The [results table](results.tsv) drives the chart, dashboard, record holders and playground. The four colors track checkpoints from a single run at 5, 15, 30 and 60 minutes. The scaling panel plots elapsed training time for the current and previous overall champions and the adapted [nanochat d6](https://github.com/karpathy/nanochat/tree/92d63d4e8bb4df75c3b71618f31ddde2378b2bcd) reference.
 
-After backfill, the lowest unrounded 60-minute BPB determines the overall champion. Each shorter budget has its own record. Any verified model that sets a record keeps its revision, even when another model beats it later. Ties keep the incumbent. The historical standalone five-minute measurements remain in the table under their original IDs. They used their own cooldown and are excluded from the hour curves.
+The lowest unrounded 60-minute BPB determines the overall champion. Each shorter budget has its own record. Any verified model that sets a record keeps its revision, even when another model beats it later. Ties keep the incumbent. The historical standalone five-minute measurements remain in the table under their original IDs. They used their own cooldown and are excluded from the hour curves.
 
 ## What is measured
 
@@ -14,7 +14,7 @@ Eleven warm-up updates change the weights. The clock starts with update 12 and i
 
 Each checkpoint gets the full suite. Validation averages the bits per byte of 20 sources, with 32 held-out rows per source. CORE reports chance-adjusted accuracy across 91,037 questions in 22 tasks. MMLU scores the correct answer. GSM8K, MATH and HumanEval score reference continuations. These four text losses use BPB. Only validation BPB selects records.
 
-The one-hour **V2 stabilized** replay preserves the V2 architecture and update cadence. The five-minute peak learning rates produced nonfinite gradients in repeated long attempts. For the matched hour only, scale every optimizer group's peak by √(300/3600) and use the limiting zero derivative when the router’s softplus underflows to zero. Preserve the original standalone measurement and label the change in every comparison.
+The one-hour **V2 stabilized** replay preserves the V2 architecture and update cadence. The five-minute peak learning rates produced nonfinite gradients in repeated long attempts. The matched replay scales each peak by √(300/3600) and uses the limiting zero derivative when the router’s softplus underflows to zero. The standalone V2 score keeps its original recipe.
 
 ## Reproduction
 
