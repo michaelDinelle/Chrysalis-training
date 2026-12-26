@@ -40,13 +40,13 @@
 <g id="metric-1" transform="translate(24 241)"><title>CORE · higher is better</title>
 <text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">CORE</text>
 <text x="124" y="30" fill="#536679" font-size="14" font-weight="400" text-anchor="start">↑ centered accuracy</text>
-<text x="498" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">0.0853</text>
+<text x="498" y="30" fill="#315bbc" font-size="19" font-weight="700" text-anchor="end">0.0680</text>
 <line x1="60" y1="107" x2="485" y2="107" stroke="#dfe6ec" stroke-width="1"/>
-<text x="48" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.078</text>
+<text x="48" y="112" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.061</text>
 <line x1="60" y1="80" x2="485" y2="80" stroke="#dfe6ec" stroke-width="1"/>
-<text x="48" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.082</text>
+<text x="48" y="85" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.065</text>
 <line x1="60" y1="53" x2="485" y2="53" stroke="#dfe6ec" stroke-width="1"/>
-<text x="48" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.086</text>
+<text x="48" y="58" fill="#536679" font-size="14" font-weight="400" text-anchor="end">0.069</text>
 <line x1="60" y1="53" x2="60" y2="107" stroke="#dfe6ec" stroke-width="1"/>
 <line x1="60" y1="107" x2="60" y2="111" stroke="#a5b4c0" stroke-width="1"/>
 <text x="60" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">1</text>
@@ -55,9 +55,9 @@
 <text x="485" y="129" fill="#536679" font-size="14" font-weight="400" text-anchor="middle">2</text>
 <line x1="60" y1="53" x2="60" y2="107" stroke="#a5b4c0" stroke-width="1"/>
 <line x1="60" y1="107" x2="485" y2="107" stroke="#a5b4c0" stroke-width="1"/>
-<path d="M60.000 101.604L485.000 57.887" stroke="#315bbc" stroke-width="2"/>
-<circle data-experiment="1" data-value="0.07879946092953682" cx="60.000" cy="101.604" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · CORE · 0.07879946092953682 · keep</title></circle>
-<circle data-experiment="2" data-value="0.08527601328905296" cx="485.000" cy="57.887" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · CORE · 0.08527601328905296 · keep</title></circle>
+<path d="M60.000 96.624L485.000 59.615" stroke="#315bbc" stroke-width="2"/>
+<circle data-experiment="1" data-value="0.06253720825424147" cx="60.000" cy="96.624" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#1 · 20261226T001822Z-ac5577 · CORE · 0.06253720825424147 · keep</title></circle>
+<circle data-experiment="2" data-value="0.06801995228300338" cx="485.000" cy="59.615" r="5.00" fill="#315bbc" stroke="white" stroke-width="1.60"><title>#2 · 20261226T041245Z-7d70b0 · CORE · 0.06801995228300338 · keep</title></circle>
 </g>
 <g id="metric-2" transform="translate(558 241)"><title>MMLU bits per byte · lower is better</title>
 <text x="0" y="30" fill="#14283b" font-size="18" font-weight="700" text-anchor="start">MMLU</text>

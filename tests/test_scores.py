@@ -10,6 +10,9 @@ import random
 from pathlib import Path
 from unittest.mock import patch
 
+import torch
+import yaml
+
 import run
 import score as scoring
 import series
@@ -25,8 +28,57 @@ class Evaluation(unittest.TestCase):
             exact = kind == "language_modeling"
             task = dict(num_fewshot=[0], icl_task_type=kind)
             with self.subTest(kind=kind), patch.object(scoring, "_score", return_value=completions if exact else choices) as score:
-                self.assertEqual(scoring._core_task(None, None, items, task, 2), .5 if exact else 1.)
+                self.assertEqual(scoring._core_hits(None, items, task, []), [not exact, True])
                 self.assertEqual(score.call_args.kwargs["track_hits"], exact)
+
+    def test_full_core_bundle(self):
+        root = Path(scoring.BUNDLE)
+        tasks = yaml.safe_load((root / "core.yaml").read_text())["icl_tasks"]
+        self.assertEqual(len({t["label"] for t in tasks}), 22)
+        sizes = [(root / "eval_data" / t["dataset_uri"]).read_bytes().count(b"\n") for t in tasks]
+        self.assertEqual(sum(sizes), 91037)
+
+    def test_core_prompts(self):
+        tok = scoring.load_tokenizer(scoring.TOKENIZER)
+        rng = random.Random(1337)
+        items = [dict(query=f"Question {i}?", choices=["Answer 1", "Answer 2"], gold=i % 2) for i in range(17)]
+        rng.shuffle(items)
+        task = dict(icl_task_type="multiple_choice", num_fewshot=[4], continuation_delimiter="\nAnswer: ")
+        units = list(scoring._core_units(tok, items, task))
+        self.assertEqual(len(units), len(items))
+        for i, (seqs, spans) in enumerate(units):
+            # Independent full-string rendering, sampling without the query in the population.
+            pop = [x for j, x in enumerate(items) if j != i]
+            shots = random.Random(1234 + i).sample(pop, 4)
+            prefix = "".join(x["query"] + "\nAnswer: " + x["choices"][x["gold"]] + "\n\n" for x in shots)
+            expected = [tok.encode(prefix + items[i]["query"] + "\nAnswer: " + c).ids for c in items[i]["choices"]]
+            self.assertEqual([x.tolist() for x in seqs], expected)
+            start = next(j for j, pair in enumerate(zip(*expected)) if pair[0] != pair[1])
+            self.assertEqual(spans, [(start, len(s)) for s in expected])
+        # Schema scores the common suffix. LM scores every continuation token, with no 4096-token crop.
+        task = dict(icl_task_type="schema", num_fewshot=[0])
+        data = [dict(context_options=["The man", "A woman"], continuation="was here")]
+        seqs, spans = next(scoring._core_units(tok, data, task))
+        for seq, (a, b) in zip(seqs, spans):
+            self.assertEqual(tok.decode(seq[a:b]), " was here")
+        task = dict(icl_task_type="language_modeling", num_fewshot=[0])
+        data = [dict(context=" world" * 5200 + " ", continuation="the end")]
+        (seq,), ((a, b),) = next(scoring._core_units(tok, data, task))
+        self.assertGreater(a, 4096)
+        self.assertEqual(tok.decode(seq[a:b]), " the end")
+
+    def test_single_token_options(self):
+        def forward(model, pack, *, track_hits):
+            self.assertEqual(pack.cu, [0, 3, 6, 10])
+            self.assertEqual(pack.rows, [1, 1, 4, 7, 8])
+            self.assertEqual(pack.targets, [4, 5, 6, 7, 8])
+            return torch.tensor([2., 1., 3., 2., 6.])
+
+        units = [([[0, 9, 4], [0, 9, 5]], [(2, 3), (2, 3)]),
+                 ([[0, 9, 6], [0, 9, 7, 8]], [(2, 3), (2, 4)])]
+        with patch.object(scoring, "forward_packed", forward):
+            scores = scoring._score(None, units, multiple_choice=True)
+        self.assertEqual([[s[0] for s in group] for group in scores], [[2., 1.], [3., 4.]])
 
     def test_ranking_and_retry(self):
         with tempfile.TemporaryDirectory() as d:
@@ -91,7 +143,9 @@ class MMLU(unittest.TestCase):
             query, opts = question["query"].split("\nChoices\n")
             gold = question["gold"]
             item = dict(query=query + "\nAnswer:", choices=[o[3:] for o in opts.split("\n")], gold=gold)
-            toks, spans = scoring.build(item, "multiple_choice", " ", [], tok)
+            toks = [tok.encode(item["query"] + " " + c).ids for c in item["choices"]]
+            begin = next((j for j, col in enumerate(zip(*toks)) if len(set(col)) > 1), min(map(len, toks)))
+            spans = [(begin, len(t)) for t in toks]
             options += len(toks)
             start, end = spans[gold]
             targets = toks[gold][start:end]
@@ -103,16 +157,16 @@ class MMLU(unittest.TestCase):
 
         def forward(model, pack, *, track_hits):
             self.assertFalse(track_hits)
-            offset, losses = 0, []
-            for a, b, size in zip(pack.cu, pack.cu[1:], pack.sizes):
-                targets = pack.targets[offset:offset+size]
-                seen.append((pack.tokens[a:b], [r-a for r in pack.rows[offset:offset+size]], targets))
-                losses.append(loss(targets))
-                offset += size
-            return losses, [None] * len(losses)
+            losses = []
+            for t, a, b in zip(pack.tokens, pack.cu, pack.cu[1:]):
+                pos = [i for i, r in enumerate(pack.rows) if a <= r < b]
+                targets = [pack.targets[i] for i in pos]
+                seen.append((t, [pack.rows[i]-a for i in pos], targets))
+                losses.extend([loss(targets)] * len(targets))
+            return torch.tensor(losses, dtype=torch.float64)
 
         with patch.object(scoring, "forward_packed", forward):
             actual = scoring._mmlu_bpb(None, tok, data)
         self.assertEqual((options, len(seen)), (4000, 1000))
         self.assertEqual(seen, expected)
-        self.assertEqual(actual, nats / math.log(2) / nbytes)
+        self.assertAlmostEqual(actual, nats / math.log(2) / nbytes, places=12)

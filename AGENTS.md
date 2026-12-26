@@ -29,7 +29,7 @@ Before publishing, preserve all previously published points and their checkpoint
 
 Each update covers 262,144 positions. The first 11 updates affect the weights and use the original context ramp. The continuous 300-second clock starts afterward and includes later compilation and host overhead. Finish the update crossing the limit. The number of steps can vary. Keep the schedule in `chrysalis/recipe.py` and `train.py`. Checkpoint writing, validation and diagnostics are outside the clock. Report both `wall_s` and `diag_s` and sum `cad` and `diag_cad` for estimated run cost.
 
-Validation averages BPB equally across 20 sources, scoring all 32 rows per source with padding and metadata masked. CORE reports chance-adjusted accuracy across 22 tasks. MMLU scores the gold continuation, GSM8K and MATH score solutions, and HumanEval scores reference code without executing it. These four report BPB. All five diagnostics belong to the same row and never decide a win.
+Validation averages BPB equally across 20 sources, scoring all 32 rows per source with padding and metadata masked. Match [nanochat’s full CORE protocol](https://github.com/karpathy/nanochat/blob/master/nanochat/core_eval.py) on all 91,037 questions. Shuffle each task with seed 1337, draw ordered examples separately for each question with seed 1234 plus its shuffled index, and exclude the question itself. Average the 22 chance-adjusted task accuracies equally. Never cap tasks, shorten prompts or reuse fixed demonstrations to save time. MMLU scores the gold continuation, GSM8K and MATH score solutions, and HumanEval scores reference code without executing it. These four report BPB. All five diagnostics belong to the same row and never decide a win.
 
 ## Rebuilding inputs
 

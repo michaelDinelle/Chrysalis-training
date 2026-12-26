@@ -4,7 +4,7 @@ Train from scratch on one RTX 5090. A trial becomes champion only when its **fin
 
 ![Validation loss and five diagnostics by published model revision](progress.svg)
 
-The first point is the baseline. Each later point is the final champion shipped in one model revision. Intermediate trials and housekeeping commits add no points. CORE measures accuracy relative to chance. Higher is better. The other five charts measure bits per byte. Lower is better.
+The first point is the baseline. Each later point is the final champion shipped in one model revision. Intermediate trials and housekeeping commits add no points. [CORE](https://github.com/karpathy/nanochat/blob/master/dev/LEADERBOARD.md) follows nanochat’s full evaluation across 91,037 questions in 22 tasks. It averages chance-adjusted task accuracy. Higher is better. The other five charts measure bits per byte. Lower is better.
 
 ## Where things live
 
