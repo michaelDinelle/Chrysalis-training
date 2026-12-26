@@ -95,6 +95,28 @@ class History(unittest.TestCase):
             self.assertEqual((self.root/'progress.svg').read_text(),progress.chart(series.snapshot(self.root)))
         self.assertEqual(self.board()['runs'],[])
 
+    def test_live_timed_schedule(self):
+        name = '20991231T235959Z-abcdef'
+        out = self.root/'runs'/name
+        out.mkdir(parents=True)
+        (self.root/'logs').mkdir()
+        with (self.root/'logs/trial.lock').open('w') as lock:
+            lock.write(name)
+            lock.flush()
+            fcntl.lockf(lock, fcntl.LOCK_EX)
+            log = out/'log.jsonl'
+            log.write_text(json.dumps(dict(event="start", step=0, budget_seconds=300,
+                                           args=dict(batch_tokens=100, mix="dclm=1")))+"\n")
+            warm, = self.board()['runs']
+            self.assertEqual(warm['sources'], [])
+            for i in [0, 10]:
+                with log.open('a') as f:
+                    print(json.dumps(dict(step=i, tok_s=5, loss=3, elapsed=1)), file=f)
+                active, = self.board()['runs']
+                self.assertEqual(active['schedule']['steps'], i+1)
+                self.assertTrue(active['sources'])
+                self.assertEqual(active['step'], i+1)
+
     def test_history_shapes(self):
         rows=[]
         best=None
@@ -163,7 +185,7 @@ class History(unittest.TestCase):
         for i, (value, status) in enumerate([(1.0, 'keep'), (1.0, 'discard'), (1.2, 'discard'),
                                              (.9, 'keep'), (1.1, 'discard')], 1):
             name = f"20260101T000000Z-{i:06x}"
-            rows.append(dict(run=name, status=status, val_bpb=value, diag_state="complete",
+            rows.append(dict(run=name, status=status, val_bpb=value, diag_state="complete", geometry=f"shape {i}",
                              checkpoint=f"runs/{name}/final" if status == "keep" else "",
                              **{k: -.1+i*.025 for k in series.COLUMNS}))
         series.write_rows(self.root, rows)
@@ -176,3 +198,11 @@ class History(unittest.TestCase):
         self.assertLess(float(dots[0].get("cy")), float(dots[3].get("cy")))
         self.assertIn("Champion #4", "".join(primary.itertext()))
         self.assertIn("Latest #5", "".join(primary.itertext()))
+        labels = " ".join(t.text for t in primary.findall("{*}text"))
+        self.assertIn("Baseline #1   ·   shape 1", labels)
+        self.assertIn("Champion #4   ·   shape 4", labels)
+        self.assertNotIn("shape 5", labels)
+        for role, dot in (("baseline", dots[0]), ("champion", dots[3])):
+            marker = primary.find(f'{{*}}ellipse[@data-role="{role}"]')
+            for key in ("cx", "cy"):
+                self.assertEqual(marker.get(key), dot.get(key))

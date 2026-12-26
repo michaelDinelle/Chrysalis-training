@@ -78,7 +78,10 @@ export class Run {
   }
 
   schedule(r: Rec = this.head()): Schedule {
-    const a = { ...r.schedule, ...r.args }, c = { layers: r.schedule?.layers, ...r.config }, steps = this.result?.steps ?? this.records.findLast(x => x.event === "done")?.step ?? 0, batch = a.batch_tokens ?? 0;
+    const a = { ...r.schedule, ...r.args }, c = { layers: r.schedule?.layers, ...r.config }, batch = a.batch_tokens ?? 0;
+    // A time budget has no fixed step count. Plot the observed span until the final count lands.
+    const last = this.records.findLast(x => "tok_s" in x && "loss" in x);
+    const steps = this.result?.steps ?? this.records.findLast(x => x.event === "done")?.step ?? (last ? last.step + 1 : 0);
     const bagEnd = this.records.find(x => x.phase === "tok")?.step ?? this.records.findLast(x => x.event === "done")?.bag_updates ?? 0, growStep = a.grow_at ? Math.floor(a.grow_at * steps) : null;
     const layers = c.layers ?? 0, g = c.attn_every ?? 4, grow = this.records.findLast((x) => x.event === "grow");
     const grownLayers = growStep == null ? layers : grow?.layers ?? a.grown_layers ?? 2 * layers - g;
@@ -238,7 +241,7 @@ export class Run {
       started, last, gpuHours: busy / 3600, cost: (busy / 3600) * price,
       params: this.size().params ?? null, active: h.active_non_embed ?? null, schedule: sch,
       bagPhase: sch.bagEnd > 0 ? { from: this.at(0, tr, sch), to: bagEnd } : null,
-      train: tr, val: va, evals: this.evals(tr), evaluating: this.evaluating(now), sources: this.sources(tr, va),
+      train: tr, val: va, evals: this.evals(tr), evaluating: this.evaluating(now), sources: sch.steps > 0 ? this.sources(tr, va) : [],
       config: h.config ?? {}, args: h.args ?? {},
     };
   }

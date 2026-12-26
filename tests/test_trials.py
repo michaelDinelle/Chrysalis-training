@@ -27,7 +27,9 @@ class Lifecycle(unittest.TestCase):
                 return
             step = next(steps)
             meta = dict(step=step, tokens_seen=(step + 20 * (run.BAG - 1)) * run.BATCH)
-            records = [dict(event="start", budget_seconds=300, cold_updates=11, flops_per_token=100),
+            cfg = dict(layers=8, d=256, heads=4, moe_topk=3, moe_experts=128)
+            (out / "settings.json").write_text(json.dumps(dict(config=cfg)))
+            records = [dict(event="start", budget_seconds=300, cold_updates=11, flops_per_token=100, params=1_111_156_062),
                        dict(step=step-1, skipped=0, loss=2),
                        dict(event="done", bag_updates=20, previous=299.9, elapsed=300.1, **meta)]
             (out / "log.jsonl").write_text("\n".join(map(json.dumps, records)))
@@ -50,6 +52,7 @@ class Lifecycle(unittest.TestCase):
             for name in (*run.FROZEN, "chrysalis/kernels/example.py", "chrysalis/model.py", "chrysalis/optim.py"):
                 (root / name).write_text("fixture")
             first = run.trial("baseline", root)
+            self.assertEqual(first["geometry"], "8L × 256d · 4H · MoE 3/128 · 1.11B")
             for change, decision in [("tie", "discard"), ("better", "keep")]:
                 run.prepare(root)
                 self.assertEqual((root / "candidate/model.py").read_text(), "fixture")

@@ -44,11 +44,12 @@ def chart(state):
     rows = [r for r in state["rows"] if r["bench"]]
     n = state["attempts"]
     best = next((r for r in rows if r["run"] == state["champion"]), None)
+    baseline = rows[0] if rows else None
     height = 540 if rows else 108
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="{height}" viewBox="0 0 1080 {height}" role="img" aria-labelledby="title desc">',
         '<title id="title">Chrysalis experiment history</title>',
-        '<desc id="desc">Final scores by experiment, in chronological order. Green marks accepted runs, amber marks other scores. The green staircase tracks the best accepted validation loss. The five diagnostics have independent scales.</desc>',
+        '<desc id="desc">Final scores by experiment, in chronological order. Green marks accepted runs, amber marks other scores. The green staircase tracks the best accepted validation loss. Geometry shows layers × width, query heads, active/total routed experts and stored parameters. The five diagnostics have independent scales.</desc>',
         f'<rect width="1080" height="{height}" rx="12" fill="white"/>',
         '<g font-family="DejaVu Sans,Arial,sans-serif" style="font-variant-numeric:tabular-nums">',
     ]
@@ -73,7 +74,7 @@ def chart(state):
             left, top, width, limit = 24 + (index - 1) * 534, 241, 498, 7
         else:
             left, top, width, limit = 24 + (index - 3) * 356, 385, 320, 5
-        a, b = (63, 194) if primary else (53, 107)
+        a, b = (80, 194) if primary else (53, 107)
         direction = "lower" if arrow == "↓" else "higher"
         add(f'<g id="metric-{index}" transform="translate({left} {top})"><title>{escape(key)} · {direction} is better</title>')
         if not rows:
@@ -81,15 +82,19 @@ def chart(state):
             continue
         pts = [(r, r["bench"][key]) for r in rows if key in r["bench"]]
         if primary:
-            text(0, 36, label, 24, INK, 700)
-            text(220, 36, f"{arrow}  {unit}", 17)
+            text(0, 30, label, 24, INK, 700)
+            text(219, 30, f"{arrow}  {unit}", 17)
             if best != rows[-1]:
-                text(692, 36, f'Latest #{rows[-1]["experiment"]} · {pts[-1][1]:.6f}', 17, OTHER, 400, "end")
+                text(663, 30, f'Latest #{rows[-1]["experiment"]} · {pts[-1][1]:.6f}', 17, OTHER, 400, "end")
             if best:
-                text(width-143, 36, f'Champion #{best["experiment"]}', 17, GREEN, 400, "end")
-                text(width, 37, f'{best["bench"][key]:.6f}', 23, GREEN, 700, "end")
+                text(width-143, 30, f'Champion #{best["experiment"]}', 17, GREEN, 400, "end")
+                text(width, 31, f'{best["bench"][key]:.6f}', 23, GREEN, 700, "end")
             else:
-                text(width, 36, "No champion", 18, MUTED, 400, "end")
+                text(width, 30, "No champion", 18, MUTED, 400, "end")
+            if baseline.get("geometry"):
+                text(0, 58, f'Baseline #{baseline["experiment"]}   ·   {baseline["geometry"]}', 16, INK)
+            if best and best != baseline and best.get("geometry"):
+                text(width, 58, f'Champion #{best["experiment"]}   ·   {best["geometry"]}', 16, GREEN, 600, "end")
             text(0, b+25, "Experiment", 15)
         else:
             text(0, 30, label, 18, INK, 700)
@@ -148,6 +153,10 @@ def chart(state):
             i = r["experiment"]
             fill = GREEN if r["status"] == "keep" else OTHER
             title = escape(f'#{i} · {r["run"]} · {key} · {v} · {r["status"]}')
+            if primary and r in (baseline, best):
+                role = "baseline" if r == baseline else "champion"
+                title += " · " + escape(r.get("geometry", ""))
+                add(f'<ellipse data-role="{role}" cx="{x(i):.3f}" cy="{y(v):.3f}" rx="{radius+2.4:.2f}" ry="{radius+2.4:.2f}" fill="none" stroke="{INK if r == baseline else GREEN}" stroke-width="1.6"/>')
             add(f'<circle data-experiment="{i}" data-value="{v}" cx="{x(i):.3f}" cy="{y(v):.3f}" r="{radius:.2f}" fill="{fill}" stroke="white" stroke-width="{min(1.6, radius/3):.2f}"><title>{title}</title></circle>')
         add("</g>")
     add("</g></svg>")

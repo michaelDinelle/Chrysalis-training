@@ -1,7 +1,9 @@
+import math
+
 import torch
 
 from chrysalis.kernels import muon
-from .model import MoE, Proj, mult_ids
+from .model import MoE, Proj, mult_ids, mults as weight_pairs, pull_backs
 
 LR, WD, BETAS, EMBED_LR, MUON_WD, QUERY_LR, MOMENTUM = 0.004, 0.1, (0.9, 0.95), 0.1, 0.35, 0.0004, 0.98
 NS_STEPS = [(8.156554524902461, -22.48329292557795, 15.878769915207462),
@@ -41,12 +43,12 @@ def zero_grads(model):
         p.grad = g.zero_()
 
 
-class SmallGrads:
-    def __init__(self, model, max_numel=2**20):
-        self.params = [p for n, p in model.named_parameters()
+class _GroupGrads:
+    def __init__(self, named, max_numel=2**20):
+        self.params = [p for n, p in named
                        if p.requires_grad and p.numel() < max_numel and not n.endswith(GRAD_IN_PLACE)]
         small = {id(p) for p in self.params}
-        self.big = [p for n, p in model.named_parameters()
+        self.big = [p for n, p in named
                     if p.requires_grad and id(p) not in small and not n.endswith(OWN_GRAD)]
         self.acc, self.owned = None, set()
 
@@ -72,6 +74,45 @@ class SmallGrads:
         self.acc = None
 
 
+# Eight microbatches still comprise one 262,144-position outer update.
+RATE = 4
+
+
+class SmallGrads:
+    """Give the dense trunk its own optimizer clock inside an outer update."""
+    def __init__(self, model):
+        slow, fast, self.pairs, self.outer_muon, self.opts = model.cadence
+        self.slow, self.fast = _GroupGrads(slow), _GroupGrads(fast)
+        self.params = [p for _, p in fast]
+        excluded = {id(p) for _, mu in self.pairs for p in mu.parameters()}
+        self.clip = [p for p in self.params if id(p) not in excluded]
+        self.micro = 0
+
+    @torch.no_grad()
+    def collect(self):
+        self.slow.collect()
+        self.fast.collect()
+        self.micro += 1
+        if self.micro % (8 // RATE):
+            return
+        # Each loss was divided by eight. Average just this group of microbatches.
+        self.fast.release()
+        torch._foreach_mul_([p.grad for p in self.params if p.grad is not None], float(RATE))
+        pull_backs(self.pairs)
+        if not math.isfinite(clip_grads(self.clip, 0.5)):
+            raise RuntimeError("nonfinite dense gradient")
+        self.opts[0].param_groups[0]["momentum"] = self.outer_muon.param_groups[0]["momentum"]
+        for opt in self.opts:
+            opt.step()
+            opt.zero_grad(set_to_none=True)
+        self.fast.owned.clear()
+
+    def release(self):
+        if self.micro != 8:
+            raise ValueError("expected eight microbatches per outer update")
+        self.slow.release()
+
+
 class Muon(torch.optim.Optimizer):
     def __init__(self, params_blocks, lr):
         super().__init__([p for p, _ in params_blocks], dict(lr=lr, lr_max=lr, momentum=MOMENTUM, weight_decay=MUON_WD))
@@ -85,7 +126,8 @@ class Muon(torch.optim.Optimizer):
     @torch.no_grad()
     def step(self):
         group = self.param_groups[0]
-        lr, mom = group["lr"], group["momentum"]
+        lr = group["lr"]
+        mom = 0.85 + (group["momentum"] - 0.85) * (0.08 / 0.13)
         decay = group["weight_decay"] * lr / group["lr_max"]
         for shape, all_params in self.by_shape.items():
             chunk, size = [], 0
@@ -163,6 +205,8 @@ def build(model):
             mome.append(p)
         elif name == "bigram.table":
             rows.append(p)
+        elif name == "head.weight":
+            continue
         elif name == "embed.weight":
             embed.append(p)
         elif name.endswith(("dar1.query", "dar2.query", "final_dar")):
@@ -172,6 +216,7 @@ def build(model):
             (no_decay if (p.ndim < 2 and not name.endswith(".w")) or dar
              else decay).append(p)
     groups = [dict(params=decay, weight_decay=weight_decay, lr_max=lr), dict(params=no_decay, weight_decay=0.0, lr_max=lr)]
+    groups.append(dict(params=[model.head.weight], weight_decay=weight_decay, lr_max=0.0069))
     if mome:
         groups.append(dict(params=mome, rows=True, weight_decay=0.001, betas=(0.0, 0.995),
                            lr_max=0.2 * (model.c.d / 768) ** -0.5))
@@ -188,14 +233,35 @@ def build(model):
                    dict(params=[p for n, p in pointer if n != "pointer.qk"], weight_decay=0.0, betas=(0.9, 0.99), lr_max=lr)]
     if multipliers:
         groups.append(dict(params=multipliers, weight_decay=2e-3, lr_max=lr))
-    adamw = AdamW([g for g in groups if g["params"]], lr=lr, betas=betas, eps=1e-10, fused=True)
-    for g in adamw.param_groups:
-        g["lr"] = g["lr_max"]
-    return Muon(projs, LR), adamw
+    # Routed weights, their multipliers, routers and sparse tables see the full batch.
+    slow, fast = [], []
+    for name, p in model.named_parameters():
+        large = name.endswith(("w_gu", "w_down", ".router.weight", ".table"))
+        (slow if large or ".mult_gu." in name or ".mult_down." in name else fast).append((name, p))
+    slow_ids = {id(p) for _, p in slow}
+
+    def optimizers(outer):
+        freq = 1 if outer else RATE
+        selected = lambda p: (id(p) in slow_ids) == outer
+        matrices = Muon([(p, shape) for p, shape in projs if selected(p)], 0.0055)
+        matrices.param_groups[0]["weight_decay"] /= freq
+        parts = []
+        for g in groups:
+            ps = [p for p in g["params"] if selected(p)]
+            if ps:
+                parts.append(dict(g, params=ps, lr=g["lr_max"], weight_decay=g["weight_decay"] / freq))
+        return matrices, AdamW(parts, lr=lr, betas=betas, eps=1e-10, fused=True)
+
+    outer = optimizers(True)
+    inner = optimizers(False)
+    outer[0].inner = inner
+    pairs = [(p, mu) for p, mu in weight_pairs(model) if id(p) not in slow_ids]
+    model.cadence = slow, fast, pairs, outer[0], inner
+    return outer
 
 
 def set_lr(opts, frac):
-    for opt in opts:
+    for opt in (*opts, *opts[0].inner):
         for g in opt.param_groups:
             g["lr"] = g["lr_max"] * frac
 

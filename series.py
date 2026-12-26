@@ -19,7 +19,7 @@ COLUMNS = {
 METRICS = tuple(COLUMNS.values())
 FIELDS = ["run", "parent", "status", "val_bpb", *COLUMNS,
           "diag_state", "steps", "tokens", "seconds", "wall_s", "diag_s", "positions_s",
-          "flops", "usd_h", "cad", "diag_cad", "gpu", "source", "checkpoint", "description"]
+          "flops", "usd_h", "cad", "diag_cad", "gpu", "source", "checkpoint", "geometry", "description"]
 SOURCES = ("model.py", "optim.py")
 PRIMARY = "Validation bits per byte"
 
@@ -186,7 +186,7 @@ def snapshot(root=ROOT):
             points.append(dict(experiment=number, bpb=bench[PRIMARY]))
         started = datetime.strptime(row["run"][:16], "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
         visible.append(dict(run=row["run"], experiment=number, status=row["status"],
-                            state="done" if bench else "stopped", bench=bench,
+                            state="done" if bench else "stopped", bench=bench, geometry=row["geometry"],
                             diag_state=row["diag_state"], started=started.timestamp(),
                             finished=started.timestamp() + float(row["wall_s"] or 0),
                             steps=int(row["steps"] or 0), tokens=int(row["tokens"] or 0),

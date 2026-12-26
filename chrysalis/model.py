@@ -2,6 +2,8 @@ import math
 from dataclasses import dataclass
 
 import torch
+import triton
+import triton.language as tl
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -10,14 +12,14 @@ from chrysalis.kernels import fp8
 import torch.nn.attention.varlen  # noqa: F401 - registers the varlen attention operators
 from chrysalis.kernels.depth_attn import dar_attn, dar_layer, dar_read2, dar_write
 from chrysalis.kernels.moe_balance import quantile_balance
-from chrysalis.kernels.grouped_gemm import FP8, grouped_linear, grouped_linear_mx, quantize_weight_mx, tile_map
+from chrysalis.kernels.grouped_gemm import FP8, _gmm, _weight_grad, grouped_linear, grouped_linear_mx, quantize_weight_mx, tile_map
 from chrysalis.kernels.linear_ce import linear_softcap_ce
 from chrysalis.kernels.rows import add_rows
 from chrysalis.kernels.copy import copy_pointer
 
 
 VOCAB, HEADS, HEAD_DIM, KV_HEADS, ATTN_EVERY = 65536, 4, 128, 2, 4
-ROPE_FRAC, ROPE_THETA, SOFTCAP = 0.5, 100_000.0, 10.0
+ROPE_FRAC, ROPE_THETA, SOFTCAP = 0.5, 100_000.0, 15.0
 EXPERTS, TOPK, MOE_SCALE, COPY_ID = 128, 3, 2.5, 1
 MOME_ROWS, MOME_SLOTS, MOME_GROUP = 32768, 24, 2
 TOKENIZER = "tokenizer"
@@ -238,9 +240,14 @@ class MoME(nn.Module):
     def __init__(self, c, heads, hd):
         super().__init__()
         self.rows, self.slots, self.heads = MOME_ROWS, MOME_SLOTS, heads
+        self.table = nn.Parameter(torch.zeros(self.rows, self.slots, hd))
+        self.post = Proj(heads * hd, c.d)
+        with torch.no_grad():
+            nn.init.eye_(self.post.weight).mul_(0.25)
+        # Distinct routes are essential when a memory table starts at zero.
+        self.gate = Proj(c.d, heads * self.slots)
         s = (3 / c.d) ** 0.5
-        self.table = nn.Parameter(torch.empty(self.rows, self.slots, hd).uniform_(-s, s))
-        self.gate = Proj(c.d, heads * self.slots, zero=True)
+        nn.init.uniform_(self.gate.weight, -s, s)
         self.gate.bias = nn.Parameter(torch.zeros(heads * self.slots))
         self.mix = Proj(32, heads, zero=True)
         self.register_buffer("row_of", torch.arange(VOCAB) // MOME_GROUP)
@@ -303,8 +310,6 @@ class Attention(nn.Module):
         g = self.gate(x)
         q, k, v = self.qkv(x).view(n, -1, self.hd).split([self.h, self.kvh, self.kvh], dim=1)
         k = self.canon(k.reshape(n, -1), seq).view_as(k)
-        if idx is not None:
-            v = v + self.mome(x, idx).to(v.dtype)
         q = rope(self.qn(q), seq.pos, ROPE_FRAC, ROPE_THETA)
         k = rope(self.kn(k), seq.pos, ROPE_FRAC, ROPE_THETA)
         q, k = q.to(v.dtype), k.to(v.dtype)
@@ -317,9 +322,11 @@ class LinearAttention(nn.Module):
         super().__init__()
         from fla.modules import ShortConvolution
 
-        self.h, self.hd = HEADS, HEAD_DIM
-        self.qkv = Proj(c.d, 3 * self.h * self.hd, heads=3 * self.h)
-        self.conv = ShortConvolution(3 * self.h * self.hd, kernel_size=4, activation="silu")
+        # Keep value bandwidth while halving key width and recurrent state.
+        self.h, self.dk, self.hd = HEADS, HEAD_DIM // 2, HEAD_DIM
+        dims = self.h * (2 * self.dk + self.hd)
+        self.qkv = Proj(c.d, dims, heads=dims // self.hd)
+        self.conv = ShortConvolution(dims, kernel_size=4, activation="silu")
         self.b = Linear(c.d, self.h, bias=False)
         self.a = Linear(c.d, self.h, bias=False)
         self.A_log = nn.Parameter(torch.empty(self.h).uniform_(1, 16).log())
@@ -328,24 +335,29 @@ class LinearAttention(nn.Module):
         self.onorm = RMSNorm(self.hd)
         self.gate = Linear(c.d, self.h * self.hd, bias=False)
         self.o = Proj(self.h * self.hd, c.d, zero=True)
-        self.h0 = nn.Parameter(torch.zeros(self.h, self.hd, self.hd))
+        self.h0 = nn.Parameter(torch.zeros(self.h, self.dk, self.hd))
 
     def _gate(self, g):
         return torch.sigmoid(g.view(-1, self.h, self.hd))
 
-    def forward(self, x, seq, idx=None):
+    def initial(self, seq):
+        # FLA requires contiguous state. Materialize it only once per block.
+        return self.h0.expand(seq.cu64.shape[0] - 1, -1, -1, -1).contiguous()
+
+    def forward(self, x, seq, idx=None, h0=None):
         from fla.ops.gated_delta_rule import chunk_gated_delta_rule
         from chrysalis.kernels import gdn  # noqa: F401 - sets the FLA tile choices on first use.
 
         n = x.shape[0]
         gate = self.gate(x)
         qkv, _ = self.conv(self.qkv(x)[None], cu_seqlens=seq.cu64, cu_seqlens_cpu=seq.cu_cpu, chunk_indices=seq.chunks)
-        q, k, v = qkv.view(1, n, 3, self.h, self.hd).unbind(2)
+        q, k, v = qkv.split((self.h * self.dk, self.h * self.dk, self.h * self.hd), dim=-1)
+        q, k, v = (z.view(1, n, self.h, -1) for z in (q, k, v))
         bf = torch.bfloat16
         q, k, v = F.normalize(q.float(), dim=-1).to(bf), F.normalize(k.float(), dim=-1).to(bf), v.to(bf)
         beta = torch.sigmoid(self.b(x).float())[None].to(bf)
         g = -self.A_log.exp() * F.softplus(self.a(x).float() + self.dt_bias)
-        h0 = self.h0.expand(seq.cu64.shape[0] - 1, -1, -1, -1)
+        h0 = self.initial(seq) if h0 is None else h0
         o, _ = chunk_gated_delta_rule(q, k, v, g[None].to(bf), beta, initial_state=h0, cu_seqlens=seq.cu64,
                                       cu_seqlens_cpu=seq.cu_cpu)
         o = self.onorm(o[0]) * self._gate(gate)
@@ -411,7 +423,7 @@ def bigram_rows(x, prev, rows):
 class Bigram(nn.Module):
     def __init__(self, c):
         super().__init__()
-        self.table = nn.Parameter(torch.zeros(5 * VOCAB, c.d, dtype=torch.bfloat16))
+        self.table = nn.Parameter(torch.zeros(3145728, c.d, dtype=torch.bfloat16))
         self.lam = nn.Parameter(torch.tensor(0.1))
 
     def forward(self, idx, seq):
@@ -426,6 +438,122 @@ class Bigram(nn.Module):
             ok = (idx >= 0).unsqueeze(-1)
             e = (e * ok).sum(1) / ok.sum(1).clamp(min=1)
         return self.lam * e
+
+
+# NVFP4 on SM120. Two E2M1 values per byte, E4M3 scales over groups of
+# sixteen. The backward pass consumes the rounded operands in BF16.
+WEIGHT_GAIN = 256.0
+
+
+@triton.jit
+def _round16(group, scale, GAIN: tl.constexpr, BLOCK: tl.constexpr):
+    scaled = group * (GAIN / scale.to(tl.float32))[:, None]
+    lo, hi = tl.split(tl.reshape(scaled, (BLOCK // 2, 2)))
+    q, a, b = tl.inline_asm_elementwise(
+        "{ .reg .b8 pair; .reg .b32 halves;"
+        " cvt.rn.satfinite.e2m1x2.f32 pair, $4, $3; cvt.u32.u8 $0, pair;"
+        " cvt.rn.f16x2.e2m1x2 halves, pair; mov.b32 {$1, $2}, halves; }",
+        constraints="=r,=h,=h,f,f", args=[lo, hi],
+        dtype=(tl.uint32, tl.float16, tl.float16), is_pure=True, pack=1,
+    )
+    vals = tl.reshape(tl.join(a, b), (BLOCK // 16, 16)).to(tl.float32)
+    rounded = vals * (scale.to(tl.float32) / GAIN)[:, None]
+    return q, rounded
+
+
+@triton.jit
+def _pack_nvfp4(X, Q, S, Rounded, count, GAIN: tl.constexpr, BLOCK: tl.constexpr, SQUARE: tl.constexpr):
+    block = tl.program_id(0)
+    ix = block * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(X + ix, mask=ix < count, other=0.).to(tl.float32)
+    if SQUARE:
+        x = tl.maximum(0.0, x)
+        x = (x * x).to(tl.bfloat16).to(tl.float32)
+    group = tl.reshape(x, (BLOCK // 16, 16))
+    peak = tl.max(tl.abs(group), 1) * GAIN
+    scale = tl.clamp(peak / 6., 2.**-9, 448.).to(tl.float8e4nv)
+    q, rounded = _round16(group, scale, GAIN, BLOCK)
+    if GAIN == 256.0:
+        # Four Over Six on weights. Reuse the choice for all microbatches.
+        s4 = tl.clamp(peak / 4., 2.**-9, 448.).to(tl.float8e4nv)
+        q4, r4 = _round16(group, s4, GAIN, BLOCK)
+        err4, err6 = r4 - group, rounded - group
+        better = tl.sum(err4 * err4, 1) < tl.sum(err6 * err6, 1)
+        scale = tl.where(better, s4.to(tl.float32), scale.to(tl.float32)).to(tl.float8e4nv)
+        rounded = tl.where(better[:, None], r4, rounded)
+        pairs = tl.where(better[:, None], tl.reshape(q4, (BLOCK // 16, 8)), tl.reshape(q, (BLOCK // 16, 8)))
+        q = tl.reshape(pairs, (BLOCK // 2,))
+    tl.store(Rounded + ix, tl.reshape(rounded, (BLOCK,)), mask=ix < count)
+    iq = block * (BLOCK // 2) + tl.arange(0, BLOCK // 2)
+    iscale = block * (BLOCK // 16) + tl.arange(0, BLOCK // 16)
+    tl.store(Q + iq, q.to(tl.uint8), mask=iq < count // 2)
+    tl.store(S + iscale, scale, mask=iscale < count // 16)
+
+
+def pack_nvfp4(x, gain, square=False):
+    assert x.is_contiguous() and x.shape[-1] % 16 == 0
+    q = torch.empty(x.numel() // 2, device=x.device, dtype=torch.uint8)
+    s = torch.empty(x.numel() // 16, device=x.device, dtype=torch.float8_e4m3fn)
+    rounded = torch.empty_like(x, dtype=torch.bfloat16)
+    _pack_nvfp4[(triton.cdiv(x.numel(), 2048),)](x, q, s, rounded, x.numel(), gain, 2048, square, num_warps=4)
+    return q, s, rounded
+
+
+@triton.jit
+def _expert_nvfp4(A, B, SA, SB, C, Experts, Row, Offsets, Order, N: tl.constexpr, K: tl.constexpr,
+             GATHER: tl.constexpr, INV: tl.constexpr, BK: tl.constexpr):
+    tile = tl.program_id(1)
+    e = tl.load(Experts + tile)
+    if e < 0:
+        return
+    m = tl.load(Row + tile) + tl.arange(0, 128)
+    valid = m < tl.load(Offsets + e + 1)
+    n = tl.program_id(0) * 128 + tl.arange(0, 128)
+    order = tl.load(Order + m, mask=valid, other=0)
+    src = order if GATHER else tl.where(valid, m, 0)
+    dst = m if GATHER else order
+    w = e * N + tl.minimum(n, N - 1)
+    acc = tl.zeros((128, 128), tl.float32)
+    for i in range(0, K, BK):
+        k = i // 2 + tl.arange(0, BK // 2)
+        s = i // 16 + tl.arange(0, BK // 16)
+        a = tl.load(A + src[:, None] * (K // 2) + k[None, :], k[None, :] < K // 2, other=0)
+        b = tl.load(B + w[:, None] * (K // 2) + k[None, :], k[None, :] < K // 2, other=0)
+        sa = tl.load(SA + src[:, None] * (K // 16) + s[None, :], s[None, :] < K // 16, other=0.)
+        sb = tl.load(SB + w[:, None] * (K // 16) + s[None, :], s[None, :] < K // 16, other=0.)
+        acc = tl.dot_scaled(a, sa, "e2m1", tl.trans(b), sb, "e2m1", acc)
+    tl.store(C + dst[:, None] * N + n[None, :], acc * INV, mask=valid[:, None] & (n[None, :] < N))
+
+
+class ExpertLinear(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, cache, offsets, experts, rows, grad, x_rows, inverse, y_rows, stage):
+        weight, ws, wb = cache
+        # Squared ReLU in the down projection has a much larger range.
+        gain = 32.0 if x_rows is not None else 2.0
+        a, sa, xb = pack_nvfp4(x.contiguous(), gain, x_rows is None)
+        ctx.save_for_backward(xb, wb, offsets, experts, rows, grad, x_rows, inverse, y_rows, stage,
+                              x if x_rows is None else None)
+        n, k = w.shape[1:]
+        order = x_rows if x_rows is not None else y_rows
+        out = torch.empty(order.shape[0], n, device=x.device, dtype=torch.bfloat16)
+        _expert_nvfp4[(triton.cdiv(n, 128), experts.numel())](
+            a, weight, sa, ws, out, experts, rows, offsets, order, n, k, x_rows is not None,
+            1.0 / (gain * WEIGHT_GAIN), 256, num_warps=4, num_stages=1,
+        )
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        xb, wb, offs, experts, rows, gacc, x_rows, inv, y_rows, stage, gu = ctx.saved_tensors
+        g = grad.contiguous()
+        gx = _gmm(g, wb, offs, (experts, rows), transpose_b=False, a_rows=y_rows)
+        if x_rows is not None:
+            gx = gx[inv].view(xb.shape[0], -1, xb.shape[1]).sum(1)
+        else:
+            gx = gx * (2 * F.relu(gu))
+        gw = _weight_grad(ctx, g, xb, offs, wb.shape[0], gacc, g_rows=y_rows, x_rows=x_rows, stage=stage)
+        return gx, gw, None, None, None, None, None, None, None, None, None
 
 
 class MoE(nn.Module):
@@ -445,7 +573,7 @@ class MoE(nn.Module):
         self._synced = None
         self.stage = {"gu": None, "down": None}
         self.mult_gu = self.mult_down = None
-        self.fp8 = False
+        self.fp8 = self.nv4 = False
         self.shared = MLP(Config(c.d, c.layers, f))
 
     def _act(self, gu):
@@ -459,7 +587,10 @@ class MoE(nn.Module):
                 if w.grad is None and w.requires_grad:
                     w.grad = torch.zeros_like(w)
                     self.stage[name] = torch.empty_like(w, dtype=torch.bfloat16) if w.is_cuda else None
-        key = (fp8._steps[0],) + tuple((w._version, w.data_ptr()) for w in (self.w_gu, self.w_down))
+        # Inner dense updates leave the routed parameters unchanged.
+        key = tuple((w._version, w.data_ptr()) for w in (self.w_gu, self.w_down))
+        if self.mult_gu is not None:
+            key += tuple(p._version for mu in (self.mult_gu, self.mult_down) for p in (mu.r, mu.c))
         if key != self._synced:
             for name in ("gu", "down"):
                 self.cache(name, getattr(self, "w_" + name))
@@ -469,11 +600,23 @@ class MoE(nn.Module):
     def cache(self, name, w):
         mu = getattr(self, "mult_" + name)
         w = w if mu is None else mu.effective(w)
-        if self.fp8:
+        if self.nv4:
+            vals = pack_nvfp4(w.contiguous(), WEIGHT_GAIN)
+            for buf, val in zip(("w4_", "s4_", "wb_"), vals):
+                getattr(self, buf + name).copy_(val)
+        elif self.fp8:
             for buf, val in zip(("w8_", "ws_", "w8t_", "wts_"), quantize_weight_mx(w)):
                 getattr(self, buf + name).copy_(val)
         else:
             getattr(self, "wb_" + name).copy_(w)
+
+    def use_nvfp4(self):
+        self.nv4, self._synced = True, None
+        for name in ("gu", "down"):
+            w = getattr(self, "w_" + name)
+            for key, width, dtype in (("w4_", 2, torch.uint8), ("s4_", 16, FP8)):
+                buf = torch.empty(w.numel() // width, dtype=dtype, device=w.device)
+                self.register_buffer(key + name, buf, persistent=False)
 
     def use_fp8(self):
         self.fp8, self._synced = True, None
@@ -511,10 +654,14 @@ class MoE(nn.Module):
 
     def _experts(self, xb, order, inv, offs, tiles):
         gu = self._grouped("gu", xb, offs, tiles, x_rows=(order // self.k).int(), inv=inv)
-        return self._grouped("down", self._act(gu), offs, tiles, y_rows=order.int())
+        return self._grouped("down", gu if self.nv4 else self._act(gu), offs, tiles, y_rows=order.int())
 
     def _grouped(self, name, x, offs, tiles, **rows):
         w = getattr(self, "w_" + name)
+        if self.nv4:
+            cached = tuple(getattr(self, key + name) for key in ("w4_", "s4_", "wb_"))
+            return ExpertLinear.apply(x, w, cached, offs, *tiles, w.grad, rows.get("x_rows"),
+                                      rows.get("inv"), rows.get("y_rows"), self.stage[name])
         if self.fp8:
             wq = tuple(getattr(self, buf + name) for buf in ("w8_", "ws_", "w8t_", "wts_"))
             return grouped_linear_mx(x, w, wq, offs, tiles, w.grad, stage=self.stage[name], **rows)
@@ -546,6 +693,7 @@ class Block(nn.Module):
         super().__init__()
         self.n1, self.n2 = GatedNorm(c.d, c.d // 8), GatedNorm(c.d, c.d // 8)
         self.mix = Attention(c) if full else LinearAttention(c)
+        self.loop = False
         self.mlp = MoE(c) if moe else MLP(c)
         self.canon = Canon(c.d)
         self.dar1, self.dar2 = DualRes(c.d, keep=False), DualRes(c.d, keep=True)
@@ -555,9 +703,23 @@ class Block(nn.Module):
 
     def forward(self, x, seq, idx, depth):
         beta, o, lse, q, dtype = depth
-        u, d = self.mix(self.n1(x), seq, idx), self.dar2
+        d = self.dar2
+        if self.loop:
+            # Two tied half-steps. Each visit restarts at the document boundary.
+            h0 = self.mix.initial(seq)
+            u = self.mix(self.n1(x), seq, idx, h0)
+            v = self.mix(self.n1(x + 0.5 * u), seq, idx, h0)
+            u = 0.5 * (u + v)
+        else:
+            u = self.mix(self.n1(x), seq, idx)
         x, beta2, rho = dar_read2(o, lse, u, beta, None, q, d.w, d.bias, d.scale, d.keep_w, d.keep_bias, d.keep_scale)
-        return dar_write(u, beta, None, rho, beta2, self.canon(self.mlp(self.n2(x)), seq), dtype)
+        h = self.n2(x)
+        ff = self.canon(self.mlp(h), seq)
+        if isinstance(self.mix, Attention) and idx is not None:
+            # Read lexical memory using this token's context after global attention.
+            memory = self.mix.mome
+            ff = ff + memory.post(memory(h, idx).flatten(1)).to(ff.dtype)
+        return dar_write(u, beta, None, rho, beta2, ff, dtype)
 
 
 class Pointer(nn.Module):
@@ -599,6 +761,9 @@ class Model(nn.Module):
         self.embed = Embedding(VOCAB, c.d)
         self.blocks = nn.ModuleList(Block(c, full=i % ATTN_EVERY == ATTN_EVERY - 1, moe=i >= 1 and i % 2 == 1)
                                     for i in range(c.layers))
+        # Refine the state immediately before each global attention layer.
+        for i in range(ATTN_EVERY - 2, c.layers - 1, ATTN_EVERY):
+            self.blocks[i].loop = True
         self.final_dar = nn.Parameter(dual_query(c.d))
         self._blocks = list(self.blocks)
         self.norm = RMSNorm(c.d)
@@ -621,6 +786,11 @@ class Model(nn.Module):
         self.eff_layers = [m for m in self.modules() if isinstance(m, (Linear, Embedding, Pointer)) and m.mult is not None]
 
     def forward(self, idx, seq, targets=None):
+        # Finish the full-vocabulary phase with higher-precision experts.
+        if isinstance(targets, dict) and targets.get("fp8", False):
+            for m in self.moes:
+                if m.nv4:
+                    m.nv4, m._synced = False, None
         h = self.trunk(idx, seq)
         if targets is None:
             return self.predict(h, idx, seq)
@@ -628,9 +798,31 @@ class Model(nn.Module):
         opts = dict(weights=t.get("weights"), candidates=t.get("candidates"), copy=COPY_ID)
         if t["y"].dim() == 1:
             opts["p_copy"], opts["a_sink"] = self.pointer(h, idx, t["y"], seq)
+        if opts["candidates"] is not None:
+            return self.sampled_head(h, t["ids"], opts)
         fp8 = t.get("fp8", False)
         return linear_softcap_ce(h.to(torch.bfloat16), self.head.weight, t["ids"], SOFTCAP, accumulate=True, chunk=4096,
                                  fp8=fp8, fp8_weight=self._head8() if fp8 else None, **opts)
+
+    def sampled_head(self, h, ids, opts):
+        # Reuse the full head scale for all eight microbatches. Rotate the copy
+        # column to slot zero on device, keeping masked targets out of the loss.
+        cand = opts.pop("candidates")
+        n = cand.numel()
+        pos = torch.arange(n, device=h.device)
+        col = pos.new_full((VOCAB,), -1).scatter_(0, cand, pos)
+        copy = col[COPY_ID]
+        torch._assert_async(copy >= 0, "copy token missing")
+        selected = cand[(pos + copy) % n]
+        lookup = col[ids.clamp_min(0)]
+        mapped = torch.where((ids < 0) | (lookup < 0), -1, (lookup - copy) % n)
+        opts["copy"] = 0
+        w = self.head.weight
+        sub = _Rows.apply(w, selected, w)
+        w8, _, inv = self._head8()
+        block = w8.view(torch.uint8).index_select(0, selected).view(w8.dtype)
+        return linear_softcap_ce(h.to(torch.bfloat16), sub, mapped, SOFTCAP, chunk=4096, fp8=True,
+                                 fp8_weight=(block, block.t().contiguous(), inv), **opts)
 
     @torch.no_grad()
     def merge(self):
@@ -730,6 +922,10 @@ def matmul_params(model, blocks_only=False):
             continue
         share = TOPK / EXPERTS if n.split(".")[-1] in ("w_gu", "w_down") else 1
         total += p.numel() * share
+    # Count repeated mixer work once more, without increasing stored parameters.
+    for b in model.blocks:
+        if b.loop:
+            total += sum(p.numel() for mod in (b.n1, b.mix) for p in mod.parameters() if id(p) not in merged)
     return int(total)
 
 
@@ -756,6 +952,11 @@ def to_fp8(model):
     for m in model.modules():
         if isinstance(m, MoE) and m.w_gu.shape[2] >= 768:
             m.use_fp8()
+    # Keep the final routed block, routers, updates and scoring in higher precision.
+    if model.head.weight.is_cuda and torch.cuda.get_device_capability() == (12, 0):
+        for m in model.moes[:-1]:
+            if not m.fp8:
+                m.use_nvfp4()
     return model
 
 

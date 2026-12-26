@@ -97,9 +97,21 @@ def child(out, args, timeout, **kwargs):
 
 def process(out, script, timeout):
     env = {**os.environ, "OMP_NUM_THREADS": "4", "TORCHINDUCTOR_COMPILE_THREADS": "4", "PYTHONPATH": ""}
+    # Leave room for the final FP32 average of the large embedding table.
+    if script == "train" and "PYTORCH_CUDA_ALLOC_CONF" not in env:
+        env.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
     with (out / (script + ".log")).open("w") as f:
         child(out, [sys.executable, "-B", script + ".py"], timeout,
               env=env, stdout=f, stderr=subprocess.STDOUT)
+
+
+def geometry(out, start):
+    """Record the trained dimensions once, while the run files exist."""
+    c = json.loads((out / "settings.json").read_text())["config"]
+    n = start["params"]
+    size = f"{n / 1e9:.2f}B" if n >= 1e9 else f"{n / 1e6:.1f}M"
+    moe = f" · MoE {c['moe_topk']}/{c['moe_experts']}" if c.get("moe_experts") else ""
+    return f"{c['layers']}L × {c['d']}d · {c['heads']}H{moe} · {size}"
 
 
 def measured(out):
@@ -133,6 +145,7 @@ def measured(out):
         seconds=end["elapsed"],
         positions_s=round((steps - COLD) * BATCH / end["elapsed"]),
         flops=round(steps * BATCH * start["flops_per_token"]),
+        geometry=geometry(out, start),
     )
 
 
