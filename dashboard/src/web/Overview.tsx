@@ -21,8 +21,6 @@ const refsFor = (best: number | null): Ref[] => {
 const BENCH: Record<string, { sub: string; hint: string; y: string; core?: boolean }> = {
   CORE: { sub: "22 tasks, fixed few-shot examples", y: "centered accuracy", core: true,
     hint: "DCLM's 22-task suite, each task's few-shot examples fixed and computed once (the standard draws them per question and reads lower); 0 = chance, 1 = perfect; higher is better" },
-  "CORE answer loss": { sub: "lower is better", y: "nats per token",
-    hint: "loss on the correct answers of the same 22 tasks; moves smoothly even while accuracy is near chance" },
   "MMLU bits per byte": { sub: "lower is better", y: "bits per byte",
     hint: "loss on the correct answer's text, per byte; moves while accuracy is still near chance" },
   "GSM8K bits per byte": { sub: "lower is better", y: "bits per byte",

@@ -13,7 +13,7 @@ import progress
 import run
 import series
 
-KEYS = {"CORE", "CORE answer loss", "MMLU bits per byte",
+KEYS = {"CORE", "MMLU bits per byte",
         "GSM8K bits per byte", "MATH bits per byte", "HumanEval bits per byte",
         "Validation bits per byte"}
 
@@ -24,7 +24,8 @@ class Evaluation(unittest.TestCase):
             state = json.load(response)
         self.assertEqual(Path("progress.svg").read_text(),progress.chart(series.snapshot()))
         panels=ET.parse("progress.svg").findall(".//{*}g[@id]")
-        self.assertEqual(len(panels),7)
+        self.assertEqual(len(panels),len(KEYS))
+        self.assertEqual({key for key, *_ in progress.PANELS}, KEYS)
         rows = series.history()
         self.assertEqual(state["champion"], (series.champion() or {}).get("run"))
         self.assertEqual(state["history"], [
@@ -44,6 +45,22 @@ class Evaluation(unittest.TestCase):
                 self.assertEqual(float(dot.get("data-value")),point["bench"][key])
             self.assertEqual(point["bench"], {**series.diagnostics(row),
                                               "Validation bits per byte": float(row["val_bpb"])})
+
+    def test_core_accuracy(self):
+        try:
+            import diagnostics as d
+        except ModuleNotFoundError as exc:
+            self.skipTest(f"Use the rental .venv for the CORE test ({exc})")
+        items = [dict(gold=1), dict(gold=0)]
+        # A tie goes to the first choice. Language modeling requires an exact match.
+        choices = [[(.3, None, 1), (.1, None, 1)], [(.2, None, 1), (.2, None, 1)]]
+        completions = [[(.1, False, 2)], [(.5, True, 1)]]
+        for kind in ("multiple_choice", "schema", "language_modeling"):
+            exact = kind == "language_modeling"
+            task = dict(num_fewshot=[0], icl_task_type=kind)
+            with self.subTest(kind=kind), patch.object(d, "_score", return_value=completions if exact else choices) as score:
+                self.assertEqual(d._core_task(None, None, items, task, 2), .5 if exact else 1.)
+                self.assertEqual(score.call_args.kwargs["track_hits"], exact)
 
     def test_ranking_and_retry(self):
         with tempfile.TemporaryDirectory() as d:

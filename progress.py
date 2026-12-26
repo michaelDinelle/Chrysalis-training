@@ -12,12 +12,7 @@ GREEN, BLUE, OTHER = "#007960", "#315bbc", "#ae5b12"
 PANELS = [
     (PRIMARY, "Validation loss", "bits / byte", "↓"),
     (METRICS[0], "CORE", "centered accuracy", "↑"),
-    (METRICS[1], "CORE loss", "nats / token", "↓"),
-    (METRICS[2], "MMLU", "bits / byte", "↓"),
-    (METRICS[3], "GSM8K", "bits / byte", "↓"),
-    (METRICS[4], "MATH", "bits / byte", "↓"),
-    (METRICS[5], "HumanEval", "bits / byte", "↓"),
-]
+] + [(key, key.removesuffix(" bits per byte"), "bits / byte", "↓") for key in METRICS[1:]]
 
 
 def scale(values, intervals):
@@ -53,7 +48,7 @@ def chart(state):
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="{height}" viewBox="0 0 1080 {height}" role="img" aria-labelledby="title desc">',
         '<title id="title">Chrysalis experiment history</title>',
-        '<desc id="desc">Final scores by experiment, in chronological order. Green marks accepted runs, amber marks other scores. The green staircase tracks the best accepted validation loss. The six diagnostics have independent scales.</desc>',
+        '<desc id="desc">Final scores by experiment, in chronological order. Green marks accepted runs, amber marks other scores. The green staircase tracks the best accepted validation loss. The five diagnostics have independent scales.</desc>',
         f'<rect width="1080" height="{height}" rx="12" fill="white"/>',
         '<g font-family="DejaVu Sans,Arial,sans-serif" style="font-variant-numeric:tabular-nums">',
     ]
@@ -72,9 +67,12 @@ def chart(state):
         line(24, 385, 1056, 385)
     for index, (key, label, unit, arrow) in enumerate(PANELS):
         primary = key == PRIMARY
-        col, row = (index - 1) % 3, (index - 1) // 3
-        left, top = (24, 0) if primary else (24 + col * 356, 241 + row * 144)
-        width = 1032 if primary else 320
+        if primary:
+            left, top, width, limit = 24, 0, 1032, 11
+        elif index <= 2:
+            left, top, width, limit = 24 + (index - 1) * 534, 241, 498, 7
+        else:
+            left, top, width, limit = 24 + (index - 3) * 356, 385, 320, 5
         a, b = (63, 194) if primary else (53, 107)
         direction = "lower" if arrow == "↓" else "higher"
         add(f'<g id="metric-{index}" transform="translate({left} {top})"><title>{escape(key)} · {direction} is better</title>')
@@ -95,7 +93,7 @@ def chart(state):
             text(0, b+25, "Experiment", 15)
         else:
             text(0, 30, label, 18, INK, 700)
-            text(67 if index == 1 else 124, 30, f"{arrow} {unit}", 14)
+            text(124, 30, f"{arrow} {unit}", 14)
             if pts:
                 last, value = pts[-1]
                 text(width, 30, f'{value:.4f}', 19, BLUE, 700, 'end')
@@ -120,7 +118,7 @@ def chart(state):
         for v, tick in zip(ticks, labels):
             line(x0, y(v), x1, y(v))
             text(x0-12, y(v)+5, tick, 15 if primary else 14, anchor="end")
-        for i in experiments(n, 11 if primary else 5):
+        for i in experiments(n, limit):
             line(x(i), a, x(i), b)
             line(x(i), b, x(i), b+4, AXIS)
             text(x(i), b+(25 if primary else 22), i, 15 if primary else 14, anchor="middle")

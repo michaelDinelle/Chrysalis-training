@@ -2,9 +2,9 @@
 
 Train a language model from scratch on one RTX 5090. Each experiment gets five timed minutes to improve final held-out loss.
 
-![Chrysalis experiment history with validation loss and six diagnostic benchmarks](progress.svg)
+![Chrysalis experiment history with validation loss and five diagnostic benchmarks](progress.svg)
 
-**Only lower final validation bits per byte wins.** Green marks accepted trials and the staircase tracks the best surviving winner. Amber marks ties and worse scores. Blue shows the six diagnostics, each on its own scale. MMLU measures bits per byte on the correct answers to 1,000 questions. CORE is centered at zero for chance.
+**Only lower final validation bits per byte wins.** Green marks accepted trials and the staircase tracks the best surviving winner. Amber marks ties and worse scores. The five diagnostic charts use independent scales and show their latest scores in blue. MMLU measures bits per byte on the correct answers to 1,000 questions. CORE averages accuracy across 22 tasks after adjusting each for chance. Zero is chance and one is perfect.
 
 Read left to right by experiment number. Each panel shows its latest available measurement. Missing scores leave gaps. The runner and confirmed deletions rebuild this view from [results.tsv](results.tsv). To regenerate it from a checkout without weights or training data, run `python3 progress.py`.
 

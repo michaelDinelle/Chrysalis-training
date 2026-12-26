@@ -48,7 +48,7 @@ function describe(r: Run): [string, string][] {
   if (r.sources.length)
     rows.push(["data", `${r.sources.length} sources in ${new Set(r.sources.map((x) => x.category)).size} categories; the mix ` +
       "shifts when the learning rate starts to decay (see batch composition)"]);
-  rows.push(["evaluation", `validation loss on held-out data from each source every ${a.eval_every ?? "?"} steps; CORE on checkpoints as the run trains`]);
+  rows.push(["evaluation", "The rental evaluates the final checkpoint after training."]);
   return rows;
 }
 
@@ -77,12 +77,9 @@ export function HowItWorks({ price }: { price: number }) {
     <details className="how">
       <summary>how this page works</summary>
       <ul>
-        <li>Each rental run keeps its own log, checkpoints and scores under <code>runs/&lt;run&gt;/</code>.
-          The dashboard reads them every five seconds. The historical reference stays in <code>champion.json</code>.</li>
-        <li>Benchmarks: CORE, the DCLM paper's 22 tasks scored the way nanochat scores them, and the loss on their correct
-          answers; bits per byte on MMLU, GSM8K, MATH and HumanEval answers and on held-out rows of every training source.
-          The rental scores the final checkpoint on CUDA after training. Reference
-          lines: GPT-2 as measured, GPT-3 as estimated, both from nanochat.</li>
+        <li>The lowest final validation BPB in <code>results.tsv</code> selects the champion.</li>
+        <li>CORE reports chance-adjusted accuracy across 22 tasks. MMLU, GSM8K, MATH and HumanEval report bits per byte.
+          CORE reference lines show GPT-2 measurements and GPT-3 estimates from nanochat.</li>
         <li>Notices: trainer events, benchmark results, loss spikes (above the median + 6 MADs of the previous 20 windows),
           slowdowns (two or more windows under 80% of the rate before), and notes written to
           <code>runs/&lt;run&gt;/notices.jsonl</code>.</li>

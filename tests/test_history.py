@@ -88,11 +88,11 @@ class History(unittest.TestCase):
             labels = [t.text for t in tree.findall(".//{*}text")]
             self.assertEqual(labels.count("MMLU"), int(count > 0))
             self.assertNotIn("%", svg)
-            for i in range(7):
+            self.assertEqual(labels.count("CORE"), int(count > 0))
+            for i, (key, *_) in enumerate(progress.PANELS):
                 panel=tree.find(f".//{{*}}g[@id='metric-{i}']")
                 dots=panel.findall('{*}circle')
                 self.assertEqual(len(dots), count-int(count>11)-int(i>0 and count>10))
-                key = progress.PANELS[i][0]
                 expected = [r for r in state["rows"] if key in r["bench"]]
                 if not count:
                     continue

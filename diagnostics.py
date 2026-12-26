@@ -101,19 +101,17 @@ def _core_task(model, tok, data, t, n):
     taken = set(random.Random(1234).sample(range(len(data)), k)) if k else set()
     shots = [data[j] for j in sorted(taken)]
     items = [d for j, d in enumerate(data) if j not in taken][:n]
-    res = _score(model, (build(d, kind, delim, shots, tok) for d in items))
+    exact_match = kind == "language_modeling"
+    res = _score(model, (build(d, kind, delim, shots, tok) for d in items), track_hits=exact_match)
     assert len(res) == len(items)
-    correct, loss, scored = 0, 0.0, 0
-    for d, r in zip(items, res):
-        losses = [x[0] for x in r]
-        if kind == "language_modeling":
-            correct += int(r[0][1])
-            loss, scored = loss + losses[0], scored + 1
-        else:
-            correct += int(losses.index(min(losses)) == d["gold"])
-            if math.isfinite(losses[d["gold"]]):
-                loss, scored = loss + losses[d["gold"]], scored + 1
-    return correct / len(items), loss / max(scored, 1)
+    if exact_match:
+        return sum(r[0][1] for r in res) / len(items)
+    # Each choice still needs a score to identify the model's preferred answer.
+    correct = 0
+    for d, options in zip(items, res):
+        losses = [option[0] for option in options]
+        correct += losses.index(min(losses)) == d["gold"]
+    return correct / len(items)
 
 
 def _lm_unit(tok, ctx, cont):
@@ -152,16 +150,16 @@ def score(path):
     tok = load_tokenizer(TOKENIZER)
     ev = lambda p: [json.loads(line) for line in open(f"{BUNDLE}/eval_data/{p}")]
     baselines = {r["Eval Task"]: float(r["Random baseline"]) for r in csv.DictReader(open(f"{BUNDLE}/eval_meta_data.csv"))}
-    centered, answer = [], []
+    centered = []
     for t in yaml.safe_load(open(f"{BUNDLE}/core.yaml"))["icl_tasks"]:
         data = ev(t["dataset_uri"])
         random.Random(1337).shuffle(data)
-        (acc, loss), rb = _core_task(model, tok, data, t, CORE_N.get(t["label"], 500)), baselines[t["label"]] / 100
+        acc = _core_task(model, tok, data, t, CORE_N.get(t["label"], 500))
+        rb = baselines[t["label"]] / 100
         centered.append((acc - rb) / (1 - rb))
-        answer.append(loss)
-        print(len(answer), t["label"], round(time.monotonic()-start, 1), file=sys.stderr, flush=True)
-    assert len(answer) == 22
-    bench = {"CORE": sum(centered) / len(centered), "CORE answer loss": sum(answer) / len(answer)}
+        print(len(centered), t["label"], round(time.monotonic()-start, 1), file=sys.stderr, flush=True)
+    assert len(centered) == 22
+    bench = {"CORE": sum(centered) / len(centered)}
     bench["MMLU bits per byte"] = _mmlu_bpb(model, tok, ev("world_knowledge/mmlu.jsonl"))
     print("MMLU", round(time.monotonic()-start,1), file=sys.stderr, flush=True)
     gsm = ev("symbolic_problem_solving/gsm8k.jsonl")
