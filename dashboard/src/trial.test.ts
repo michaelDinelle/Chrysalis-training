@@ -3,7 +3,8 @@ import {existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync}
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {checkNative, withTrial, trace, unscored, lockInputs, verifyInputs} from "./trial.ts";
-import {ledger, updateRows, identity, chart, snapshot, type Row} from "./series.ts";
+import {stageArchived} from "./archives.ts";
+import {ROOT, ledger, updateRows, identity, chart, snapshot, type Row} from "./series.ts";
 
 const id="20261226T064200Z-aaaaaa";
 const first="20261225T001000Z-123abc";
@@ -104,4 +105,24 @@ test("the measurement controller, data, evaluator and tokenizer are protected",(
     writeFileSync(join(root,f),"original");
   }
   verifyInputs(root,root);
+});
+
+test("the hour recipe preserves V1 and V2 optimizer code and scales peaks only for V2",()=>{
+  for(const [engine,pin] of [["historical-v1","370a366"],["historical-v2","87dce62"]] as const){
+    const dst=join(root,engine);
+    stageArchived(ROOT,dst,engine);
+    const source=(path:string)=>readFileSync(join(dst,"source",path),"utf8");
+    const ref=Bun.spawnSync(["git","show",pin+":chrysalis/optim.py"],{cwd:ROOT});
+    expect(ref.exitCode).toBe(0);
+    expect(source("chrysalis/optim.py")).toBe(ref.stdout.toString());
+    expect(source("chrysalis/recipe.py")).toContain("SECONDS = 3600");
+    const train=source("train.py");
+    expect(train.includes("v2_peak_scale")).toBe(engine==="historical-v2");
+    if(engine==="historical-v2"){
+      expect(train).toContain("v2_peak_scale = math.sqrt(300 / 3600)");
+      expect(train).toContain("for opt in (muon, adamw, *muon.inner):");
+      expect(train).toContain('group["lr_max"] *= v2_peak_scale');
+      expect(source("chrysalis/model.py")).toContain("torch.sqrt(torch.where(p == 0, 1., p))");
+    }
+  }
 });

@@ -134,6 +134,16 @@ function historical(s:string) {
   s=patch(s,'"final/meta.json"','dest+"/meta.json"');
   s=patch(s,'    event="start",','    event="start",seed=0,world=1,gpu=torch.cuda.get_device_name(),protocol=os.environ["PROTOCOL"],');
   s=patch(s,'    if last:\n        break\nsave(clock.steps)','    snapshot(clock,clock.steps,tokens_seen,save)\n    if last:\n        break');
+  // Record the first nonfinite tensor on an aborted historical update.
+  // No update is skipped, sanitized or retried in place.
+  s=patch(s,"        small.collect()",`        try:
+            small.collect()
+        except RuntimeError:
+            print("ABORT at", step, micro, "loss", float(loss), "progress", progress, flush=True)
+            for name,param in model.named_parameters():
+                if param.grad is not None and not torch.isfinite(param.grad).all().item():
+                    print("nonfinite",name,int(torch.isnan(param.grad).sum()),int(torch.isinf(param.grad).sum()),flush=True)
+            raise`);
   return patch(s,"tsa = {}",capture+"\ntsa = {}");
 }
 function reference(s:string) {
@@ -164,15 +174,38 @@ export function stageArchived(repo:string,dir:string,engine:string) {
   write(join(dest,"score.py"),run(["git","show","4880eff:score.py"]));
   const recipe=join(dest,"chrysalis","recipe.py");
   write(recipe,patch(read(recipe,"utf8"),"SECONDS = 300","SECONDS = 3600"));
+  if(engine==="historical-v2"){
+    // Preserve sqrt(softplus(z)) exactly even when a negative logit
+    // underflows to zero. Use its limiting zero derivative there. Taking
+    // sqrt at zero before masking can yield 0/0 on unselected experts.
+    const path=join(dest,"chrysalis/model.py");
+    write(path,patch(read(path,"utf8"),
+      "        scores = torch.sqrt(F.softplus(self.router(x).float()))",
+      "        p = F.softplus(self.router(x).float())\n        scores = torch.where(p == 0, 0., torch.sqrt(torch.where(p == 0, 1., p)))"));
+  }
   const runFile=join(dest,"train.py");
   if(engine==="nanochat-d6"){
     const cache=join(repo,".cache/nanochat-d6/src");
     if(!existsSync(join(cache,"scripts/clocked.py")))throw Error("Prepare the pinned matched d6 source first");
     cpSync(join(cache,"nanochat"),join(dest,"nanochat"),{recursive:true});
+    cpSync(join(cache,"scripts"),join(dest,"scripts"),{recursive:true});
     const cmp=run(["git","show","4880eff:compare.py"]).toString();
     write(join(dest,"compare.py"),patch(cmp,"from series import ROOT, COLUMNS, history, write_rows","from pathlib import Path\nROOT=Path.cwd()"));
     write(runFile,reference(read(join(cache,"scripts/clocked.py"),"utf8")));
-  }else write(runFile,historical(read(runFile,"utf8")));
+  }else {
+    let train=historical(read(runFile,"utf8"));
+    if(engine==="historical-v2"){
+      // V2 stabilized. The short recipe repeatedly diverged within one hour.
+      // Use the same peak ratio for all groups and leave the ramp intact.
+      train=patch(train,"muon, adamw = build(model)",`muon, adamw = build(model)
+v2_peak_scale = math.sqrt(300 / 3600)
+for opt in (muon, adamw, *muon.inner):
+    for group in opt.param_groups:
+        group["lr_max"] *= v2_peak_scale`);
+      train=patch(train,"lr=frac * LR,","lr=frac * LR * v2_peak_scale,");
+    }
+    write(runFile,train);
+  }
   write(join(dest,"score_rows.py"),packed);
 }
 export function originalCommand(repo:string,dir:string,engine:string,at?:number) {

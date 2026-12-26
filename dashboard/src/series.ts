@@ -763,7 +763,11 @@ export function planEntry(root:string,current:Row[],group:Row[],cohort:Cohort=AC
     return {retain:false,reason:"repeat",won:[] as number[],rows:[] as Row[]};
   const rows=t.rows.map(r=>{
     const record=plan.won.includes(+r.target_s);
-    return {...r,record_at_entry:record?"1":"",checkpoint:record||+r.target_s===3600?r.checkpoint:""};
+    // The historical V2 hour is a stabilized replay. Keep the original
+    // five-minute recipe and its identifier intact in the legacy cohort.
+    const label:Row=t.recipe==="historical-v2"&&t.final.engine==="historical-v2"?
+      {geometry:r.geometry+" · V2 stabilized",description:r.description+" · peak LR × √(300/3600), zero-limit router gradient"}:{};
+    return {...r,...label,record_at_entry:record?"1":"",checkpoint:record||+r.target_s===3600?r.checkpoint:""};
   });
   return {...plan,rows};
 }

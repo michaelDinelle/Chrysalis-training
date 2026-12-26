@@ -73,12 +73,37 @@ function row(i:number, loss:number, status="keep", parent=""):Row {
 const ref={...row(0,.01),run:"nanochat-d6",status:"reference",checkpoint:""};
 const panel=(svg:string,i:number) => svg.split('<g id="metric-'+i+'"')[1].split("</g>")[0];
 const attr=(element:string,k:string)=>element.split(k+'="')[1].split('"')[0];
-function verify(dir:string) {
+export function verify(dir:string) {
   const view=snapshot(dir), app=board(dir), svg=chart(view);
   // Keep benchmark values out of test output.
   expect(svg===readFileSync(join(dir,"progress.svg"),"utf8")).toBeTrue();
   expect(view.champion===app.champion && JSON.stringify(view.history)===JSON.stringify(app.history)).toBeTrue();
   expect(JSON.stringify(view.reference)===JSON.stringify(app.reference)).toBeTrue();
+  if(view.standings){
+    const cohort=view.standings;
+    for(const [i,key] of PANELS.entries()){
+      const dots=panel(svg,i).match(/<circle [^>]+>/g)??[];
+      expect(dots.length===cohort.history.length*4).toBeTrue();
+      for(const r of cohort.history){
+        const card=app.runs.find(x=>x.name===r.id);
+        expect(card?.evals.length===4).toBeTrue();
+        for(const point of r.rows){
+          const hit=dots.filter(tag=>attr(tag,"data-run")===r.id&&attr(tag,"data-horizon")===point.target_s);
+          const actual=card?.evals.find(x=>x.step===+point.steps);
+          expect(hit.length===1&&Number(attr(hit[0]!,"data-value"))===actual?.bench[key]).toBeTrue();
+        }
+      }
+    }
+    const scaling=svg.split('<g id="scaling">')[1]!.split('</g>')[0]!;
+    const nodes=scaling.match(/<circle [^>]+>/g)??[];
+    const expected=[cohort.overall,cohort.previous,cohort.reference].filter(Boolean);
+    expect(nodes.length===4*expected.length).toBeTrue();
+    for(const r of expected)for(const p of r!.rows){
+      const dot=nodes.find(x=>attr(x,"data-run")===r!.id&&attr(x,"data-horizon")===p.target_s);
+      expect(dot!=null&&Number(attr(dot,"data-value"))===Number(p.val_bpb)).toBeTrue();
+    }
+    return;
+  }
   expect(view.rows.every(r=>{
     const card=app.runs.find(t=>t.name===r.run);
     return card?.step===r.steps && card.tokens===r.tokens && (r.state==="done" ?

@@ -14,6 +14,8 @@ Eleven warm-up updates change the weights. The clock starts with update 12 and i
 
 Each checkpoint gets the full suite. Validation averages the bits per byte of 20 sources, with 32 held-out rows per source. CORE reports chance-adjusted accuracy across 91,037 questions in 22 tasks. MMLU scores the correct answer. GSM8K, MATH and HumanEval score reference continuations. These four text losses use BPB. Only validation BPB selects records.
 
+The one-hour **V2 stabilized** replay preserves the V2 architecture and update cadence. The five-minute peak learning rates produced nonfinite gradients in repeated long attempts. For the matched hour only, scale every optimizer group's peak by √(300/3600) and use the limiting zero derivative when the router’s softplus underflows to zero. Preserve the original standalone measurement and label the change in every comparison.
+
 ## Reproduction
 
 Use a full Git checkout on the rental with Ubuntu 24.04 x86-64 and a CUDA 13 driver. A checkout carries sources, recipes, the tokenizer and scores. Weights, packs and telemetry live on the rental. The default setup provisions the data and builds the current engine. `bash box.sh --references` also provisions the original PyTorch environments for the historical engines. Neither command starts a training run.
@@ -30,7 +32,7 @@ From the checkout root, run one authorized trial in an interactive terminal with
 | Engine | Recipe |
 | --- | --- |
 | `historical-v1` | Chrysalis V1 at `370a366` |
-| `historical-v2` | Chrysalis V2 at `87dce62` |
+| `historical-v2` | V2 stabilized, from `87dce62` with the corrections above |
 | `nanochat-d6` | The matched d6 adapter at `4880eff`, for explicit reference runs only |
 | `v3` | The frozen sparse recurrent model in this checkout |
 | `adaptive` | The hierarchical research model when its source is selected |
