@@ -562,7 +562,7 @@ struct Model {
                 if(level>=3&&split)kv4=make(stacked_kv,32.f);
                 fprintf(stderr,"NVFP4 level=%d (QKV and stacked KV), BF16 backward and routed experts\n",level);
             }
-            string path=env("CH_DATA","data/train");
+            string path=env("CH_DATA","data/v4");
             data=v3_data_open(path.c_str(),rank,world,rows);
             fail_if(!data,"training loader: "+path);
         }
@@ -814,7 +814,8 @@ struct Model {
         CU(cudaMemsetAsync(metric,0,2*sizeof(float),s));
         double hide=(smooth&1)?std::clamp((pr-.42)/.40,0.,1.):0.;
         v3_tag_dropout(data,hide);
-        TRY(v3_data_begin(data,st,ph,window,weighted,ticks));
+        if(v3_data_begin(data,st,ph,window,weighted,ticks))
+            throw std::runtime_error(v3_data_error(data));
         repack();
         stride=v3_data_stride(data);
         fail_if((ph==0?c.bag:1)!=stride,"unexpected data width");

@@ -42,6 +42,14 @@ struct Sampler {
     uint64_t lo=0x09585eb7a69561e3ULL, hi=0x1aa1b5345996452dULL;
     uint64_t cursor[4][Sources]{};
     uint32_t step=0, bag=8;
+    uint32_t updates[4]{};
+    uint64_t take(int phase,int source,size_t rows) {
+        auto& next=cursor[phase][source];
+        if(next>=rows)throw std::runtime_error("training input exhausted: "+
+            std::string(Name[source])+"/"+Phase[phase]+" at row "+std::to_string(next)+
+            " of "+std::to_string(rows)+"; cannot replay");
+        return next++;
+    }
     uint64_t next() {
         using U=unsigned __int128;
         constexpr U mult=(U(0x2360ed051fc65da4ULL)<<64)|0x4385df649fccf645ULL;
@@ -67,6 +75,16 @@ struct Sampler {
 };
 struct Mapping {
     const uint16_t *ptr=nullptr; size_t bytes=0;
+    // The virtual mapping spans a stream. Page in a small sequential window
+    // per active source. Lookahead is advisory and never advances a cursor.
+    size_t ahead=0;
+    void prefetch(size_t at) {
+        constexpr size_t block=2u<<20;
+        if(ahead>at+block || ahead>=bytes)return;
+        const size_t start=at/block*block;
+        ahead=std::min(bytes,start+2*block);
+        madvise((void*)(ptr+start/2),ahead-start,MADV_WILLNEED);
+    }
     void map(const std::string &path,int s) {
         int fd=::open(path.c_str(),O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
         if(fd<0) throw std::runtime_error("cannot open "+path);
@@ -79,6 +97,7 @@ struct Mapping {
         ::close(fd);
         if(p==MAP_FAILED) throw std::runtime_error("cannot map "+path);
         ptr=(const uint16_t*)p;
+        madvise(p,bytes,MADV_SEQUENTIAL);
     }
     ~Mapping(){if(ptr) munmap((void*)ptr,bytes);}
 };
@@ -109,20 +128,40 @@ struct Stream {
         check(window>=-1&&window<=T,"invalid context window");
         stride=ph?1:rng.bag;
         const int width=stride*(T+1),split=ph?1:8/stride;
-        // Every rank advances the same 128 draws and all source cursors.
+        // Every rank validates all 128 draws before committing this batch.
+        Sampler next=rng;
         for(int g=0;g<Global;++g) {
-            int n=rng.source(ph);
+            int n=next.source(ph);
             auto &f=file[ph][n];
-            auto k=rng.cursor[ph][n]++%(f.bytes/(2*width));
+            const auto k=next.take(ph,n,f.bytes/(2*width));
             int group=g/(Global/slices),start=(group*Global+first)/slices;
             if(g<start||g>=start+local/slices)continue;
+            f.prefetch(k*width*2);
             int w=window;
             if(w==-1) w=int(8+(T-8)*(step*8.0+g/Micro)/8.0/(0.6*760));
             // Stratify over global row number. Do not advance the source RNG.
             bool hide=(ph==1||ph==2)&&(((g*79u+step*47u)&127u)+.5)<tag_dropout*Global;
             desc[group*(local/slices)+g-start]={f.ptr+k*width,int(k%split)*width,w>0?w:T,hide};
         }
-        ++rng.step;
+        ++next.step;++next.updates[ph];
+        rng=next;
+    }
+    void validate(const Sampler& s) const {
+        check(s.bag==rng.bag,"incompatible sampler width");
+        // Reconstruct the seeded draw sequence, including the four phase
+        // boundaries. A swapped cursor with the right total is still invalid.
+        Sampler expected;
+        uint64_t steps=0;
+        for(int p=0;p<4;p++){
+            steps+=s.updates[p];
+            check(steps<=s.step,"invalid sampler phase clock");
+            for(uint64_t j=0;j<uint64_t(s.updates[p])*Global;j++){
+                int n=expected.source(p);
+                expected.take(p,n,file[p][n].bytes/(2*(T+1)*(p?1:s.bag)));
+            }
+        }
+        check(steps==s.step&&s.lo==expected.lo&&s.hi==expected.hi&&
+              !memcmp(s.cursor,expected.cursor,sizeof(s.cursor)),"inconsistent sampler state");
     }
 };
 struct Labels {
@@ -323,6 +362,8 @@ template<class F> int call(void *d,F fn) {
 }
 } // namespace
 
+extern "C" int ch_fresh_stream_v4(){return 1;}
+
 void *v3_data_open(const char *dir,int rank,int world,int rows){
     try {
         auto d=std::make_unique<Data>();d->open(dir,rank,world,rows);
@@ -370,9 +411,7 @@ int v3_data_load(void *d,const char *path){
         bool ok=fread(&s,sizeof(s),1,f)==1&&fgetc(f)==EOF;
         fclose(f);
         check(ok&&s.bag==a.rng.bag,"invalid or incompatible sampler");
-        uint64_t n=0;
-        for(const auto &phase:s.cursor)for(auto x:phase)n+=x;
-        check(n==uint64_t(s.step)*Global,"inconsistent sampler step");
+        a.validate(s);
         if(a.worker.joinable())a.worker.join();
         a.rng=s;a.stride=0;
         return 0;
@@ -380,3 +419,78 @@ int v3_data_load(void *d,const char *path){
 }
 extern "C" int v3_data_step(void* d){return static_cast<Data*>(d)->rng.step;}
 extern "C" void v3_tag_dropout(void* d,double p){static_cast<Data*>(d)->tag_dropout=p;}
+
+// Exercise the production CPU sampler without creating a model, a CUDA
+// context, a checkpoint, a result row or a training process.
+#ifdef CH_CHECK_STREAM
+int main(int argc,char** argv){
+    try{
+        check(argc==6,"expected directory and four update counts");
+        Stream all;
+        all.init(argv[1],0,1,8,8);
+        all.slices=2;
+        Stream ranks[8];
+        for(int i=0;i<8;i++){
+            ranks[i].init(argv[1],i,8,8,8);
+            ranks[i].slices=2;
+        }
+        uint64_t slots=0;
+        for(int p=0;p<4;p++){
+            int steps=std::stoi(argv[p+2]);
+            check(steps>0,"empty phase");
+            for(int i=0;i<steps;i++){
+                auto step=all.rng.step;
+                all.prepare(step,p,0);
+                bool assigned[Global]{};
+                for(auto &rank:ranks){
+                    rank.prepare(step,p,0);
+                    check(!memcmp(&rank.rng,&all.rng,sizeof(Sampler)),"per-rank cursor divergence");
+                    for(int j=0;j<rank.local;j++){
+                        const int g=rank.global_row(j);
+                        check(g>=0&&g<Global&&!assigned[g],"global rows duplicated");
+                        assigned[g]=true;
+                        // All maps refer to the same file offsets, at different virtual addresses.
+                        auto row=all.desc[g].src;
+                        bool found=false;
+                        for(int n=0;n<Sources;n++){
+                            const auto& src=all.file[p][n];
+                            auto d=uintptr_t(row)-uintptr_t(src.ptr);
+                            if(d>=src.bytes)continue;
+                            check(uintptr_t(rank.desc[j].src)-uintptr_t(rank.file[p][n].ptr)==d,"rank row mismatch");
+                            found=true;break;
+                        }
+                        check(found,"row out of range");
+                    }
+                }
+                slots+=Global*T*all.stride;
+            }
+            all.validate(all.rng);
+        }
+        auto before=all.rng;
+        auto corrupt=before;
+        ++corrupt.cursor[0][0];--corrupt.cursor[0][1];
+        bool rejected=false;
+        try{all.validate(corrupt);}catch(const std::runtime_error&){rejected=true;}
+        check(rejected,"accepted a corrupt resume cursor");
+        // Set a real source to its final row. Attempting a second draw
+        // must fail on every rank, including those not assigned that row.
+        auto probe=before;
+        const int source=probe.source(3);
+        auto &f=all.file[3][source];
+        const size_t count=f.bytes/(2*(T+1));
+        probe.cursor[3][source]=count-1;
+        check(probe.take(3,source,count)==count-1,"did not consume final row");
+        for(auto& rank:ranks){
+            rank.rng.cursor[3][source]=count;
+            const auto saved=rank.rng;
+            bool failed=false;
+            try {rank.prepare(saved.step,3,0);}
+            catch(const std::runtime_error& e){failed=std::string(e.what()).find("exhausted")!=std::string::npos;}
+            check(failed&&!memcmp(&saved,&rank.rng,sizeof(saved)),"overflow advanced or wrapped a cursor");
+        }
+        printf("Sampler OK: %u updates, %llu raw slots, 1 vs 8 ranks, resume, exhaustion\n",
+            before.step,(unsigned long long)slots);
+        return 0;
+    }catch(const std::exception& e){fprintf(stderr,"%s\n",e.what());return 1;}
+}
+#endif

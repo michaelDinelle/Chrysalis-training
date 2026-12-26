@@ -10,7 +10,7 @@ DEPS ?= .cache/fa2
 NVCC := $(CUDA)/bin/nvcc
 NV := -std=c++17 -O3 --use_fast_math -lineinfo -Xcompiler=-fPIC,-pthread
 KERNELS := $(patsubst native/%.cu,$(OBJ)/%.o,$(wildcard native/*.cu))
-.PHONY: all test verify lib/libchcuda.so
+.PHONY: all test verify stream lib/libchcuda.so
 all: chrysalis lib/libeval.so
 
 # Isolate Blood from weights, dependency links and live experiment directories.
@@ -50,12 +50,24 @@ chrysalis: $(HOST)/main.blood lib/libchcuda.so
 	test lib/libchcuda.so -ef $(HOST)/lib/libchcuda.so || ln -f lib/libchcuda.so $(HOST)/lib/libchcuda.so
 	cd $(HOST) && blood build app.main --release -o $(abspath $@)
 
-test: $(HOST)/main.blood
+$(OBJ)/stream-test: native/data.cu native/data.h | $(OBJ)
+	$(NVCC) $(NV) -arch=sm_$(SM) -DCH_CHECK_STREAM $< -o $@
+
+.cache/pack.so: prep/packing/pack.blood prep/packing/package.blood
+	mkdir -p .cache
+	cd prep/packing && blood build packing --emit cdylib --release -o ../../.cache/pack.so
+
+stream: .cache/pack.so $(OBJ)/stream-test lib/libeval.so
+	mkdir -p .cache/v4
+	CH_STREAM_CHECK=$(OBJ)/stream-test flock -n .cache/v4/builder.lock dashboard/bun prep/stream.mjs --prepare
+
+test: $(HOST)/main.blood $(OBJ)/stream-test .cache/pack.so
+	$(OBJ)/stream-test data/train 80 120 100 50
 	cd $(HOST) && blood test --engine vm
 	cd prep/packing && blood test
 	cd dashboard && ./bun run typecheck
 	cd playground && ../dashboard/bun run typecheck
-	dashboard/bun test dashboard/src
+	dashboard/bun test dashboard/src prep/stream.test.mjs
 verify: test
 	dashboard/bun prep/build.mjs --verify
 	test -s data/eval.bin

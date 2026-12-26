@@ -224,3 +224,59 @@ test "longest first, stable ties and pad" {
     }
     assert out[1] == 38 && out[4] == 57 && out[7] == 17 && out[8] == 2
 }
+
+// Protect the frozen held-out rows across every source. Index every contiguous
+// run of 64 ordinary token IDs, at every offset. A collision can only reject
+// additional training material. Reserved tokens separate passages.
+@export("prep_guard")
+pub fn guard(tokens: [u16], index: u8, mut keys: [u64]) -> i32 {
+    let size = keys.len()
+    if size < 2 || size & (size - 1) != 0 { return -1 }
+    let power = 1u64
+    let base = 1000003u64
+    for _ in 0..64 { power = power.wrapping_mul(base) }
+    let h = 0u64
+    let count = 0u64
+    let meta = false
+    for i in 0..tokens.len() {
+        let x = tokens[i]
+        if x == 3 { meta = true }
+        if x == 0 || x == 4 { meta = false }
+        if x < 16 || meta {
+            h = 0
+            count = 0
+            continue
+        }
+        h = h.wrapping_mul(base).wrapping_add(x.to_u64())
+        if count >= 64 { h = h.wrapping_sub(tokens[i-64].to_u64().wrapping_mul(power)) }
+        count += 1
+        if count < 64 { continue }
+        let key = if h == 0 { 1u64 } else { h }
+        let slot = std.hash.mix64(key) & (size - 1)
+        let limit = slot
+        while keys[slot] != 0 && keys[slot] != key {
+            slot = (slot + 1) & (size - 1)
+            if slot == limit { return -2 }
+        }
+        if index == 1 { keys[slot] = key }
+        else if keys[slot] == key { return 2 }
+    }
+    return 1
+}
+
+test "passage guard catches shifted overlaps, respects document boundaries and ignores tags" {
+    let keys = [0u64;256]
+    let a = [17u16;96]
+    for i in 0..96 { a[i] = (i+16).to_u16() }
+    assert guard(a, 1, mut keys) == 1
+    assert guard(a[7..70], 0, mut keys) == 1
+    assert guard(a[7..71], 0, mut keys) == 2
+    a[43] = 0
+    assert guard(a, 0, mut keys) == 1
+    a[43] = 59
+    a[0] = 3
+    a[93] = 4
+    assert guard(a, 0, mut keys) == 1
+    a[12] = 4
+    assert guard(a, 0, mut keys) == 2
+}

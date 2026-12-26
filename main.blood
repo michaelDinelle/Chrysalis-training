@@ -175,7 +175,7 @@ priv fn execute(cfg: Config) -> Option<Counter> needs { GPU, std.sys.Stdio, std.
         if cfg.flops > 0 { meta.push(",\"flops_per_token\":${cfg.flops}") }
         meta.push(",\"schedule\":{\"batch_tokens\":$BATCH,\"tst_frac\":0.2,\"tst_bag\":$bag,\"decay_frac\":0.45,\"layers\":$layers}")
         if cfg.seconds == 3600 {
-            meta.push(",\"seed\":0,\"protocol\":\"causal-60-v1\",\"gpu\":\"NVIDIA GeForce RTX 5090\"")
+            meta.push(",\"seed\":0,\"protocol\":\"fresh-60-v4\",\"gpu\":\"NVIDIA GeForce RTX 5090\"")
         }
         emit(meta)?
     }

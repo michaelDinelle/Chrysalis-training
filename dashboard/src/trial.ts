@@ -6,10 +6,11 @@ import { closeSync, constants as F, copyFileSync, cpSync, existsSync, fstatSync,
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import {existsSync as present,symlinkSync,renameSync,writeSync as rawWrite} from "node:fs";
-import {ledger, ROOT as CODE, RUN, HORIZONS, PROTOCOL, ACTIVE, decide, verifyEvidence, available, type Row} from "./series.ts";
+import {ROOT as CODE, RUN, HORIZONS, FRESH, type Row} from "./series.ts";
 import {stageArchived,originalCommand,archiveNames} from "./archives.ts";
 import {checkpointInfo} from "./storage.ts";
 const ROOT=realpathSync(process.cwd());
+const PROTOCOL=FRESH.protocol, STREAM="data/v4";
 
 const {symbols:os}=dlopen("libc.so.6",{
   flock:{args:[FFIType.i32,FFIType.i32],returns:FFIType.i32},
@@ -85,7 +86,7 @@ function setup(dir:string,parent:string,usd_h:number) {
   const mix=(i:number)=>rows[i].map((n,j)=>names[j]+"="+n/1000).join(",");
   const pools:Record<string,number>={};
   for(const name of names){
-    const p=folder(join(ROOT,"data/train",name));
+    const p=folder(join(ROOT,STREAM,name));
     pools[name]=readdirSync(p).filter(f=>f.endsWith(".bin")&&f!=="val.bin")
       .reduce((n,f)=>n+lstatSync(file(join(p,f))).size/2,0);
   }
@@ -109,9 +110,10 @@ const geometry:Record<string,string>={
   "historical-v2":"8L × 256d · 4H · MoE 3/128 · 1.11B",
   "nanochat-d6":"6L × 384d · 3H · dense · 136.4M",
 };
-const fixed=["native/eval.cu","native/eval.h","prep/prepare.mjs","prep/tokenizer.mjs",
+const nativeProtocol=["native/eval.cu","native/eval.h","native/data.cu","native/data.h","main.blood"];
+const fixed=[...nativeProtocol,"prep/build.mjs","prep/stream.mjs","prep/packing/pack.blood","prep/prepare.mjs","prep/tokenizer.mjs",
  "dashboard/src/archives.ts","dashboard/src/trial.ts","lib/libeval.so"];
-const inputs=["data/train","data/eval.bin","tokenizer"];
+const inputs=[STREAM,"data/eval.bin","tokenizer"];
 function protection(base:string) {
   return join(base,".cache","protocol-"+PROTOCOL);
 }
@@ -129,6 +131,8 @@ export function lockInputs(base:string,code:string){
   verifyInputs(base,code);
 }
 export function verifyInputs(base:string,code:string){
+  check(existsSync(protection(base))&&existsSync(join(base,STREAM)),
+    "V4 is not ready. Complete make stream and the data audit before training.");
   for(const f of [...fixed,...inputs]){
     const home=inputs.includes(f)?base:code;
     sameTree(join(protection(base),f),join(home,f));
@@ -155,7 +159,11 @@ function prepare(dir:string,engine:string,tree:string) {
       cpSync(join(tree,f),join(src,f),{recursive:true,errorOnExist:true,force:false});
       sameTree(join(tree,f),join(src,f));
     }
-    for(const f of ["native/eval.cu","native/eval.h"])sameTree(join(CODE,f),join(src,f));
+    for(const f of nativeProtocol)sameTree(join(CODE,f),join(src,f));
+    // Reject a stale wrapping binary even if its source was already replaced.
+    const symbols=Bun.spawnSync(["nm","-D","--defined-only",join(src,"lib/libchcuda.so")]);
+    check(!symbols.exitCode&&/\bT ch_fresh_stream_v4$/m.test(symbols.stdout.toString()),
+      "V4 needs the bounded input reader. Rebuild the native library.");
     const opts=recipe(tree);
     check(opts.V3_BAG==="8"&&+opts.CH_SECONDS===3600,"Wrong cohort configuration");
     writeFileSync(join(dir,"recipe.env"),text(join(tree,"recipe.env"))+"\n",{flag:"wx"});
@@ -177,7 +185,7 @@ async function execute(dir:string,alive:()=>boolean,at?:number){
   const src=join(dir,"source"), out=at?join(dir,"at-"+at):dir;
   const env:Record<string,string>={
     PATH:process.env.PATH!,HOME:process.env.HOME!,LC_ALL:"C.UTF-8",
-    ENGINE:kind,PROTOCOL,CH_SECONDS:"3600",CH_DATA:join(ROOT,"data/train"),
+    ENGINE:kind,PROTOCOL,CH_SECONDS:"3600",CH_DATA:join(ROOT,STREAM),
     CH_EVAL:file(join(ROOT,"data/eval.bin")),CH_EVAL_LIB:file(join(CODE,"lib/libeval.so")),
     OMP_NUM_THREADS:"4",RAYON_NUM_THREADS:"10",TORCHINDUCTOR_COMPILE_THREADS:"4",
     PYTORCH_ALLOC_CONF:"expandable_segments:True",PYTHONDONTWRITEBYTECODE:"1",WANDB_MODE:"disabled",

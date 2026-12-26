@@ -68,7 +68,7 @@ test("piping confirmation cannot launch a paid command",()=>{
 });
 
 test("the shared runner recovers scoring at missing horizons and refuses a broken clock",()=>{
-  const log:any[]=[{event:"start",world:1,seed:0,cold_updates:11,protocol:"causal-60-v1",budget_seconds:3600,
+  const log:any[]=[{event:"start",world:1,seed:0,cold_updates:11,protocol:"fresh-60-v4",budget_seconds:3600,
     gpu:record.gpu,schedule:{batch_tokens:262144}},
     ...["bag","tok","decay_meta","decay"].map((phase,i)=>({event:"phase",step:[0,720,1980,3060][i],phase}))];
   for(const target of [300,900,1800,3600]){
@@ -82,6 +82,8 @@ test("the shared runner recovers scoring at missing horizons and refuses a broke
   expect(unscored(dir)).toEqual([300,900,1800,3600]);
   write("at-900/scores","1\t0\t1\t2\t3\t4");write("at-900/eval.seconds","30");
   expect(unscored(dir)).toEqual([300,1800,3600]);
+  log[0].protocol="causal-60-v1";commit();expect(()=>trace(dir)).toThrow();
+  log[0].protocol="fresh-60-v4";
   log[0].cold_updates=12;commit();expect(()=>trace(dir)).toThrow();
   log[0].cold_updates=11;log[5].tokens_seen+=262144;commit();expect(()=>trace(dir)).toThrow();
 });
@@ -94,15 +96,18 @@ test("checkpoint shape and counters must describe these exact weights",()=>{
   expect(()=>checkNative(dir,a,b,20)).toThrow();
 });
 test("the measurement controller, data, evaluator and tokenizer are protected",()=>{
-  for(const f of ["native/eval.cu","native/eval.h","prep/prepare.mjs","prep/tokenizer.mjs",
-  "dashboard/src/archives.ts","dashboard/src/trial.ts","lib/libeval.so","data/train/one","data/eval.bin","tokenizer/t"]){
+  expect(()=>verifyInputs(root,root)).toThrow("V4 is not ready");
+  for(const f of ["native/eval.cu","native/eval.h","native/data.cu","native/data.h","prep/packing/pack.blood",
+    "prep/build.mjs","prep/stream.mjs","prep/prepare.mjs","prep/tokenizer.mjs",
+  "dashboard/src/archives.ts","dashboard/src/trial.ts","lib/libeval.so","data/v4/one","data/eval.bin","tokenizer/t"]){
     mkdirSync(join(root,f,".."),{recursive:true});writeFileSync(join(root,f),"original");
   }
   lockInputs(root,root);
-  for(const f of ["data/train/one","data/eval.bin","tokenizer/t","dashboard/src/trial.ts","native/eval.cu"]){
+  for(const f of ["data/v4/one","native/data.cu","prep/stream.mjs","main.blood","prep/packing/pack.blood","data/eval.bin","tokenizer/t","dashboard/src/trial.ts","native/eval.cu"]){
+    const previous=readFileSync(join(root,f));
     writeFileSync(join(root,f),"change!!");
     expect(()=>verifyInputs(root,root)).toThrow();
-    writeFileSync(join(root,f),"original");
+    writeFileSync(join(root,f),previous);
   }
   verifyInputs(root,root);
 });
@@ -117,6 +122,9 @@ test("the hour recipe preserves V1 and V2 optimizer code and scales peaks only f
     expect(source("chrysalis/optim.py")).toBe(ref.stdout.toString());
     expect(source("chrysalis/recipe.py")).toContain("SECONDS = 3600");
     const train=source("train.py");
+    expect(train).toContain('"data/v4"');
+    expect(source("chrysalis/data.py")).toContain("training input exhausted:");
+    expect(source("chrysalis/data.py")).not.toContain("% len(self.files");
     expect(train.includes("v2_peak_scale")).toBe(engine==="historical-v2");
     if(engine==="historical-v2"){
       expect(train).toContain("v2_peak_scale = math.sqrt(300 / 3600)");

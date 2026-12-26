@@ -96,6 +96,12 @@ export const HORIZONS=[300,900,1800,3600] as const;
 export const PROTOCOL="causal-60-v1", HARDWARE="NVIDIA GeForce RTX 5090";
 export type Cohort={protocol:string;gpu:string};
 export const ACTIVE:Cohort={protocol:PROTOCOL,gpu:HARDWARE};
+export const FRESH:Cohort={protocol:"fresh-60-v4",gpu:HARDWARE};
+// The first write for a cohort is atomic. Merely preparing a fresh data stream
+// never changes the incumbent, the graph, or the playground.
+function published(rows:Row[]=[]):Cohort{
+  return rows.some(r=>r.protocol===FRESH.protocol&&r.gpu===FRESH.gpu)?FRESH:ACTIVE;
+}
 export const HOUR_FIELDS=["protocol","revision","recipe","target_s","previous_s","save_s","record_at_entry","engine"];
 export type Trajectory={id:string;label:string;parent:string;recipe:string;rows:Row[];reference:boolean;entry:number[];final:Row};
 export function comparable(a:Cohort,b:Cohort){return a.protocol===b.protocol&&a.gpu===b.gpu}
@@ -104,7 +110,7 @@ function positive(s:string) { return typeof s==="string" && s!=="" && Number.isF
 
 // A trajectory occupies four tidy TSV rows with one ID. Checkpoint rows never
 // become separate revisions. A strict input check also defends the write path.
-export function trajectory(group:Row[],cohort:Cohort=ACTIVE):Trajectory|null {
+export function trajectory(group:Row[],cohort:Cohort=published(group)):Trajectory|null {
   if(group.length!==HORIZONS.length)return null;
   const a=group[0]!, ref=a.status==="hour-reference";
   if(!RUN.test(a.run)||!a.recipe?.trim()||!a.engine?.trim()||!(ref||a.status==="revision")||
@@ -131,7 +137,7 @@ export function trajectory(group:Row[],cohort:Cohort=ACTIVE):Trajectory|null {
 
 // Replay the table in evaluation order. Comparisons use only the original
 // unrounded validation value. Stable order gives exact ties to the incumbent.
-export function decide(rows:Row[],cohort:Cohort=ACTIVE) {
+export function decide(rows:Row[],cohort:Cohort=published(rows)) {
   const groups=new Map<string,Row[]>();
   for(const r of rows){
     if(!r.protocol||!comparable({protocol:r.protocol,gpu:r.gpu},cohort))continue;
@@ -159,7 +165,7 @@ export function decide(rows:Row[],cohort:Cohort=ACTIVE) {
   return {history,reference,events,records,overall,previous:leaders.at(-2)??null};
 }
 
-export function decisionFor(rows:Row[],candidate:Row[],cohort:Cohort=ACTIVE){
+export function decisionFor(rows:Row[],candidate:Row[],cohort:Cohort=published(candidate)){
   const t=trajectory(candidate,cohort);
   check(t,"Incomplete, invalid or incomparable trajectory");
   const before=decide(rows,cohort);
@@ -168,7 +174,9 @@ export function decisionFor(rows:Row[],candidate:Row[],cohort:Cohort=ACTIVE){
   const duplicate=t.reference?!!before.reference:before.history.some(r=>r.recipe===t.recipe);
   if(duplicate)return {retain:false,reason:"repeat",won:[] as number[]};
   const won=decide([...rows,...candidate],cohort).events.get(t.id)??[];
-  const historical=["historical-v1","historical-v2"].includes(t.final.engine);
+  const historical=["historical-v1","historical-v2"].includes(t.final.engine)||
+    (comparable(cohort,FRESH)&&rows.some(r=>r.protocol===PROTOCOL&&r.gpu===HARDWARE&&
+      r.recipe===t.recipe&&r.revision===t.label&&r.engine===t.final.engine));
   const retain=!!(t.reference||historical||won.length);
   return {retain,reason:t.reference?"reference":historical?"historical":won.length?"record":"investigate",won};
 }
@@ -206,7 +214,7 @@ function parse(text:string,key:string):Ledger{
   return {...base,matched};
 }
 
-export function selected(book:Ledger,cohort:Cohort=ACTIVE) {
+export function selected(book:Ledger,cohort:Cohort=published(book.matched)) {
   if(book.matched===undefined)return winner(book.rows);
   return decide(book.matched,cohort).overall?.final??null;
 }
@@ -231,7 +239,7 @@ function projectMatched(book:Ledger,cohort:Cohort){
   return {champion:standings.overall?.id??null,rows,attempts:rows.length,history,reference,standings,records};
 }
 
-function project(book:Ledger,cohort:Cohort=ACTIVE){
+function project(book:Ledger,cohort:Cohort=published(book.matched)){
   if(book.matched!==undefined)return projectMatched(book,cohort);
   return {...legacyView(book),standings:null,records:{} as Record<number,string>};
 }
@@ -286,7 +294,7 @@ function legacyView({ rows, reference: ref, key }: Ledger) {
     steps:Number(ref.steps), tokens:Number(ref.tokens), bench:matched ? scores(ref) : {} as Record<string,number> } : null;
   return { champion:winner(rows)?.run ?? null, rows:visible, history, attempts:rows.length, reference };
 }
-export function snapshot(root = ROOT,cohort:Cohort=ACTIVE) {
+export function snapshot(root = ROOT,cohort?:Cohort) {
   return { ...project(ledger(root),cohort), live:liveRun(root) };
 }
 
@@ -705,7 +713,7 @@ export function available(root:string,r:Row){
   }
   return join(root,r.checkpoint);
 }
-export function verifyEvidence(root:string,group:Row[],cohort:Cohort=ACTIVE) {
+export function verifyEvidence(root:string,group:Row[],cohort:Cohort=published(group)) {
   const t=trajectory(group,cohort);
   check(t,"A complete four-horizon trajectory is required");
   const source=t.final.source;
@@ -756,7 +764,7 @@ function sameRecipe(root:string,a:Trajectory,b:Trajectory) {
   }
   return true;
 }
-export function planEntry(root:string,current:Row[],group:Row[],cohort:Cohort=ACTIVE) {
+export function planEntry(root:string,current:Row[],group:Row[],cohort:Cohort=published(group)) {
   const t=verifyEvidence(root,group,cohort), plan=decisionFor(current,group,cohort);
   if(!plan.retain)return {...plan,rows:[] as Row[]};
   if(!t.reference && decide(current,cohort).history.some(old=>sameRecipe(root,old,t)))
@@ -774,13 +782,22 @@ export function planEntry(root:string,current:Row[],group:Row[],cohort:Cohort=AC
 
 // The old history remains authoritative until all the matched backfill runs
 // have finished. One atomic write activates a cohort, or none if any fail.
-export function backfill(root:string,groups:Row[][],cohort:Cohort=ACTIVE) {
+export function backfill(root:string,groups:Row[][],cohort:Cohort=published(groups[0])) {
   return writer(root,()=>{
     const book=ledger(root);
     check(!(book.matched??[]).some(r=>r.gpu===cohort.gpu&&r.protocol===cohort.protocol),"Cohort already exists");
-    const engines=new Set(groups.map(g=>g[0]?.engine));
-    for(const id of ["historical-v1","historical-v2","nanochat-d6","v3","adaptive"])
-      check(engines.has(id),"Missing backfill engine "+id);
+    if(comparable(cohort,FRESH)){
+      const previous=decide(book.matched??[],ACTIVE);
+      check(previous.reference&&previous.overall,"Missing original comparisons");
+      const need=[previous.reference,...previous.history];
+      check(groups.length===need.length,"Expected every previously published recipe and the reference");
+      for(const old of need)check(groups.some(g=>g[0]?.recipe===old.recipe&&
+        g[0]?.engine===old.final.engine&&g[0]?.revision===old.label),"Missing V4 baseline "+old.label);
+    }else{
+      const engines=new Set(groups.map(g=>g[0]?.engine));
+      for(const id of ["historical-v1","historical-v2","nanochat-d6","v3","adaptive"])
+        check(engines.has(id),"Missing backfill engine "+id);
+    }
     const next=[...(book.matched??[])], plans=[];
     // Files are emitted serially on one device. Use the measured final
     // score time, not CLI argument order or a post-hoc ranking by BPB.
@@ -799,7 +816,7 @@ export function backfill(root:string,groups:Row[][],cohort:Cohort=ACTIVE) {
   });
 }
 
-export function admit(root:string,group:Row[],cohort:Cohort=ACTIVE) {
+export function admit(root:string,group:Row[],cohort:Cohort=published(group)) {
   return writer(root,()=>{
     const book=ledger(root);
     check(book.matched!==undefined&&book.matched.some(r=>r.protocol===cohort.protocol&&r.gpu===cohort.gpu),
@@ -868,7 +885,7 @@ export function releaseStudy(root:string, group:Row[]){
 
 // Cold storage never makes a retention decision. Moving an evaluated
 // snapshot to a reversible representation requires a bytewise read-back.
-export function archiveIntermediate(root:string,group:Row[],cohort:Cohort=ACTIVE) {
+export function archiveIntermediate(root:string,group:Row[],cohort:Cohort=published(group)) {
   return writer(root,()=>{
     verifyEvidence(root,group,cohort);
     let raw=0,compressed=0;
@@ -992,17 +1009,18 @@ async function review(root:string,mode:string,args:string[]){
   check(target==="check"||target==="write","Expected check or write");
   if(target==="write")check(process.stdin.isTTY&&process.stdout.isTTY,"A terminal is required");
   const base=ledger(root), draft=[...(base.matched??[])], groups:Row[][]=[];
-  check(mode==="backfill"?members.length===5:members.length===1,"Wrong number of candidate IDs");
+  check(mode==="backfill"?members.length===decide(draft,ACTIVE).history.length+1:members.length===1,
+    "Expected a complete V4 backfill or one new trial");
   for(const item of members){
     const [id,label,parent="",...rest]=item.split(",");
     check(!rest.length&&RUN.test(id!)&&/^V[1-9][0-9]*$|^nanochat$/.test(label!),"Expected RUN_ID,REVISION[,PARENT]");
-    const rows=measurements(root,id!,label!,parent), proposal=planEntry(root,draft,rows);
+    const rows=measurements(root,id!,label!,parent), proposal=planEntry(root,draft,rows,FRESH);
     groups.push(rows);
     if(proposal.retain)draft.push(...proposal.rows);
     console.log(id,label,proposal.reason,"records (seconds)",proposal.won.join(",")||"none","BPB",rows.map(r=>r.val_bpb).join(" "));
   }
   if(target==="check")return;
-  if(mode==="backfill")backfill(root,groups);else admit(root,groups[0]!);
+  if(mode==="backfill")backfill(root,groups,FRESH);else admit(root,groups[0]!,FRESH);
 }
 
 if (import.meta.main) {

@@ -171,7 +171,16 @@ export function stageArchived(repo:string,dir:string,engine:string) {
     mkdirSync(join(dest,f,".."),{recursive:true});
     write(join(dest,f),run(["git","show",ref+":"+f]));
   }
-  write(join(dest,"score.py"),run(["git","show","4880eff:score.py"]));
+  // Patch the common reader in the archive, never a user's old checkpoint.
+  // The producer propagates exceptions to the next batch request.
+  const loader=join(dest,"chrysalis/data.py");
+  write(loader,patch(read(loader,"utf8"),
+    "i = self.cursor.get((n, ph), 0) % len(self.files[n, ph])",
+    `i = self.cursor.get((n, ph), 0)
+            if i >= len(self.files[n, ph]):
+                raise RuntimeError(f"training input exhausted: {n}/{ph} at row {i}; cannot replay")`));
+  const score=run(["git","show","4880eff:score.py"]).toString();
+  write(join(dest,"score.py"),patch(score,'TRAIN = "data/train"','TRAIN = "data/v4"'));
   const recipe=join(dest,"chrysalis","recipe.py");
   write(recipe,patch(read(recipe,"utf8"),"SECONDS = 300","SECONDS = 3600"));
   if(engine==="historical-v2"){
@@ -189,11 +198,11 @@ export function stageArchived(repo:string,dir:string,engine:string) {
     if(!existsSync(join(cache,"scripts/clocked.py")))throw Error("Prepare the pinned matched d6 source first");
     cpSync(join(cache,"nanochat"),join(dest,"nanochat"),{recursive:true});
     cpSync(join(cache,"scripts"),join(dest,"scripts"),{recursive:true});
-    const cmp=run(["git","show","4880eff:compare.py"]).toString();
+    const cmp=patch(run(["git","show","4880eff:compare.py"]).toString(),'ROOT / "data/train"','ROOT / "data/v4"');
     write(join(dest,"compare.py"),patch(cmp,"from series import ROOT, COLUMNS, history, write_rows","from pathlib import Path\nROOT=Path.cwd()"));
     write(runFile,reference(read(join(cache,"scripts/clocked.py"),"utf8")));
   }else {
-    let train=historical(read(runFile,"utf8"));
+    let train=historical(patch(read(runFile,"utf8"),'DATA, OUT = "data/train"','DATA, OUT = "data/v4"'));
     if(engine==="historical-v2"){
       // V2 stabilized. The short recipe repeatedly diverged within one hour.
       // Use the same peak ratio for all groups and leave the ramp intact.

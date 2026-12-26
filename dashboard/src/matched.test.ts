@@ -1,8 +1,8 @@
 import {afterEach,beforeEach,expect,test} from "bun:test";
-import {utimesSync,existsSync,readFileSync,mkdirSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
+import {cpSync,utimesSync,existsSync,readFileSync,mkdirSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
 import {join} from "node:path";
 import {tmpdir} from "node:os";
-import {ACTIVE,HORIZONS,archiveIntermediate,releasePilot,releaseStudy,matchedChart,admit,available,backfill,chart,decide,decisionFor,deleteRun,identity,ledger,
+import {ACTIVE,FRESH,HORIZONS,archiveIntermediate,releasePilot,releaseStudy,matchedChart,admit,available,backfill,chart,decide,decisionFor,deleteRun,identity,ledger,
   pruneUnneeded,selected,snapshot,updateRows,verifyEvidence,type Row} from "./series.ts";
 import {packVerified,packedName,restore,checkpointInfo} from "./storage.ts";
 import {champion} from '../../playground/src/server.ts';
@@ -261,5 +261,42 @@ test("study cleanup uses earlier winners only and keeps every measurement and th
     expect(existsSync(join(root,r.checkpoint,"model"))).toBe(+r.target_s===3600);
     expect(existsSync(join(root,r.checkpoint,"scores"))).toBeTrue();
   }
+  verify();
+});
+
+test("fresh inputs change neither the published champion nor the graph until complete rebaselining",()=>{
+  const previous=cohort();
+  backfill(root,previous);
+  const original=history().overall!.id;
+  const svg=readFileSync(join(root,"progress.svg"),"utf8");
+  const streams=previous.map((group,i)=>{
+    const next=values(20+i,[1.9,1.6,1.4,1.3+i*.01]);
+    const dst=join(root,"runs",tag(20+i)),prior=join(root,"runs",tag(i));
+    // Preserve the published architecture and labels, replace the cohort
+    // and run ID. Scores are deliberately worse than the old experiment.
+    for(const name of ["source","at-300","at-900","at-1800","at-3600"]){
+      rmSync(join(dst,name),{recursive:true});
+      cpSync(join(prior,name),join(dst,name),{recursive:true});
+    }
+    const log=readFileSync(join(dst,"log.jsonl"),"utf8").replace(ACTIVE.protocol,FRESH.protocol);
+    writeFileSync(join(dst,"log.jsonl"),log);
+    return next.map((row,j)=>{
+      const old=group[j]!;
+      const x={...row,engine:old.engine!,recipe:old.recipe!,revision:old.revision!,status:old.status!,...FRESH};
+      const path=join(root,row.checkpoint,"scores");
+      writeFileSync(path,[row.val_bpb,row.core,row.mmlu_bpb,row.gsm8k_bpb,row.math_bpb,row.humaneval_bpb].join("\t")+"\n");
+      return x;
+    });
+  });
+  expect(()=>backfill(root,streams.slice(0,-1),FRESH)).toThrow();
+  expect(()=>admit(root,streams[1]!)).toThrow();
+  expect(selected(book())!.run).toBe(original);
+  expect(readFileSync(join(root,"progress.svg"),"utf8")).toBe(svg);
+  backfill(root,streams,FRESH);
+  expect(history().overall?.id).toBe(tag(21));
+  expect(history().history.map(t=>t.id)).toContain(tag(23));
+  expect(history().reference?.id).toBe(tag(20));
+  expect(decide(book().matched!,ACTIVE).overall!.id).toBe(original);
+  expect(selected(book())?.run).toBe(tag(21));
   verify();
 });

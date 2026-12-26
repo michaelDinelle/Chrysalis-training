@@ -13,7 +13,7 @@ import { encode, trim } from "./tokenizer.mjs";
 
 // Revisions and ordered shard prefixes frozen with the 20-source recipe.
 // Sizes are the exact 760-step PCG64(0) plan with 4% headroom, in phase order.
-const revisions = {
+export const revisions = {
   "HuggingFaceFW/finepdfs-edu":"9cfabe2127faca99b3d5c4dc6d1fcb397399ebde",
   "HuggingFaceFW/finephrase":"78cf4a5ed0099214979c094c963e699c19163838",
   "IFM/Math-Reasoning":"e249295774c3a66943e1483dbf53e0c811bc41dd",
@@ -93,8 +93,8 @@ export const pools = {
     "data/ultrafineweb_en_l3/qa/part-00468-37dc9f21-f87f-4f43-8dd2-134424f1537a-c000.snappy.parquet"]],
 };
 
-const phases = ["val","bag","tok","decay_meta","decay"];
-const width = ph => ph === "bag" ? 16392 : 2049;
+export const phases = ["val","bag","tok","decay_meta","decay"];
+export const width = ph => ph === "bag" ? 16392 : 2049;
 const columns = {
   text:["text"], full_content:["full_content"], content:["content"], pdf:["text","url"],
   finephrase:["rollout_results","url"], message:["messages"],
@@ -102,9 +102,9 @@ const columns = {
 };
 const compressors = { GZIP: x=>gunzipSync(x), ZSTD: x=>zstdDecompressSync(x), BROTLI: x=>brotliDecompressSync(x) };
 const sha = s => Bun.CryptoHasher.hash("sha256",s,"hex");
-const chars = s => s.length - (s.match(/[\udc00-\udfff]/g)?.length ?? 0);
+export const chars = s => s.length - (s.match(/[\udc00-\udfff]/g)?.length ?? 0);
 const qa = (q,a) => q && a ? "Question: "+trim(q)+"\nAnswer: "+trim(a) : "";
-const netloc = s => (s??"").replace(/^[\0-\x20]+/,"").replace(/[\r\n\t]/g,"")
+export const netloc = s => (s??"").replace(/^[\0-\x20]+/,"").replace(/[\r\n\t]/g,"")
   .match(/^(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/([^/?#]*)/)?.[1] ?? "";
 
 export function extract(row,format){
@@ -198,7 +198,8 @@ async function* documents(spec,validation) {
 
 export function library() {
   const slice=["ptr","u64"];
-  return dlopen(process.env.CH_PACK_LIB ?? import.meta.dir+"/pack.so", {
+  return dlopen(process.env.CH_PACK_LIB ?? ".cache/pack.so", {
+    prep_guard:{args:[...slice,"u8",...slice],returns:"i32"},
     prep_overlap:{args:[...slice,"u32",...slice,...slice],returns:"i32"},
     prep_pack:{args:[...slice,...slice,...slice,"u8",...slice],returns:"i32"}
   });
@@ -233,7 +234,7 @@ async function ensureBundle(tmp) {
   }
 }
 
-function validationFiles(){
+export function validationFiles(){
   const tasks=Bun.YAML.parse(text(bundle+"/core.yaml")).icl_tasks;
   check.equal(tasks.length,22);
   const files=new Set(tasks.map(t=>t.dataset_uri));

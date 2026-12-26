@@ -83,7 +83,13 @@ dashboard/bun prep/build.mjs --verify
 mkdir -p logs runs
 make -j${JOBS:-3}
 
-dashboard/bun -e 'import {lockInputs} from "./dashboard/src/trial.ts";lockInputs(process.cwd(),process.cwd())'
+# A V4 campaign requires the much larger, explicitly requested make stream.
+# A small historical pack must never be sealed as a fresh-data cohort.
+if [[ -d .cache/protocol-fresh-60-v4 ]]; then
+    dashboard/bun dashboard/src/trial.ts verify
+else
+    echo "V4 inputs not active. Run make stream to build and verify them."
+fi
 
 # Historical engines live only in the pinned source snapshots. This optional
 # compatibility step prepares the original software without invoking a trainer.

@@ -18,12 +18,21 @@ The one-hour **V2 stabilized** replay preserves the V2 architecture and update c
 
 ## Reproduction
 
-Use a full Git checkout on the rental with Ubuntu 24.04 x86-64 and a CUDA 13 driver. A checkout carries sources, recipes, the tokenizer and scores. Weights, packs and telemetry live on the rental. The default setup provisions the data and builds the current engine. `bash box.sh --references` also provisions the original PyTorch environments for the historical engines. Neither command starts a training run.
+Use a full Git checkout on the rental with Ubuntu 24.04 x86-64 and a CUDA 13 driver. A checkout carries sources, recipes, the tokenizer and scores. Weights, packs and telemetry live on the rental. The default setup provisions the pinned validation inputs, legacy packs and build tools. The larger V4 stream is a separate, explicit preparation step. `bash box.sh --references` also provisions the original PyTorch environments for the historical engines. Neither command starts a training run.
 
 ```bash
 bash box.sh
+make stream
 make verify
 ```
+
+### Fresh data for V4
+
+`make stream` retrieves revision-pinned upstream shards on the rental, filters and packs them in bounded batches, then verifies at least 20 billion eligible text targets across 20 sources. Allow room for the packed files and a protected copy. After an interruption the same command reuses completed sources. No setup command trains a model.
+
+The [stream builder](prep/stream.mjs) keeps the original 640 validation rows and checks their inputs and labels against the frozen scorer. It rejects exact held-out segments and contiguous 64-token validation matches, filters evaluation text, and checks packed text segments for exact duplicates across the corpus. Similar paraphrases can still occur. V4 streams from local read-only mappings with sequential lookahead. A source that runs out ends the trial with an error.
+
+The historical cohort used `data/train` and allowed row reuse. Its recorded scores and weights stay intact. New trials use `data/v4` under `fresh-60-v4`. The chart and playground stay on the prior cohort until its full comparison set is remeasured and admitted together. Never compare scores across those protocols as a model improvement.
 
 The native engine uses a [Blood controller](main.blood) and [CUDA kernels](native). [The recipe](recipe.env) and [recipe identity](identity) identify this revision. [The shared runner](dashboard/src/trial.ts) takes an explicit engine name and a fresh UTC run ID of the form `YYYYMMDDTHHMMSSZ-xxxxxx`, where the suffix is six lowercase hexadecimal digits.
 
