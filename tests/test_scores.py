@@ -13,12 +13,42 @@ from unittest.mock import patch
 import torch
 import yaml
 
+import compare
 import run
 import score as scoring
 import series
 
 
 class Evaluation(unittest.TestCase):
+    def test_reference_uses_training_pools(self):
+        from chrysalis.recipe import MIXES
+        with patch("chrysalis.data.Rows") as rows, patch("chrysalis.data.Prefetcher") as prefetch:
+            loader = compare.training_batches()
+            rows.assert_called_once_with(series.ROOT / "data/train", [(0, p, w) for p, w in MIXES.items()],
+                                         2048, 16, seed=0, bag=8)
+            prefetch.assert_called_once_with(rows.return_value)
+            self.assertEqual(len(set().union(*MIXES.values())), 20)
+            for progress, ph in [(0, "bag"), (0.20, "tok"), (0.55, "decay_meta"), (0.85, "decay")]:
+                compare.queue_step(loader, 0 if not progress else 100, progress)
+                count, phase, mix, window, _ = loader.begin.call_args.args
+                self.assertEqual((count, phase, mix), (8, ph, MIXES[ph]))
+                if not progress:
+                    self.assertEqual(window(0), 8)
+                if progress == 0.85:
+                    self.assertIsNone(window)
+
+    def test_reference_checkpoint(self):
+        data = dict(seed=0, phases=dict(bag=20, tok=30, decay_meta=35, decay=15))
+        cfg = dict(n_layer=6, vocab_size=65536, sequence_len=2048)
+        meta = dict(dataloader_state_dict=data, model_config=cfg, step=100, total_batch_size=262144,
+                    loop_state=dict(total_training_time=300.2))
+        self.assertEqual(compare.check_training(meta), (20 * 8 + 80) * 262144)
+        for bad in (dict(step=99), dict(loop_state=dict(total_training_time=299.9)),
+                    dict(model_config=dict(cfg, vocab_size=32768)), dict(dataloader_state_dict=dict(data, seed=42)),
+                    dict(dataloader_state_dict=dict(epoch=1, pq_idx=0, rg_idx=1))):
+            with self.assertRaises(ValueError):
+                compare.check_training({**meta, **bad})
+
     def test_core_accuracy(self):
         items = [dict(gold=1), dict(gold=0)]
         # A tie goes to the first choice. Language modeling requires an exact match.

@@ -35,11 +35,16 @@ Validation averages BPB equally across 20 sources, scoring all 32 rows per sourc
 
 Use the one `status=reference` row in `results.tsv`. The dotted line in each of the six charts comes from that row. Keep it outside the revision count, champion selection, deletion of Chrysalis runs, training cost and playground. A new champion, graph rebuild, code checkout or missing row never authorizes a paid run.
 
+**Match training data and evaluation before comparing scores.** A run on nanochat’s default ClimbMix corpus is invalid for this series, even with identical hardware, training time and tests.
+
+- Use the same `data/train` files for all 20 sources, the same 65,536-token `tokenizer/`, seed 0 and the shared `Rows` loader. Follow `chrysalis/recipe.py` for source weights and timed phases. Match 2,048 positions per row, eight-token bags in the first phase, metadata and padding masks, document boundaries, context ramp and 262,144 positions per update. Never download a substitute corpus or train another tokenizer for this comparison.
+- Use one idle RTX 5090. Start both models from scratch. Apply 11 untimed updates, run the continuous 300-second clock and finish the crossing update. Fixed time allows different row counts. Report actual steps and tokens including warm-up and the bag multiplier. Verify coverage by replaying the seeded sampler from the logged phase lengths. Disclose repeats or missing rows. Never claim the ordered sequences were identical without checking them. Describe d6 as adapted to the shared inputs. It retains the nanochat blocks and optimizer, so the result compares training recipes.
+- Evaluate the final weights on the same 640 validation rows and all five diagnostics specified above. Never substitute a subset or use CORE alone. Time the whole evaluation including startup. Target under 120 seconds. If the data, tokenizer, clock, hardware or scoring differ, withhold the comparison. Verify that all six dotted lines agree with the sole reference row and both the champion and model history are unchanged.
+
 - Reuse the record by default. Only re-record if the comparison became invalid or the user explicitly requests it. Explain why and get fresh approval for one paid action. Never start it from setup, tests, the dashboard, rendering, the training loop or a scheduled job.
 - For an evaluator correction, prefer `.venv/bin/python -B compare.py --rescore` on the original rental with its saved weights. This command must stop if the weights are missing. Apply the same scoring correction to all retained checkpoints.
 - For a necessary fresh comparison, check the matching GPU and rate, data separation, clock, budget and complete evaluation first. Preserve any existing `.cache/nanochat-d6` directory before an approved replacement. From the rental terminal run `.venv/bin/python -B compare.py --once`. Confirm with `RUN ONCE` only for the approved action. Never pipe input, fake a terminal, retry training automatically or pick the best of repeats.
-- Match one idle GPU, 11 untimed updates, 300 continuous timed seconds, the crossing update and the entire suite. Use the identical 640 held-out rows, document boundaries, byte weights and diagnostic examples. Keep each model's native tokenizer. If hardware, horizon, data or scoring changed, withhold the comparison until it is matched. Never substitute a smaller test.
-- Time the entire evaluation from startup through validation and all five diagnostics. The target is under 120 seconds per checkpoint. Check that only the reference row changed, the README and dashboard use all six values, and the champion and revision count stayed fixed. Get separate approval before publishing.
+- Get separate approval before publishing.
 
 ## Rebuilding inputs
 

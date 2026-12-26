@@ -6,7 +6,7 @@ Each model trains from scratch on **one RTX 5090 for five timed minutes** after 
 
 The first point is the Chrysalis baseline. Each later point is a published champion. The dotted lines show one [nanochat d6](https://github.com/karpathy/nanochat/tree/92d63d4e8bb4df75c3b71618f31ddde2378b2bcd) run at the same budget. The [results table](results.tsv) holds its six measurements in a separate reference row. It never enters the champion race.
 
-Both recipes use the same evaluation examples. Nanochat uses ClimbMix, its own tokenizer and seed 42. Chrysalis uses a 20-source mix, its own tokenizer, token bags early in training and seed 0. Raw token counts include warm-up and can differ substantially. This compares complete recipes at equal training time. Setup, checkpoint writing and evaluation are timed separately.
+Both models use the same 20 packed training pools, 65,536-token vocabulary, seed 0, timed data mix, eight-token bags in the first minute and full evaluation suite. [The comparison code](compare.py) adapts d6 to these inputs while retaining nanochat’s transformer blocks and optimizer. The shared vocabulary brings d6 to 136.4M parameters. Training time is fixed, so updates and tokens consumed vary. Token counts include warm-up and count all eight tokens per bag. Setup, saving and evaluation are outside the five-minute clock.
 
 [CORE](https://github.com/karpathy/nanochat/blob/master/dev/LEADERBOARD.md) follows nanochat’s full evaluation across 91,037 questions in 22 tasks. It averages chance-adjusted task accuracy. Higher is better. The other five charts measure bits per byte. Lower is better.
 
