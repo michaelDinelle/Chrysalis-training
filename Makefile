@@ -62,7 +62,7 @@ stream: $(OBJ)/stream-test lib/libeval.so app
 	mkdir -p .cache/v4
 	CH_STREAM_CHECK=$(abspath $(OBJ)/stream-test) flock -n .cache/v4/builder.lock ./lab stream
 
-test: $(HOST)/main.blood $(OBJ)/stream-test app
+test: $(HOST)/main.blood $(OBJ)/stream-test app recovery-test
 	$(OBJ)/stream-test data/train 80 120 100 50
 	cd $(HOST) && blood test --engine vm
 	bash control/build.sh test
@@ -96,7 +96,14 @@ $(FIRST)/engine.o: v1/engine.cu v1/seed.cu $(wildcard v1/*.cuh v1/*.h) native/at
 $(FIRST)/libchcuda.so: $(FIRST)/engine.o $(FIRST)/groups.o $(FIRST)/attention.o $(OBJ)/eval.o $(FIRST)/fla/fla.a
 	g++ -shared -Wl,-z,defs -o $@.tmp $^ -L$(CUDA)/lib64 -lcudart -lcuda -lcublas -lcublasLt -l:libjson-c.so.5 -pthread -ldl
 	mv $@.tmp $@
-.PHONY: lib/v1/libchcuda.so verify-v1
+.PHONY: lib/v1/libchcuda.so verify-v1 production-data dry-run recovery-test
+production-data: app
+	bash post/production.sh prepare
+dry-run:
+	bash post/production.sh dry-run
+recovery-test: | $(OBJ)
+	g++ -O2 -msse4.2 -std=c++17 v1/recovery_test.cc -o $(OBJ)/recovery-test
+	@tmp=$$(mktemp -d); trap 'rm -rf -- "$$tmp"' EXIT; $(OBJ)/recovery-test "$$tmp"
 lib/v1/libchcuda.so: $(FIRST)/libchcuda.so
 	mkdir -p lib/v1
 	test $< -ef $@ || { ln -f $< $@.tmp && mv $@.tmp $@; }

@@ -108,7 +108,7 @@ fn stage_controls(past:std.json.DocNode,state:std.json.DocNode,o:Options) -> str
 fn observed_x(s:std.json.DocNode,axis:str) -> f64 {
     if axis=="step" {return num(s,"step")}
     if axis=="slots" {return num(s,"slots")}
-    if field(s,"stage")=="base" && field(s,"recipe")=="v1" && s.get("signal") is .Some(a) {
+    if field(s,"stage")=="base" && is_v1(field(s,"recipe")) && s.get("signal") is .Some(a) {
         return num(a,"train_s")/60.0
     }
     num(s,"elapsed")/60.0
@@ -199,10 +199,10 @@ fn dev_history(state:std.json.DocNode) -> DevHistory {
                 let evals=stages.elems()
                 while evals.next(stages) is .Some(measurement) {
                     let ordinal=num(measurement,"ordinal")
-                    if !flag(measurement,"finished") || !(ordinal>=1.0 && ordinal<=4.0) {continue}
+                    if !flag(measurement,"finished") || !(ordinal>=1.0 && ordinal<=checks_for(field(s,"recipe")).to_f64()) {continue}
                     let k=ordinal.to_u64()
                     let total=if num(s,"total")>0.0 {num(s,"total").to_u64()}else{V1_HOUR}
-                    let horizon=if field(s,"recipe")=="v1" {" · ${release_at(total,BUDGETS[k-1u64])/60u64} min"}else{""}
+                    let horizon=if field(s,"recipe")==V1_TEXT {" · ${short(token_mark(k-1u64).to_f64(),4)} targets"}else if field(s,"recipe")=="v1" {" · ${release_at(total,BUDGETS[k-1u64])/60u64} min"}else{""}
                     add_dev(mut h,measurement,k,"Base$horizon · update ${group(num(measurement,"step"))}")
                     offset=k
                 }
@@ -326,7 +326,7 @@ fn sample_details(s:std.json.DocNode) -> str {
     let .Some(weights)=a.get("sources") else {return ""}
     let seen=num(s,"seen")
     if !(seen>0.0) || weights.len()!=4 {return ""}
-    let names=if rl {["GSM8K training","MATH training","",""]}else{["Original solutions","Variants","Conversation & QA","Explanations"]}
+    let names=if rl {["GSM8K training","MATH training","",""]}else{["Original solutions","Variants","Conversation & QA",if field(s,"recipe")=="mixed" {"Fresh continuations"}else{"Explanations"}]}
     let colors=["#ec6799","#5da4f9","#4bcbad","#b098fd"]
     let parts=""
     let stats=""
@@ -422,7 +422,7 @@ fn stage_metrics(mut page:Page,state:std.json.DocNode,p:std.json.DocNode,s:std.j
     let time=if opt.stage_axis=="slots" {"positions"}else if opt.stage_axis=="step" {"updates"}else{"minutes"}
     let title=if rl {"Training loss · policy"}else{"Training loss"}
     let unit=if base {"nats / position"}else{"nats / target"}
-    let sub=if rl {"Signed policy objective · mixed-reward groups"}else if base && field(s,"recipe")=="v1" {"Logged objective · see the measured phase below"}else if base {"Next token · full vocabulary · raw observations"}else{"Response tokens only · raw observations"}
+    let sub=if rl {"Signed policy objective · mixed-reward groups"}else if base && is_v1(field(s,"recipe")) {"Logged objective · see the measured phase below"}else if base {"Next token · full vocabulary · raw observations"}else{"Response tokens only · raw observations"}
     page.body.push("<div class='section watchtitle'><h2>${if flag(p,"paused") {"Paused experiment"}else{stage_name(key)}}</h2><span>${text(s,"recipe")} · ${short_id(field(s,"id"))}</span>${stage_controls(past,state,opt)}</div>")
     if opt.compare_error {page.body.push("<p class='caution'>Saved comparison unavailable. Retry using Compare.</p>")}
     else if opt.comparison!="" {
@@ -443,7 +443,7 @@ fn stage_metrics(mut page:Page,state:std.json.DocNode,p:std.json.DocNode,s:std.j
     watch_chart(past,mut page,p,rows,opt,"speed",if rl {"Generation speed"}else{"Throughput"},if rl {"tokens / s"}else{"slots / s"},if rl {"Generated tokens only"}else{"Training time · excludes evaluation and checkpoint writes"})
     watch_chart(past,mut page,p,rows,opt,"grad","Gradient norm","L2","Before clipping")
     watch_chart(past,mut page,p,rows,opt,"lr","Learning rate","","")
-    if base && field(s,"recipe")=="v1" {
+    if base && is_v1(field(s,"recipe")) {
         watch_chart(past,mut page,p,rows,opt,"moe","Max expert load","× mean","Peak over the four routed blocks")
         watch_chart(past,mut page,p,rows,opt,"window","Context window","positions","Scheduled training window")
         watch_chart(past,mut page,p,rows,opt,"shortlist","Output vocabulary","tokens","Last microbatch · full vocabulary in validation")
@@ -507,11 +507,13 @@ fn eval_schedule(state:std.json.DocNode,s:std.json.DocNode) -> str {
               else {"Evaluation protocol"}
     let out="<details class='panel portalplan'><summary>$title · 8 tasks and WikiText-103</summary>"
     if state.get("post") is .Some(rows) && rows.at(stage_index(state,true)) is .Some(p) &&
-        p.get("state") is .Some(base) && field(base,"recipe")=="v1" {
+        p.get("state") is .Some(base) && is_v1(field(base,"recipe")) {
         let total=num(base,"total").to_u64()
         let marks:Vec<str> = []
-        for b in BUDGETS {marks.push("${release_at(total,b)/60u64}")}
-        out.push("<p>V1 validation and development checks · ${std.text.join(marks,", ")} timed minutes.</p>")
+        let prod=field(base,"recipe")==V1_TEXT
+        if prod {for x in TEXT_MARKS {marks.push(short(x.to_f64()*1e6,4))}}
+        else {for b in BUDGETS {marks.push("${release_at(total,b)/60u64}")}}
+        out.push("<p>V1 validation and development checks · ${std.text.join(marks,", ")} ${if prod {"text targets"}else{"timed minutes"}}.</p>")
     }
     out.push("<p>Supervised and RL checks run at 25%, 50%, 75% and 100% of examples. Only development data is used until a model is frozen.</p><ul>")
     for i in 0..8u64 {

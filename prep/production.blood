@@ -1,0 +1,135 @@
+namespace lab
+
+// Extend each oversubscribed source at its original upstream revision. No
+// existing byte or cursor is moved. A cached supply estimate only provisions
+// space. The executable plan is always verified by replaying actual masks.
+fn extra_supply(root:str,plan:Vec<Pool>) -> Vec<Pool> needs {std.sys.Fs} fails {Problem} {
+    let need=plan.clone()
+    let fields=std.Set.new<str>()
+    for line in json_lines("$root/.cache/production/required")? {
+        let x=std.text.split(line," ")
+        check(x.len()==6,"Invalid production reserve")?
+        let p=natural(x[1])?
+        let i=0u64
+        while i<need.len() && need[i].key!=x[0] {i+=1}
+        check(i<need.len() && p<4 && need[i].mix[minn(p,2)]>0 && fields.insert("${x[0]}.${x[1]}"),
+            "Unexpected or duplicate demand")?
+        let span=2u64*row_span(PHASE[p])
+        check(plain_file("$root/data/v4/${x[0]}/${PHASE[p]}.bin")?.len==natural(x[2])?*span,
+            "Changed source since reserve calculation")?
+        need[i].rows[p]=natural(x[5])?
+    }
+    check(fields.len()==72,"Need every source and phase")?
+    need
+}
+fn stock_release(root:str,verify:bool) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio,packing.Zlib} fails {Problem,std.sys.IoError} {
+    let lock=trial_file(root)?
+    defer {std.sys.Fs.close(move lock) ?? ()}
+    std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?
+    // A maintenance lease has no active training run.
+    std.sys.Fs.truncate(lock,0)?
+    let dest="$root/.cache/production"
+    let base="$root/data/v4"
+    let plan=extra_supply(root,loader(plain_text("$root/native/data.cu")?)?)?
+    let t=lexicon(root)?
+    verify_holdout(root,t,base)?
+    let g=exclusions(root)?
+    add_holdout(root,t,mut g,true)?
+    let d=unique()
+    let scan=Scan {}
+    let all=sources()
+    let extra="$dest/extra"
+    make_path(extra)?
+    for pool in plan {
+        for i in 0..4u64 {
+            if pool.mix[minn(i,2)]==0 {continue}
+            let _=scan_file("$base/${pool.key}/${PHASE[i]}.bin",i,mut g,mut d,mut scan)?
+        }
+        log_line("Indexed ${pool.key} · ${scan.pieces} unique segments")?
+    }
+    check(scan.files==72 && scan.text>=20000000000u64,"Invalid original packs")?
+    // Read from the other end of each pinned file list. Re-encountered
+    // documents are rejected by the global index, including across sources.
+    for k in reserve_order(all) {
+        let source:view Source=all[k]
+        let name=source.name.clone()
+        let index=0u64
+        while index<plan.len() && plan[index].key!=name {index+=1}
+        check(index<plan.len(),"Unknown production source")?
+        let limits=plan[index].rows.clone()
+        let target="$extra/$name"
+        let pending="$extra/$name.pending"
+        if folder(target) {
+            for i in 0..4u64 {
+                let path="$target/${PHASE[i]}.bin"
+                if limits[i]>0 {
+                    let n=scan_file(path,i,mut g,mut d,mut scan)?
+                    check(n>=limits[i],"Insufficient extra text")?
+                }else {check(!has(path),"Undeclared extension")?}
+            }
+            log_line("Checked reserve $name")?
+            continue
+        }
+        check(!verify,"Missing reserve $name")?
+        if has(pending) {directory(pending)?;std.sys.Fs.remove_tree(pending)?}
+        make_path(pending)?
+        let inputs=input_stream(root,source,false,true)?
+        for i in 0..inputs.files.len()/2u64 {inputs.files.swap(i,inputs.files.len()-1u64-i)}
+        let rng=[0u64;4]
+        let journal=std.bytes.Bytes.new()
+        for i in 0..4u64 {
+            if limits[i]>0 {fill(pending,t,mut inputs,mut g,mut d,mut journal,mut rng,PHASE[i],limits[i])?}
+        }
+        release_input(mut inputs)?
+        std.sys.Fs.rename(pending,target)?
+        sync_dir(extra)?
+    }
+    if verify {log_line(json(scan))?}
+}
+
+// New rows follow the identical contamination check. Empty or stale coverage
+// is a hard error. Each declared reserve must have an independent receipt.
+fn stock_screened(root:str) -> u64 needs {std.sys.Fs} fails {Problem} {
+    let dir="$root/.cache/production"
+    let input=extra_supply(root,loader(plain_text("$root/native/data.cu")?)?)?
+    let prompts=plain_file("$root/.cache/post/prompts.tsv")?
+    let eligible=0u64
+    for pool in input {
+        let key=pool.key.clone()
+        let file="$dir/audits/$key.clean"
+        let at=plain_file(file)?.modified.ns
+        let detail=receipt(std.text.trim(plain_text(file)?),key,"masked")?
+        check(detail.matches==0 && detail.segments>0 && at>=prompts.modified.ns,"Unverified reserve $key")?
+        let used=false
+        for p in 0..4u64 {
+            let tail="$dir/extra/$key/${PHASE[p]}.bin"
+            let exclusions="$dir/omissions/$key/${PHASE[p]}.bin"
+            if pool.rows[p]==0 {check(!has(tail) && !has(exclusions),"Undeclared reserve")?;continue}
+            let a=plain_file(tail)?
+            let b=plain_file(exclusions)?
+            check(a.len%(2u64*row_span(PHASE[p]))==0 && a.modified.ns<=at &&
+                b.modified.ns<=at && b.len%16u64==8,"Changed reserve $key")?
+            used=true
+        }
+        check(used,"Empty source reserve")?
+        eligible+=detail.targets
+    }
+    eligible
+}
+
+fn verify_stock(root:str,create:bool) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio,HostAbi} fails {Problem,std.sys.IoError} {
+    let q="$root/.cache/production"
+    let seal="$q/protected"
+    let _=stock_screened(root)?
+    let audit=question_report(root,RELEASE)?
+    check(audit.matches==0 && live_id(root)=="" && live_post(root)=="","Input check while training")?
+    if create {make_path(seal)?}
+    for (src,key) in [("$q/extra","extra"),("$q/omissions","omissions"),("$q/audits","audits"),
+        ("$q/required","required"),("$root/.cache/post/omissions","base-omissions"),("$root/.cache/post/prompts.tsv","base-prompts")] {
+        let dst="$seal/$key"
+        if !has(dst) && create {copy_path(src,dst)?}
+        if key=="extra" {let _=mirror(src,dst,if create {"pack"}else{"check"})?}
+        else {same_tree(src,dst)?}
+    }
+    log_line("Protected supplemental inputs and exclusion maps verified")?
+}

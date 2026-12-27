@@ -64,7 +64,7 @@ test "provider quotes survive disconnection but never migrate to another box" {
     assert !sample("not available",30.0).is_some()
 }
 test "protected copies are independent, excluding aliases and changed inputs" {
-    provide {std.sys.Host} {
+    provide {std.sys.Host,HostAbi} {
         let td=std.r#test.TempDir.with_prefix("lab-locked")?
         defer {std.r#test.TempDir.close_quiet(move td)}
         let base=std.r#test.TempDir.path(td)
@@ -153,5 +153,30 @@ test "an independent reader sees the running ID only while the training lease is
         std.sys.Fs.lock(lock,.Unlock)?
         assert live_id(root)==""
         let _=command("flock",["-n","$root/logs/trial.lock","true"],"")?
+    }
+}
+
+test "the protected stream is byte-checked before compaction and detects a changed byte on either side" {
+    provide {std.sys.Host,HostAbi} {
+        let td=std.r#test.TempDir.with_prefix("mirror")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let root=std.r#test.TempDir.path(td)
+        let a="$root/live";let b="$root/mirror"
+        make_path(a)?;make_path(b)?
+        let raw=Vec.filled(4194312u64,42u8)
+        std.sys.Fs.write_atomic("$a/p.bin",raw.view_of())?
+        std.sys.Fs.write_atomic("$b/p.bin",raw.view_of())?
+        assert mirror(a,b,"pack")?>0
+        assert !has("$b/p.bin") && has("$b/p.bin.zst")
+        assert mirror(a,b,"check")?==0
+        raw[4194311]=25
+        std.sys.Fs.write_atomic("$a/p.bin",raw.view_of())?
+        assert try {let _=mirror(a,b,"check")?;false} catch {_=>true}
+        raw[4194311]=42
+        std.sys.Fs.write_atomic("$a/p.bin",raw.view_of())?
+        assert mirror(a,b,"restore")?==0 && equal_file("$a/p.bin","$b/p.bin")?
+        let _=mirror(a,b,"pack")?
+        std.sys.Fs.write_atomic("$b/p.bin.zst","broken")?
+        assert try {let _=mirror(a,b,"check")?;false} catch {_=>true}
     }
 }

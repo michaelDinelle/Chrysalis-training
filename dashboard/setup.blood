@@ -76,7 +76,7 @@ fn release_setup(mut page:Page,state:std.json.DocNode) {
         pair(mut out,"Text targets",group(num(s,"targets")))
         if num(p,"backup")>0.0 {pair(mut out,"Recovery update",group(num(p,"backup")))}
     }
-    if key=="sft" || key=="rl" || (key=="base" && field(s,"recipe")=="v1") {pair(mut out,"Development checks","${count(p,"checks")} / 4")}
+    if key=="sft" || key=="rl" || (key=="base" && is_v1(field(s,"recipe"))) {pair(mut out,"Development checks","${count(p,"checks")} / ${checks_for(field(s,"recipe"))}")}
     out.push("</dl></section>")
     if rows.at(stage_index(state,true)) is .Some(b) && b.get("state") is .Some(base) {
         out.push("<section class='panel setup'><h3>Pretraining recipe</h3><dl>")
@@ -87,11 +87,12 @@ fn release_setup(mut page:Page,state:std.json.DocNode) {
             pair(mut out,"Layers",group(num(cfg,"CH_LAYERS")))
             pair(mut out,"Width",group(num(cfg,"CH_WIDTH")))
             pair(mut out,"Experts","${group(num(cfg,"CH_MOE_K"))} of ${group(num(cfg,"CH_EXPERTS"))} per routed layer")
-            if field(base,"recipe")=="v1" {
-                pair(mut out,"Bags","8 tokens · first 20% of training")
+            if is_v1(field(base,"recipe")) {
+                let prod=field(base,"recipe")==V1_TEXT
+                pair(mut out,"Bags",if prod {"8 tokens · measured V1 exposure schedule"}else{"8 tokens · first 20% of training"})
                 pair(mut out,"Mixer","6 gated delta blocks · 2 attention blocks")
                 pair(mut out,"Precision","BF16 · FP8 output in the final phase")
-                pair(mut out,"Budget","11 warm-up updates + ${group(num(base,"total")/60000000.0)} timed minutes")
+                pair(mut out,"Budget",if prod {"${group(num(base,"total"))} fresh text targets · includes warm-up"}else{"11 warm-up updates + ${group(num(base,"total")/60000000.0)} timed minutes"})
             }
             if num(cfg,"CH_FP4")==3.0 {pair(mut out,"Precision","NVFP4 projections · BF16 backward")}
             let pretty=std.json.format_pretty(cfg.encode()) ?? cfg.encode()

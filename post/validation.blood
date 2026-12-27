@@ -136,7 +136,14 @@ fn replay_point(p:PostRecord,h:u64) -> Validation fails {Problem} {
         check(v.step==s.step && v.slots==s.slots,"Missing final holdout")?
         return v
     }
-    check(s.stage=="base" && s.recipe=="v1" && p.checks.len()==4,"Expected V1 time checkpoints")?
+    check(s.stage=="base" && is_v1(s.recipe) && p.checks.len()==checks_for(s.recipe),"Expected V1 checkpoints")?
+    if s.recipe==V1_TEXT {
+        for i in 0..TEXT_MARKS.len()-1u64 {
+            if TEXT_MARKS[i]!=h {continue}
+            for v in p.validation {if v.step==p.checks[i].step && v.slots==p.checks[i].slots {return v.clone()}}
+        }
+        fail .Invalid {msg:"Unknown production checkpoint in millions of targets"}
+    }
     for i in 0..3u64 {
         if release_at(s.total,H[i])!=h {continue}
         let q:view Probe=p.checks[i]
@@ -150,9 +157,7 @@ fn inspect_snapshot(root:str,id:str,h:u64)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env} fails {Problem,std.sys.IoError} {
     check(run_id(id),"Invalid release ID")?
     let dir="$root/runs/$id"
-    let at=if h==0 {""}else{"$h"}
-    check((std.sys.Env.var("CH_RESUME") ?? "")==dir && (std.sys.Env.var("CH_OUT") ?? "")==dir &&
-        (std.sys.Env.var("CH_AT") ?? "")==at,"Wrong checkpoint")?
+    check((std.sys.Env.var("CH_RESUME") ?? "")==dir && (std.sys.Env.var("CH_OUT") ?? "")==dir,"Wrong checkpoint")?
     let guard=guard_generation(root)?
     defer {std.sys.Fs.close(move guard) ?? ()}
     let lease=lock_gpu(root)?
@@ -161,6 +166,8 @@ fn inspect_snapshot(root:str,id:str,h:u64)
     let k=tune_index(book,id)
     check(k!=NONE,"Not a recorded deployment checkpoint")?
     let expected=replay_point(book.post[k],h)?
+    let at=if h==0 {""}else if book.post[k].state.recipe==V1_TEXT {"${h}m"}else{"$h"}
+    check((std.sys.Env.var("CH_AT") ?? "")==at,"Wrong checkpoint unit")?
     let input=validation_prefix(root)?
     let meta=[0u64;5]
     check(Post.open(false)==0,"Snapshot initialization failed")?

@@ -171,6 +171,9 @@ fn prompt_overlap(t:Lexicon,idx:Screen,ids:[u16]) -> bool {
 // Preserve every source, order, context boundary and original byte in data/v4.
 // Write only to a new copy with distinct inodes. Only text targets count.
 fn screen_pool(root:str,key:str,action:str) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    scan_questions(root,key,action,false)?
+}
+fn scan_questions(root:str,key:str,action:str,extension:bool) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let approved=false
     for src in sources() {if src.name==key {approved=true}}
     check(approved,"Unknown source")?
@@ -178,9 +181,9 @@ fn screen_pool(root:str,key:str,action:str) needs {std.sys.Fs,std.sys.Process,st
     let inspect=action=="inspect-screen"
     let readonly=action!="screen"
     check(history || inspect || !readonly,"Unknown input action")?
-    let src=if action=="inspect-original" {"$root/data/train/$key"}else{"$root/data/v4/$key"}
+    let src=if extension {"$root/.cache/production/extra/$key"}else if action=="inspect-original" {"$root/data/train/$key"}else{"$root/data/v4/$key"}
     let cache="$root/.cache/post"
-    let dst="$cache/omissions/$key"
+    let dst=if extension {"$root/.cache/production/omissions/$key"}else{"$cache/omissions/$key"}
     let tmp="$dst.building"
     if !readonly {
         check(live_post(root)=="" && live_id(root)=="","Cannot change an active corpus")?

@@ -311,3 +311,14 @@ test "a long deployment and the one hour base remain distinct in the picker" {
     assert std.text.contains(v,"Chrysalis V1 · 1 h") && std.text.contains(v,"Chrysalis V1 · 4 h")
     assert stage_identity(d.root())=="Chrysalis V1 · 4 h"
 }
+
+test "production shows text counts and distinct stage identity without interpreting text as time" {
+    let v=std.json.Doc.parse(r#"{"protocol":"post-v1","post":[{"state":{"stage":"base","recipe":"v1-text","id":"release","total":20000000000,"seen":2100000000,"targets":2100000000}}]}"#)?
+    let .Some(a)=v.root().get("post") else {assert false;return}
+    let .Some(p)=a.at(0) else {assert false;return}
+    let .Some(s)=p.get("state") else {assert false;return}
+    let (current,total,_,unit)=stage_progress(s)
+    assert current==2100000000.0 && total==TEXT_BUDGET.to_f64() && unit=="text targets"
+    assert base_name(s)=="Chrysalis V1 · 20B" && checks_for(field(s,"recipe"))==10
+    assert crossed_mark(99999999,100000100)==1 && crossed_mark(100000100,100040000)==0
+}

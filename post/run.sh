@@ -1,46 +1,72 @@
 #!/usr/bin/env bash
-# Every operation is explicit. Never chain a stage after an evaluation.
+# Explicit operations only. No stage submits a successor or a public score.
 set -euo pipefail
 cd "$(dirname "$0")"/..
-usage() { echo 'usage: bash post/run.sh base scratch v1 [SECONDS] | resume ID v1 | validate ID SNAPSHOT_SECONDS|final | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
-[[ ( $# == 3 || ( $# == 4 && $1 == base ) ) && -t 0 && -t 1 ]] || usage
-stage=$1 parent=$2 recipe=$3
-seconds=${4:-3600}
-[[ $seconds =~ ^(3600|7200|10800|14400)$ ]] || usage
+usage() { echo 'usage: bash post/run.sh base scratch v1 20000000000 | resume ID | validate ID 100m|...|final | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
+[[ -t 0 && -t 1 && $# -ge 2 ]] || usage
+stage=$1 parent=$2 recipe=${3:-}
+token_recipe() { sed 's/^CH_SECONDS=3600$/CH_TARGETS=20000000000/' post/base.env; }
 check_plan() {
-    local n
-    n=$(sed -n 's/^CH_SECONDS=//p' "$1")
-    [[ $n =~ ^(3600|7200|10800|14400)$ ]] || usage
-    cmp "$1" <(sed "s/^CH_SECONDS=.*/CH_SECONDS=$n/" post/base.env)
+    if grep -q '^CH_TARGETS=' "$1";then cmp "$1" <(token_recipe);else cmp "$1" post/base.env;fi
 }
-case "$stage/$recipe" in
-    validate/*) [[ $recipe == final || $recipe =~ ^[1-9][0-9]{1,4}$ ]] || usage ;;
-    base/v1|resume/v1|sft/broad|sft/concise|sft/practice|sft/balanced|sft/transfer|rl/loo8|dev/greedy|bench/frozen|check/parity) ;;
-    *) usage ;;
-esac
+verify_worker(){
+    cmp -s .cache/v1-parity/libchcuda.so lib/v1/libchcuda.so || { echo 'Replay the four V1 checkpoints with make verify-v1 first.' >&2;exit 1; }
+}
 [[ -x .cache/app/tune ]]
-if [[ $stage == base ]]; then [[ $parent == scratch ]] || usage
-else [[ $parent =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ ]] || usage; fi
+if [[ $stage != base ]];then [[ $parent =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ ]] || usage;fi
 rate=$(./lab rate)
 test -n "$rate"
+recover=0
+if [[ $stage == resume ]];then
+    [[ $# == 2 ]] || usage
+    id=$parent;out=$PWD/runs/$id
+    [[ -d "$out" && ! -L "$out" && ! -e "$out/final" && -s "$out/source/stage" ]]
+    [[ -s "$out/resume/commit" || -s "$out/resume.prev/commit" ]]
+    read -r stage parent recipe < "$out/source/stage"
+    [[ $stage =~ ^(base|rl|sft)$ ]] || usage
+    cmp "$out/source/lib/libchcuda.so" lib/v1/libchcuda.so
+    check_plan "$out/source/recipe.env"
+    diff -qr "$out/source/v1" v1
+    for f in .cache/post/prompts.tsv .cache/post/audits/*.clean .cache/post/omissions/*/*.bin .cache/post/*.pack .cache/post/{rl,dev}.clean;do
+        [[ -s $f && ! $f -nt $out/source/tune ]] || { echo 'Changed input since launch. Cannot resume.' >&2;exit 1; }
+    done
+    recover=1
+elif [[ $stage == base ]];then
+    [[ $# == 4 && $parent == scratch && $recipe == v1 ]] || usage
+    case "$4" in
+        20000000000) recipe=v1-text;;
+        3600) recipe=v1;;
+        *) usage;;
+    esac
+else
+    [[ $# == 3 ]] || usage
+fi
+case "$stage/$recipe" in
+    validate/*) [[ $recipe == final || $recipe =~ ^[1-9][0-9]{1,4}m?$ ]] || usage ;;
+    base/v1|base/v1-text|sft/broad|sft/concise|sft/practice|sft/balanced|sft/mixed|sft/transfer|rl/loo8|rl/focused8|dev/greedy|bench/frozen|check/parity) ;;
+    *) usage ;;
+esac
+if [[ $stage == base ]]; then [[ $parent == scratch ]] || usage
+else [[ $parent =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ ]] || usage; fi
 if [[ $stage == validate ]];then
     dir="$PWD/runs/$parent"
-    at=$recipe
-    if [[ $at == final ]];then at=;fi
+    at=$recipe; tag=${recipe%m}
+    if [[ $at == final ]];then at=;tag=0;fi
     [[ -d "$dir" && ! -L "$dir" && -s "$dir/source/v1/model.cuh" && -s "$dir/source/lib/libchcuda.so" ]]
     exec env -i PATH=/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin LC_ALL=C.UTF-8 HOME="$HOME" \
-      LD_LIBRARY_PATH="$dir/source/lib:/usr/local/cuda/lib64" CH_RESUME="$dir" CH_OUT="$dir" CH_AT="$at" \
-      .cache/app/tune validate "$parent" "${at:-0}"
+      LD_LIBRARY_PATH="$PWD/lib/v1:/usr/local/cuda/lib64" CH_RESUME="$dir" CH_OUT="$dir" CH_AT="$at" \
+      .cache/app/tune validate "$parent" "$tag"
 fi
 env_args=()
-engine=$PWD
-if [[ $stage == base || $stage == resume ]]; then
-    test -d .cache/post/omissions
-    test "$(find .cache/post/audits -type f -name '*.clean' -size +0c |wc -l)" == 20
+if [[ $stage == base ]]; then
+    verify_worker
+    test "$(find .cache/post/audits -name '*.clean' -type f -size +0c |wc -l)" == 20
+    test "$(find .cache/post/omissions -name '*.bin' -type f |wc -l)" == 72
     env_args+=("CH_DATA=$PWD/data/v4" "CH_EXCLUSIONS=$PWD/.cache/post/omissions")
-    test "$(find .cache/post/omissions -type f -name '*.bin' | wc -l)" = 72
-    cmp -s .cache/v1-parity/libchcuda.so lib/v1/libchcuda.so || { echo 'Replay the four V1 checkpoints with make verify-v1 first.' >&2;exit 1; }
-    ./lab verify
+    if [[ $recipe == v1-text ]];then
+        bash post/production.sh check "$recover"
+        env_args+=("CH_STOCK=$PWD/.cache/production")
+    else ./lab verify;fi
 else
     base="$PWD/runs/$parent"
     [[ -d "$base" && ! -L "$base" ]]
@@ -53,58 +79,57 @@ else
         tail -1 "$base/log.jsonl" | grep -Fq '"finished":true'
     fi
     [[ -f "$checkpoint/model.safetensors" && ! -L "$checkpoint" && ! -L "$checkpoint/model.safetensors" ]]
+    env_args+=("CH_EVAL=$PWD/data/eval.bin")
     if [[ $stage == rl || $stage == sft ]];then
+        verify_worker
         test -s "$base/source/v1/model.cuh"
         check_plan "$base/source/recipe.env"
         diff -qr "$base/source/v1" v1
-    fi
-    env_args+=("CH_EVAL=$PWD/data/eval.bin")
-    if [[ $stage == rl || $stage == sft ]];then
         env_args+=("CH_RESUME=$checkpoint" CH_OBSERVATIONS=5)
+        if [[ $stage == rl ]];then env_args+=("CH_POLICY_REF=$checkpoint");fi
+        if [[ $recipe == mixed ]];then ./lab verify;fi
     else
         env_args+=("CH_RESUME=$base")
     fi
 fi
-if [[ $stage == resume ]];then
-    id=$parent
-    parent=scratch
-    out="$PWD/runs/$id"
-    cmp "$out/source/lib/libchcuda.so" lib/v1/libchcuda.so
-    check_plan "$out/source/recipe.env"
-    [[ -s $out/resume/model.safetensors && -s $out/resume/sampler && ! -d $out/final && ! -L $out ]]
-    for f in .cache/post/prompts.tsv .cache/post/audits/*.clean .cache/post/omissions/*/*.bin;do
-        [[ -s $f && ! $f -nt $out/source/tune ]] || { echo 'Release inputs changed since launch. Start fresh.' >&2;exit 1; }
-    done
-    [[ $(find .cache/post/omissions -name '*.bin' -type f |wc -l) == 72 ]]
-    env_args+=("CH_RESUME=$out")
+if [[ $recover == 1 ]];then
+    env_args+=("CH_RESUME=$out" CH_RECOVER=1)
 else
     id="$(date -u +%Y%m%dT%H%M%SZ)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' ')"
     out="$PWD/runs/$id"
     mkdir -m700 "$out"
     mkdir -p "$out/source/lib"
     cp -R post control prep v1 main.blood package.blood Makefile "$out/source/"
-    cp -R "$engine/native" "$out/source/"
-    cp "$engine/lib/v1/libchcuda.so" "$out/source/lib/"
+    cp -R native "$out/source/"
+    cp lib/v1/libchcuda.so "$out/source/lib/"
     cp .cache/app/tune "$out/source/"
+    printf '%s %s %s\n' "$stage" "$parent" "$recipe" >"$out/source/stage"
     if [[ $stage == base ]];then
-        sed "s/^CH_SECONDS=.*/CH_SECONDS=$seconds/" post/base.env >"$out/source/recipe.env"
+        if [[ $recipe == v1-text ]];then
+            token_recipe >"$out/source/recipe.env"
+            cp .cache/production/{batches,supply,dry-run} "$out/source/"
+        else cp post/base.env "$out/source/recipe.env";fi
         echo "$recipe" > "$out/source/identity"
     else
         cp "$base/source/recipe.env" "$out/source/"
         if [[ -s $base/source/identity ]];then cp "$base/source/identity" "$out/source/"
         else sed -n 's/^RECIPE=//p' "$base/source/recipe.env" >"$out/source/identity";fi
     fi
-    if [[ $stage == bench && -s .cache/post/peer/answers.jsonl ]];then
+    if [[ $stage == bench ]];then
+        verify_worker
+        test "$(wc -l < .cache/post/peer/requests.jsonl)" = 19514
+        test "$(wc -l < .cache/post/peer/answers.jsonl)" = 19514
         cp --reflink=auto .cache/post/peer/requests.jsonl "$out/peer-input.jsonl"
         cp --reflink=auto .cache/post/peer/answers.jsonl "$out/peer.jsonl"
     fi
     printf '%s\n' "$rate" >"$out/usd_h"
 fi
-if [[ $stage == base || $stage == resume ]];then
+if [[ $stage == base ]];then
     while IFS= read -r arg; do
         [[ $arg =~ ^(CH_[A-Z0-9_]+|V3_BAG)=-?[.0-9]+$ ]] || usage
         env_args+=("$arg")
     done <"$out/source/recipe.env"
+    if [[ $recipe == v1-text ]];then cmp "$out/source/batches" .cache/production/batches;fi
 fi
 printf 'Stage %s  run %s  parent %s\n' "$stage" "$id" "$parent"
 exec env -i PATH=/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin LC_ALL=C.UTF-8 \

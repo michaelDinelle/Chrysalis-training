@@ -235,7 +235,7 @@ fn build_fresh(root:str,dir:str,t:Lexicon) needs {std.sys.Fs,std.sys.Process,std
         sync_dir(dir)?
     }
 }
-fn stream(root:str) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Env,packing.Zlib} fails {Problem,std.sys.IoError} {
+fn stream(root:str) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Env,packing.Zlib,HostAbi} fails {Problem,std.sys.IoError} {
     let lock=trial_file(root)?
     defer { std.sys.Fs.close(move lock) ?? () }
     std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?

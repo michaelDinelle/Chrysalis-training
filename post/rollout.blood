@@ -16,7 +16,7 @@ fn problems(t:Lexicon,file:str,exam:bool) -> Vec<ProblemSet> needs {std.sys.Fs} 
     check(!data.is_empty(),"No reasoning questions")?
     data
 }
-struct Draw {ids:Vec<u16>,offset:u64,done:bool=false,entropy:f64=0.0}
+struct Draw {ids:Vec<u16>,offset:u64,done:bool=false,entropy:f64=0.0,behavior:Vec<f32> = []}
 fn sequence(t:Lexicon,r:Draw) -> str {decoded(t,r.ids.slice(r.offset,r.ids.len()),true)}
 fn generate_batch(q:Vec<ProblemSet>,lo:u64,hi:u64,copies:u64,temp:f32,limit:u64,salt:u64) -> Vec<Draw>
     needs {Post} fails {Problem} {
@@ -54,7 +54,8 @@ fn advance_paths(mut paths:Vec<Draw>,lo:u64,copies:u64,temp:f32,begin:u64,end:u6
             if n==0 {continue}
             let out=Vec.filled(n,0i32)
             let h=Vec.filled(n,0.0f32)
-            let rc=if temp==1.0f32 {Post.rollout(x.view_of(),cu.view_of(),keys.view_of(),mut out.slice_mut(0,n),mut h.slice_mut(0,n))}
+            let lp=Vec.filled(n,0.0f32)
+            let rc=if temp==1.0f32 {Post.rollout(x.view_of(),cu.view_of(),keys.view_of(),mut out.slice_mut(0,n),mut h.slice_mut(0,n),mut lp.slice_mut(0,n))}
                 else {Post.sample(x.view_of(),cu.view_of(),keys.view_of(),temp,mut out.slice_mut(0,n))}
             check(rc==0,"Sampling failed")?
             for k in 0..n {
@@ -62,6 +63,10 @@ fn advance_paths(mut paths:Vec<Draw>,lo:u64,copies:u64,temp:f32,begin:u64,end:u6
                 check(id>=0 && id<65536,"Invalid sample")?
                 let index=refs[k]
                 check(h[k].is_finite(),"Nonfinite entropy")?
+                if temp==1.0f32 {
+                    check(lp[k].is_finite() && lp[k]<=0.0001f32,"Invalid behavior log probability")?
+                    paths[index].behavior.push(lp[k])
+                }
                 paths[index].entropy+=h[k].to_f64()
                 paths[index].ids.push(id.to_u16())
                 paths[index].done=id==0 || id==1
@@ -122,18 +127,80 @@ fn credit(success:bool,wins:u64,k:u64) -> f32 {
     let r=if success {1.0f64}else{0.0f64}
     (r-(wins.to_f64()-r)/(k-1u64).to_f64()).to_f32()
 }
+// A second pass may use training outcomes only to allocate fresh on-policy
+// draws. Never reuse a previous policy's answers, probabilities or gradients.
+@derive(std.Json)
+struct Outcome {prompt:u64,wins:u64,n:u64,update:u64}
+
+fn training_outcomes(root:str,s:TuneState) -> Vec<Outcome> needs {std.sys.Fs} fails {Problem} {
+    let all:Vec<Outcome> = []
+    let correct=0u64;let mixed=0u64;let updates=0u64
+    let used=std.Set.new<u64>()
+    for line in json_lines("$root/runs/${s.id}/rewards.jsonl")? {
+        let q=std.json.decode<Outcome>(line) ?? fail .Invalid {msg:"Broken reward log"}
+        check(q.n==8 && q.wins<=q.n && q.update<=updates && used.insert(q.prompt) &&
+            (s.recipe!="loo8" || q.prompt==all.len()),"Bad RL prompt or reward count")?
+        if !all.is_empty() {check(q.update>=all[all.len()-1u64].update,"RL update moved backwards")?}
+        if q.wins>0 && q.wins<q.n {
+            mixed+=1
+            if q.update==updates {updates+=1}
+        }
+        correct+=q.wins
+        all.push(move q)
+    }
+    check(s.stage=="rl" && s.finished && all.len()==s.seen && s.samples==8u64*s.seen &&
+        s.groups==mixed && updates==s.step && s.correct==correct,"RL evidence differs from the recorded stage")?
+    all
+}
+
+fn focus_order(rows:Vec<Outcome>) -> Vec<u64> {
+    let current:Vec<u64> = []
+    let unanswered:Vec<u64> = []
+    for r in rows {
+        if r.wins>0 && r.wins<r.n {current.push(r.prompt)}
+        else if r.wins==0 {unanswered.push(r.prompt)}
+    }
+    shuffle_tuning(mut unanswered,57091)
+    let extra=minn(current.len(),unanswered.len())
+    for i in 0..extra {current.push(unanswered[i])}
+    shuffle_tuning(mut current,9637)
+    current
+}
+
+fn training_order(root:str,s:TuneState,total:u64) -> Vec<u64> needs {std.sys.Fs} fails {Problem} {
+    if s.recipe=="loo8" {
+        let ids:Vec<u64> = []
+        for i in 0..total {ids.push(i)}
+        return ids
+    }
+    let book=ledger(root)?
+    let i=tune_index(book,s.parent)
+    check(s.recipe=="focused8" && i!=NONE,"Expected a verified initial policy run")?
+    let prev:view TuneState=book.post[i].state
+    check(prev.stage=="rl" && prev.recipe=="loo8" && prev.seen==total &&
+        plain_file("$root/.cache/post/rl.clean")?.modified.ns<=plain_file("$root/runs/${prev.id}/source/tune")?.modified.ns,
+        "Need the unchanged RL training set from the same policy lineage")?
+    let ids=focus_order(training_outcomes(root,prev)?)
+    check(ids.len()>=32,"Insufficient mixed rewards for a second pass")?
+    ids
+}
+
 fn reinforce(root:str,dir:str,out:str,mut st:TuneState,mode:u64)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
-    check(st.recipe=="loo8","Expected loo8")?
     let t=lexicon(root)?
-    let q=problems(t,"$dir/rl.clean",false)?
+    let training=problems(t,"$dir/rl.clean",false)?
+    let order=training_order(root,st,training.len())?
+    let q:Vec<ProblemSet> = []
+    for j in order {q.push(training[j].clone())}
+    let salt=if st.recipe=="loo8" {22175037u64}else{90117343u64}
     let validation=validation_prefix(root)?
     let panels=live_panels(t,dir,validation.view_of())?
-    let f=std.sys.Fs.open("$out/rewards.jsonl",.CreateNew)?
+    let f=std.sys.Fs.open("$out/rewards.jsonl",if st.seen>0 {.Append}else{.CreateNew})?
     defer {std.sys.Fs.close(move f) ?? ()}
+    check(st.total==0 || st.total==q.len(),"Changed RL examples")?
     st.total=q.len()
     let k:u64=8
-    let next=1u64
+    let next=st.resume_next
     let limit:u64=256
     tune_log(out,mut st)?
     while st.seen<q.len() {
@@ -147,7 +214,7 @@ fn reinforce(root:str,dir:str,out:str,mut st:TuneState,mode:u64)
         }
         check(end>begin,"RL prompt too long")?
         let began=now()
-        let paths=generate_batch(q,begin,end,k,1.0f32,limit,22175037)?
+        let paths=generate_batch(q,begin,end,k,1.0f32,limit,salt)?
         st.signal.gen_s+=now()-began
         let batch=TuneBatch {}
         for i in begin..end {
@@ -167,7 +234,7 @@ fn reinforce(root:str,dir:str,out:str,mut st:TuneState,mode:u64)
                 if valid {wins+=1}
                 hit.push(valid)
             }
-            evidence_line(f,"{\"prompt\":$i,\"wins\":$wins,\"n\":$k,\"update\":${st.step}}")?
+            evidence_line(f,"{\"prompt\":${order[i]},\"wins\":$wins,\"n\":$k,\"update\":${st.step}}")?
             st.samples+=k;st.correct+=wins;st.seen+=1
             st.signal.wins[wins]+=1;st.signal.sources[bucket]+=1
             st.signal.by_task[bucket]+=k;st.signal.passed[bucket]+=wins

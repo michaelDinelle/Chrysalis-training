@@ -243,18 +243,22 @@ test "historical release telemetry can still be read before any probe" {
 // A CPU-only provider exercises the real batching, scoring and storage code.
 // Every model-changing operation and the official suite are unavailable.
 layer ReadOnlyFixture:Post {
+    fn dry(step:i32,ph:i32,window:i32,target:u64,mut counters:[u64]) -> i32 {-1}
     fn decode_snapshot(fresh:bool) -> i32 {0}
     fn observe(begin:bool) -> i32 {0}
     fn base_open(resumed:bool,prefix:[i32]) -> i32 {-1}
     fn pretrain(step:i32,ph:i32,window:i32,count:i32,ratio:f64,momentum:f64,prefix:f64,mut info:[f64]) -> i32 {-1}
     fn snapshot(horizon:i32,meta:[u64]) -> i32 {-1}
     fn average(last:bool) -> i32 {-1}
-    fn backup(meta:[u64]) -> i32 {-1}
+    fn backup(meta:[u64]) -> i32 {if meta.len()==5 && meta[0]>0 {0i32}else{-1i32}}
     fn diagnostics() -> i32 {-1}
     fn hits(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32 {for i in 0..loss.len() {loss[i]=0.0f32};0}
-    fn rollout(ids:[i32],cu:[i32],seeds:[i32],mut out:[i32],mut entropy:[f32]) -> i32 {-1}
+    fn rollout(ids:[i32],cu:[i32],seeds:[i32],mut out:[i32],mut entropy:[f32],mut behavior:[f32]) -> i32 {-1}
+    fn reference(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32 {-1}
     fn terminal() -> bool {true}
     fn open(train:bool) -> i32 {-1}
+    fn resume_post() -> i32 {-1}
+    fn restored() -> i32 {-1}
     fn restore(mut state:[u64]) -> i32 {-1}
     fn step(ids:[i32],cu:[i32],w:[f32],tick:i32,rate:f32,mut info:[f64]) -> i32 {-1}
     fn sample(ids:[i32],cu:[i32],seeds:[i32],temp:f32,mut out:[i32]) -> i32 {for i in 0..out.len() {out[i]=0};0}
@@ -273,10 +277,13 @@ test "all development checks complete without a weight update or an official ans
             let s=TuneState {id:rid(1),parent:rid(0),stage:"sft",recipe:"broad",started:now()-1.0,
                 step:200,slots:1200000,targets:810000,seen:499,total:2000}
             let next=1u64
+            tune_log(path,mut s)?
             checkpoint_eval(t,"$root/.cache/post",path,mut s,mut next,[])?
             assert next==1
             s.seen=500
             checkpoint_eval(t,"$root/.cache/post",path,mut s,mut next,[])?
+            let marker=std.json.decode<Restart>(plain_text("$path/recovery.next")?)?
+            assert marker.state.step==200 && marker.pending==1 && marker.next==2 && marker.log_bytes>0
             let records=eval_events(path)?
             assert records.len()==1 && next==2 && s.evaluation.is_none()
             let p:view Probe=records[0]
@@ -564,5 +571,84 @@ test "answer-length weighting changes only response mass" {
                 assert first.order[i].start==other.order[i].start && first.order[i].response==other.order[i].response
             }
         }
+    }
+}
+
+test "continuation training rejects consumed tails and never labels the preceding prompt" {
+    assert check_tail(1000,996)?==996
+    assert try {let _=check_tail(1000,997)?;false} catch {_=>true}
+    let d=Collection {}
+    let body=Vec.filled(128u64,129u16)
+    continuation(mut d,body.view_of())?
+    assert d.order.len()==1 && d.words.len()==130 && d.order[0].response==33
+    let b=TuneBatch {}
+    train_doc(mut b,d.words.view_of(),d.order[0].response,1.0f32)?
+    assert b.targets==97 && b.w[31]==0.0f32 && b.w[32]==1.0f32 && b.w[128]==1.0f32 && b.w[129]==0.0f32
+    assert answer_mass("balanced",200)==answer_mass("mixed",200)
+}
+test "check continuation screening and consume only verified unused rows when an archive is supplied" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) && std.sys.Env.var("CH_CONTINUATION_BASE") is .Some(parent) {
+            let d=Collection {}
+            add_continuations(root,parent,lexicon(root)?,mut d)?
+            assert !d.order.is_empty()
+            let total=0u64
+            for r in d.order {
+                assert r.source==3 && r.start==total && r.n<=2048 && r.response>0 &&
+                    d.words[r.start]==0 && d.words[r.start+r.n-1u64]==0
+                total+=r.n
+            }
+            assert total==d.words.len()
+        }
+    }
+}
+
+test "ten fresh target crossings round trip in the ledger, never change hour ranks and cannot be offered as time" {
+    let b=Book {series:[fake(1,[1.5,1.4,1.3,1.2],0)]}
+    let before=graph(b)
+    let s=TuneState {id:rid(2),parent:"",stage:"base",recipe:V1_TEXT,started:1.0,step:34500,
+        slots:78600u64*V1_BATCH,elapsed:23000.0,seen:TEXT_BUDGET,total:TEXT_BUDGET,targets:TEXT_BUDGET,finished:true}
+    let p=PostRecord {state:s.clone(),rate:0.5}
+    valid_post(b,p)?
+    for i in 0..TEXT_MARKS.len() {
+        let n=token_mark(i)
+        let step=(i+1u64)*3450u64
+        let when=1200.0+i.to_f64()*2050.0
+        let slots=if n==TEXT_BUDGET {s.slots}else{n+n/60u64}
+        let item=Probe {ordinal:i+1u64,step,examples:n,slots,at:when+2.0,elapsed:30.0,finished:true,
+            wiki:Language {tokens:130000,hits:47000,nll:4.789}}
+        for j in 0..8u64 {
+            item.scores.push(Result {task:SUITE[j].clone(),n:if j<2 {DEV_MATH[j]}else{DEV_N[j-2u64]},hits:11,norm:11})
+        }
+        validate_point(p,item)?
+        remember_holdout(mut p,Validation {step,slots,at:when,duration:1.0,bpb:1.0,tokens:5,bytes:10,per_source:Vec.filled(20,1.0f64)})?
+        p.checks.push(move item)
+    }
+    b.post.push(move p)
+    let rows=dump(b)
+    let r=parse_table(rows)?
+    assert r.post[0].checks.len()==10 && r.post[0].state.seen==TEXT_BUDGET && graph(r)==before && dump(r)==rows
+    assert replay_point(r.post[0],250)?.step==6900
+    assert try {let _=replay_point(r.post[0],900)?;false} catch {_=>true}
+    let wrong=r.clone()
+    wrong.post[0].state.targets-=1
+    assert try {let _=parse_table(dump(wrong))?;false} catch {_=>true}
+    let missing=r.clone()
+    let _=missing.post[0].validation.pop()?
+    assert try {let _=parse_table(dump(missing))?;false} catch {_=>true}
+}
+test "the 20B phase allocation follows measured exposure and never confuses grouped slots with single predictions" {
+    assert text_progress(0,TEXT_BUDGET)==0.0
+    assert text_progress(TEXT_BUDGET,TEXT_BUDGET)==1.0
+    let targets=[2248870140u64,2834500744,3301155413]
+    let expected=[0.20f64,0.55,0.85]
+    for i in 0..3u64 {
+        assert text_progress(targets[i],3500713520)==expected[i]
+        assert v1_step(11,text_progress(targets[i]-1u64,3500713520),1.0).phase==i
+        assert v1_step(11,text_progress(targets[i],3500713520),1.0).phase==i+1u64
+    }
+    for i in 0..TEXT_MARKS.len() {
+        let n=token_mark(i)
+        assert crossed_mark(n-1u64,n)==i+1u64 && crossed_mark(n,n+262144u64)==0
     }
 }

@@ -5,7 +5,7 @@ namespace lab
 @derive(std.Json)
 struct Signals {
     sources:Vec<u64> = [0u64,0u64,0u64,0u64],wins:Vec<u64> = [0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64],by_task:Vec<u64> = [0u64,0u64],passed:Vec<u64> = [0u64,0u64]
-    gen:u64=0,context:u64=0,cut:u64=0,parsed:u64=0,entropy:f64=0.0
+    grouped:u64=0,gen:u64=0,context:u64=0,cut:u64=0,parsed:u64=0,entropy:f64=0.0
     gen_s:f64=0.0,train_s:f64=0.0,eval_s:f64=0.0
     warm_s:f64=0.0,io_s:f64=0.0,max_load:f64=0.0,shortlist:u64=0,window:u64=0,bags:u64=0,average:u64=0
     label:str="",transitions:Vec<Transition> = []
@@ -130,7 +130,7 @@ fn evaluation_pass(t:Lexicon,dir:str,out:str,exam:bool,mut st:TuneState,ordinal:
     let questions=if exam {"$dir/exam.jsonl"}else{"$dir/dev.clean"}
     let labels=if exam {"$dir/exam.jsonl"}else{"$dir/choice-dev.jsonl"}
     let data=problems(t,questions,exam)?
-    let q=Probe {ordinal,step:st.step,examples:if st.stage=="base" {st.slots}else{st.seen},slots:st.slots,at:now()-st.started}
+    let q=Probe {ordinal,step:st.step,examples:if st.stage=="base" && st.recipe!=V1_TEXT {st.slots}else{st.seen},slots:st.slots,at:now()-st.started}
     if ordinal==0 {st.total=data.len()}
     probe_tick(out,mut st,mut q,"WikiText-103",0,WIKI_SLOTS)?
     q.wiki=language_check(t,dir)?
@@ -152,7 +152,12 @@ fn evaluation_pass(t:Lexicon,dir:str,out:str,exam:bool,mut st:TuneState,ordinal:
 }
 fn checkpoint_eval(t:Lexicon,dir:str,out:str,mut st:TuneState,mut next:u64,validation:[u8])
     needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
-    if next>4 || st.step==0 || st.seen*4u64<next*st.total {return}
+    if st.step==0 {return}
+    let due=next<=4 && st.seen*4u64>=next*st.total
+    if due || (st.stage=="sft" && (st.step==1 || st.step%1024u64==0)) {
+        before_observation(out,mut st,if due {next+1u64}else{next},if due {next}else{0u64},due)?
+    }
+    if !due {return}
     // A synchronous barrier at the first whole minibatch crossing each
     // quarter. No held-out gradient, sampling change, update or cooldown.
     check(Post.observe(true)==0,"Snapshot initialization failed")?

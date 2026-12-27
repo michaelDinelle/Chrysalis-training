@@ -26,6 +26,48 @@ fn v1_step(step:u64,seconds:f64,duration:f64) -> V1Step {
     let prefix=0.25*minf(1.0,maxf(0.0,2.0*(1.0-p/0.667)))
     V1Step{phase,window,shortlist,ratio,momentum,prefix}
 }
+
+fn estimate_reserve(root:str) needs {Post,std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let lease=lock_gpu(root)?
+    defer {std.sys.Fs.close(move lease) ?? ()}
+    let updates=[1096u64,2294,1833,774]
+    for i in 0..4u64 {updates[i]=(updates[i].to_f64()*TEXT_BUDGET.to_f64()/3500713520.0).round().to_u64()}
+    check(Post.dry(0,5,0,TEXT_BUDGET,mut updates)==0,"Unable to size V1 reserve")?
+}
+fn rehearse_base(root:str)
+    needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let lease=lock_gpu(root)?
+    defer {std.sys.Fs.close(move lease) ?? ()}
+    let extra=stock_screened(root)?
+    log_line("Verified additional supply · $extra text inputs before bag masking")?
+    let report=question_report(root,RELEASE)?
+    check(report.matches==0 && report.targets>=TEXT_BUDGET,"Screening required")?
+    let seen=0u64;let step=0u64;let bags=0u64
+    let info=[0u64;4]
+    let phases=[0u64;4];let counts=[0u64;4]
+    let marks=0u64
+    while seen<TEXT_BUDGET {
+        let a=v1_step(step,text_progress(seen,TEXT_BUDGET),1.0)
+        check(Post.dry(step.to_i32(),a.phase.to_i32(),a.window,TEXT_BUDGET,mut info)==0,"Dry-run sampler failed at $step")?
+        step+=1
+        if a.phase==0 {bags+=1}
+        check(info[0]>0 && info[1]==seen+info[0] && info[1]<=TEXT_BUDGET &&
+            info[2]==(step+bags*7u64)*V1_BATCH && info[3]==step*V1_BATCH,"Invalid dry-run accounting")?
+        let crossing=crossed_mark(seen,info[1])
+        if crossing>0 {
+            check(crossing==marks+1u64,"Skipped milestone")?
+            marks=crossing
+            log_line("mark_m=${TEXT_MARKS[marks-1u64]} update=$step before=$seen after=${info[1]} raw=${info[2]} positions=${info[3]}")?
+        }
+        phases[a.phase]+=info[0];counts[a.phase]+=1
+        seen=info[1]
+    }
+    check(marks==TEXT_MARKS.len() && phases[3]>0 && seen==TEXT_BUDGET,"Unreached goal")?
+    check(Post.dry(step.to_i32(),4,0,TEXT_BUDGET,mut info)==0,"Sampler cursor or input exhaustion check failed")?
+    for i in 0..4u64 {log_line("${V1_NAMES[i]} updates=${counts[i]} eligible=${phases[i]}")?}
+    log_line("eligible=$seen raw=${info[2]} positions=${info[3]} grouped=${phases[0]} individual=${seen-phases[0]} steps=$step")?
+}
+
 fn spell_key(bytes:[u8]) -> str {
     // BPE prefixes are bytes. Preserve incomplete UTF-8 sequences exactly.
     let hex="0123456789abcdef"
@@ -54,9 +96,8 @@ fn v1_prefix(t:Lexicon) -> Vec<i32> {
 // A deployment can scale the budget of the exact V1 template. Research
 // always validates the original one-hour recipe in control/trial.blood.
 fn release_recipe(template:str,plan:str) -> Vec<str> fails {Problem} {
-    let seconds=natural(recipe_field(plan,"CH_SECONDS"))?
-    check(seconds>=3600 && seconds<=14400 && seconds%3600u64==0,"Invalid V1 duration")?
-    let duration="CH_SECONDS=$seconds"
+    let prod=recipe_field(plan,"CH_TARGETS")!=""
+    let duration=if prod {"CH_TARGETS=$TEXT_BUDGET"}else{"CH_SECONDS=3600"}
     check(recipe_field(template,"CH_SECONDS")=="3600" &&
         plan==std.text.replace(template,"CH_SECONDS=3600",duration),"V1 recipe differs from the template")?
     let out:Vec<str> = []
@@ -66,7 +107,7 @@ fn release_recipe(template:str,plan:str) -> Vec<str> fails {Problem} {
     out
 }
 fn base_ready(root:str,out:str,recipe:str) -> u64 needs {std.sys.Fs,std.sys.Env} fails {Problem} {
-    check(recipe=="v1" && (std.sys.Env.var("CH_DATA") ?? "")=="$root/data/v4" &&
+    check(is_v1(recipe) && (std.sys.Env.var("CH_DATA") ?? "")=="$root/data/v4" &&
         (std.sys.Env.var("CH_EXCLUSIONS") ?? "")=="$root/.cache/post/omissions","V1 needs the screened stream")?
     let plan=plain_text("$out/source/recipe.env")?
     let args=release_recipe(plain_text("$root/post/base.env")?,plan)?
@@ -74,37 +115,43 @@ fn base_ready(root:str,out:str,recipe:str) -> u64 needs {std.sys.Fs,std.sys.Env}
         let fields=std.text.split(arg,"=")
         check((std.sys.Env.var(fields[0]) ?? "")==fields[1],"Different base recipe")?
     }
-    let seconds=natural(recipe_field(plan,"CH_SECONDS"))?
+    let prod=recipe==V1_TEXT
+    check(prod==(recipe_field(plan,"CH_TARGETS")!="") && (std.sys.Env.var("CH_STOCK") ?? "")==
+        (if prod {"$root/.cache/production"}else{""}),"Wrong budget or supply")?
     check(recipe_field(plan,"V3_BAG")=="8" && recipe_field(plan,"CH_LAYERS")=="8" && recipe_field(plan,"CH_EXPERTS")=="128" &&
           recipe_field(plan,"CH_MOE_K")=="3","Wrong V1 configuration")?
     let verified=question_report(root,RELEASE)?
     check(verified.matches==0 && verified.targets>=20000000000u64,"Question overlap or insufficient clean supply")?
     let .Some(owner)=selected(ledger(root)?) else {fail .Invalid {msg:"Missing the V1 reference"}}
     check(owner.engine=="historical-v1" && owner.protocol==FRESH && owner.target_s=="3600","V1 is not the screened release parent recipe")?
-    seconds*1000000u64
+    if prod {
+        let _=stock_screened(root)?
+        check(has("$root/.cache/production/batches"),"Production requires a dry run")?
+    }
+    if prod {TEXT_BUDGET}else{V1_HOUR}
 }
 fn pretrain_release(root:str,out:str,counts:[u64],mut st:TuneState,mode:u64)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let data=validation_prefix(root)?
     let tok=lexicon(root)?
-    let duration=release_seconds(st.total).to_f64()
+    let prod=st.recipe==V1_TEXT
+    let duration=if prod {1.0}else{release_seconds(st.total).to_f64()}
     st.step=counts[0];st.slots=counts[2];st.targets=counts[3]
     check(st.slots==(st.step+7u64*counts[4])*V1_BATCH && st.targets<=st.slots,"Invalid V1 cursor")?
     if counts[0]>0 {
-        let .Some(prev)=stage_tail(out) else {fail .Invalid {msg:"Missing recovery trace"}}
-        check(prev.id==st.id && prev.step==st.step && prev.slots==st.slots && prev.targets==st.targets &&
-            prev.signal.bags==counts[4] && prev.total==st.total && prev.signal.train_s<duration,"Resume only a matching completed checkpoint boundary")?
-        st=prev.clone()
-        st.validation=.None;st.evaluation=.None;st.rolling=.None
+        check(st.signal.bags==counts[4] && st.seen<=st.total,"Incomplete recovery host state")?
     }
+    let next=st.resume_next
     st.signal.label="V1"
     let panels=live_panels(tok,"$root/.cache/post",data.view_of())?
     tune_log(out,mut st)?
     let info=[0.0f64;7]
     let anchor=now()
-    while st.signal.train_s<duration {
+    while st.seen<st.total {
         let previous=st.signal.train_s
-        let a=v1_step(st.step,previous,duration)
+        let before_targets=st.targets
+        let progress=if prod {text_progress(before_targets,st.total)}else{previous}
+        let a=v1_step(st.step,progress,duration)
         let ph=a.phase
         if st.signal.transitions.len()==ph {
             st.signal.transitions.push(Transition {step:st.step,tokens:st.slots,t:now(),elapsed:previous,
@@ -122,31 +169,33 @@ fn pretrain_release(root:str,out:str,counts:[u64],mut st:TuneState,mode:u64)
         check(finite(info[0]) && info[0]>=0.0 && finite(info[1]) && info[1]>=0.0 &&
             info[3]==V1_PARAMS.to_f64() && info[4]>0.0 && info[4]<=slots.to_f64() && info[5]>=1.0,"Invalid V1 metrics")?
         st.step+=1;st.slots+=slots;st.targets+=info[4].to_u64()
-        st.seen=minn(st.total,(st.signal.train_s*1e6).to_u64())
-        if ph==0 {st.signal.bags+=1}
+        st.seen=if prod {st.targets}else{minn(st.total,(st.signal.train_s*1e6).to_u64())}
+        check(st.seen<=st.total,"Overshot production exposure")?
+        if ph==0 {st.signal.bags+=1;st.signal.grouped+=info[4].to_u64()}
         st.signal.window=if a.window<0 {8u64}else if a.window==0 {2048u64}else{a.window.to_u64()}
         st.signal.max_load=info[5];st.signal.shortlist=info[6].to_u64()
         st.grad=info[1];st.loss=info[0];st.lr=0.004*a.ratio;st.memory_gb=info[2]
-        let last=st.signal.train_s>=duration
-        if last || (st.signal.average<7 && st.signal.train_s/duration>=1.0-(7u64-st.signal.average).to_f64()*0.0107) {
+        let last=st.seen==st.total
+        let fraction=if prod {text_progress(st.targets,st.total)}else{st.signal.train_s/duration}
+        if last || (st.signal.average<7 && fraction>=1.0-(7u64-st.signal.average).to_f64()*0.0107) {
             check(Post.average(last)==0,"Terminal weight average failed")?
             st.signal.average+=1
         }
-        let crossed=0u64
-        for i in 0..4u64 {
+        let crossed=if prod {crossed_mark(before_targets,st.targets)}else{0u64}
+        if !prod {for i in 0..4u64 {
             let seconds=release_at(st.total,H[i]).to_f64()
             if previous<seconds && st.signal.train_s>=seconds {crossed=i+1u64}
-        }
-        let meta=[st.step,(st.signal.train_s*1e9).round().to_u64(),st.slots,st.targets,st.signal.bags]
-        if crossed>0 && !last {
+        }}
+        let hold=st.step==V1_WARM || st.step%256u64==0 || crossed>0
+        if crossed>0 {check(crossed==next,"Out-of-order checkpoint")?;next+=1}
+        if crossed>0 || st.step==1 || st.step%1024u64==0 {
             let before=now()
-            check(Post.snapshot(release_at(st.total,H[crossed-1u64]).to_i32(),meta)==0,"Checkpoint write failed")?
-            st.signal.io_s+=now()-before
+            before_observation(out,mut st,next,crossed,hold)?
             anchor+=now()-before
         }
         let start=now()
         if mode>0 {monitor_update(mut panels,tok,mut st,mode)?}
-        if st.step==V1_WARM || st.step%256u64==0 || crossed>0 {
+        if hold {
             check(Post.observe(true)==0,"Cannot isolate V1 validation")?
             defer {let _=Post.observe(false)}
             loss_point(data.view_of(),out,mut st)?
@@ -154,12 +203,6 @@ fn pretrain_release(root:str,out:str,counts:[u64],mut st:TuneState,mode:u64)
         }
         let end=now()
         anchor+=end-start
-        if crossed>0 && !last {
-            let start_io=now()
-            check(Post.backup(meta)==0,"Checkpoint recovery write failed")?
-            let io=now()-start_io
-            st.signal.io_s+=io;anchor+=io
-        }
         tune_log(out,mut st)?
     }
     check(st.signal.average==8 && st.signal.transitions.len()==4 && st.signal.bags>0,"Incomplete V1 schedule")?
@@ -185,11 +228,11 @@ test "deployment length scales time only and preserves every V1 schedule paramet
 
 test "a scaled release accepts just the duration change while matched research still refuses it" {
     let recipe="CH_LAYERS=8\nCH_SECONDS=3600\nV3_BAG=8\n"
-    let plan=std.text.replace(recipe,"3600","14400")
+    let plan=std.text.replace(recipe,"CH_SECONDS=3600","CH_TARGETS=20000000000")
     let args=release_recipe(recipe,plan)?
-    assert args.len()==3 && args[1]=="CH_SECONDS=14400"
-    assert try {let _=recipe_args(plan)?;false} catch {_=>true}
-    for bad in ["$plan\nCH_STEPS=2",std.text.replace(plan,"14400","18000"),std.text.replace(plan,"BAG=8","BAG=1")] {
+    assert args.len()==3 && args[1]=="CH_TARGETS=20000000000"
+    assert try {let _=recipe_args(std.text.replace(recipe,"3600","14400"))?;false} catch {_=>true}
+    for bad in ["$plan\nCH_STEPS=2",std.text.replace(plan,"20000000000","100"),std.text.replace(recipe,"3600","14400"),std.text.replace(plan,"BAG=8","BAG=1")] {
         assert try {let _=release_recipe(recipe,bad)?;false} catch {_=>true}
     }
 }

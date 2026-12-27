@@ -3,6 +3,7 @@ namespace lab
 // Only the explicit GPU worker implements this service. The API and the data
 // preparation command have no capability to update a model.
 pub service Post {
+    fn dry(step:i32,ph:i32,window:i32,target:u64,mut counters:[u64]) -> i32
     fn decode_snapshot(fresh:bool) -> i32
     fn observe(begin:bool) -> i32
     fn base_open(resumed:bool,prefix:[i32]) -> i32
@@ -12,9 +13,12 @@ pub service Post {
     fn backup(meta:[u64]) -> i32
     fn diagnostics() -> i32
     fn hits(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32
-    fn rollout(ids:[i32],cu:[i32],seeds:[i32],mut out:[i32],mut entropy:[f32]) -> i32
+    fn rollout(ids:[i32],cu:[i32],seeds:[i32],mut out:[i32],mut entropy:[f32],mut behavior:[f32]) -> i32
+    fn reference(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32
     fn terminal() -> bool
     fn open(train:bool) -> i32
+    fn resume_post() -> i32
+    fn restored() -> i32
     fn restore(mut state:[u64]) -> i32
     fn step(ids:[i32],cu:[i32],w:[f32],tick:i32,rate:f32,mut info:[f64]) -> i32
     fn sample(ids:[i32],cu:[i32],seeds:[i32],temp:f32,mut out:[i32]) -> i32
@@ -61,10 +65,13 @@ fn training_data(dir:str,variant:str) -> Collection needs {std.sys.Fs} fails {Pr
         read_pack(mut d,"$dir/science.pack",2,if extra {1u64}else{2u64})?
     }
     check(!d.order.is_empty(),"Empty post-training mix")?
-    let seed=std.hash.mix64(d.words.len())
-    let n=d.order.len()
-    while n>1 {n-=1;seed=std.hash.mix64(seed.wrapping_add(1));d.order.swap(n,seed%(n+1u64))}
+    shuffle_tuning(mut d.order,d.words.len())
     d
+}
+fn shuffle_tuning<T>(mut examples:Vec<T>,key:u64) {
+    let seed=std.hash.mix64(key)
+    let n=examples.len()
+    while n>1 {n-=1;seed=std.hash.mix64(seed.wrapping_add(1));examples.swap(n,seed%(n+1u64))}
 }
 struct TuneBatch { x:Vec<i32> = [],cu:Vec<i32> = [0i32],w:Vec<f32> = [],targets:u64=0 }
 fn train_doc(mut b:TuneBatch,ids:[u16],prompt:u64,weight:f32) fails {Problem} {
@@ -83,11 +90,106 @@ fn train_doc(mut b:TuneBatch,ids:[u16],prompt:u64,weight:f32) fails {Problem} {
 struct TuneState {
     id:str,parent:str,stage:str,recipe:str,started:f64
     step:u64=0, elapsed:f64=0.0, seen:u64=0, total:u64=0
+    resume_next:u64=1
     slots:u64=0,targets:u64=0,grad:f64=0.0,loss:f64=0.0,lr:f64=0.0
     samples:u64=0,correct:u64=0,groups:u64=0,finished:bool=false
     signal:Signals=Signals {}, evaluation:Option<Probe> = .None
     validation:Option<Validation> = .None,rolling:Option<Rolling> = .None, memory_gb:f64=0.0
 }
+
+// This record is stored inside the same committed recovery generation as
+// weights, moments and sampler. It is not a second experiment ledger.
+@derive(std.Json)
+struct Restart {
+    state:TuneState,log_bytes:u64,reward_bytes:u64,next:u64,pending:u64,holdout:bool
+}
+fn counters_of(st:TuneState) -> [u64;5] {
+    [st.step,(st.signal.train_s*1e9).round().to_u64(),st.slots,st.targets,st.signal.bags]
+}
+fn synced_size(file:str) -> u64 needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let f=std.sys.Fs.open(file,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close(move f) ?? ()}
+    std.sys.Fs.sync(f,.Stable)?
+    std.sys.Fs.stat_fd(f)?.len
+}
+fn snapshot_tag(recipe:str,total:u64,index:u64) -> u64 {
+    if recipe==V1_TEXT {TEXT_MARKS[index]}else{release_at(total,H[index])}
+}
+fn before_observation(out:str,mut st:TuneState,next:u64,pending:u64,holdout:bool)
+    needs {Post,std.sys.Clock,std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let start=now()
+    let saved=st.clone()
+    saved.rolling=.None;saved.validation=.None;saved.evaluation=.None
+    saved.elapsed=start-st.started
+    let rewards=if st.stage=="rl" {synced_size("$out/rewards.jsonl")?}else{0u64}
+    let record=Restart {state:move saved,log_bytes:synced_size("$out/log.jsonl")?,reward_bytes:rewards,next,pending,holdout}
+    std.sys.Fs.write_atomic("$out/recovery.next",json(record))?
+    let meta=counters_of(st)
+    check(Post.backup(meta)==0,"Unable to commit full recovery before evaluation")?
+    if st.stage=="base" && pending>0 && st.seen<st.total {
+        check(Post.snapshot(snapshot_tag(st.recipe,st.total,pending-1u64).to_i32(),meta)==0,"Unable to publish milestone")?
+    }
+    st.signal.io_s+=now()-start
+}
+fn rewind_evidence(path:str,length:u64) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let st=plain_file(path)?
+    check(length>0 && st.len>=length && st.nlink==1,"Checkpoint telemetry missing")?
+    if st.len==length {return}
+    let f=std.sys.Fs.open(path,.ReadWriteCreateNoFollow)?
+    defer {std.sys.Fs.close(move f) ?? ()}
+    let eol=std.bytes.Bytes.new()
+    exactly(f,length-1u64,1,mut eol)?
+    check(eol.view_of()[0]==10,"Broken recovery boundary")?
+    std.sys.Fs.truncate(f,length)?
+    std.sys.Fs.sync(f,.Stable)?
+}
+fn read_recovery(out:str,expected:TuneState,meta:[u64]) -> Restart
+    needs {Post,std.sys.Fs,std.sys.Clock} fails {Problem,std.sys.IoError} {
+    let slot=Post.restored()
+    check((slot==0 || slot==1) && !has("$out/final"),"No incomplete stage to recover")?
+    let dir=if slot==0 {"$out/resume"}else{"$out/resume.prev"}
+    let restart=std.json.decode<Restart>(plain_text("$dir/host")?) ?? fail .Invalid {msg:"Invalid recovery state"}
+    let s=restart.state.clone()
+    let v=counters_of(s)
+    for i in 0..5u64 {check(meta[i]==v[i],"Inconsistent training state")?}
+    check(!s.finished && s.id==expected.id && s.parent==expected.parent && s.stage==expected.stage &&
+        s.recipe==expected.recipe && s.step>0 && s.seen<=s.total && s.total>0 &&
+        (s.stage!="base" || s.total==expected.total) &&
+        restart.next>=1 && restart.pending<=checks_for(s.recipe),"Wrong recovery generation")?
+    if s.stage=="rl" {rewind_evidence("$out/rewards.jsonl",restart.reward_bytes)?}
+    // Keep abandoned evidence separate. A completed earlier observation
+    // belongs to the immutable prefix and is never regraded here.
+    let first=if restart.pending==0 {restart.next}else{restart.pending}
+    for i in first..checks_for(s.recipe)+1u64 {
+        let name="$out/dev-$i.jsonl"
+        if has(name) {std.sys.Fs.rename(name,"$name.interrupted-${now().to_u64()}")?}
+        if s.stage=="base" && i!=restart.pending {
+            let path="$out/at-${snapshot_tag(s.recipe,s.total,i-1u64)}${if s.recipe==V1_TEXT {"m"}else{""}}"
+            if has(path) {directory(path)?;std.sys.Fs.rename(path,"$path.interrupted-${now().to_u64()}")?}
+        }
+    }
+    rewind_evidence("$out/log.jsonl",restart.log_bytes)?
+    restart.state.started=now()-s.elapsed
+    restart
+}
+fn finish_recovery(root:str,out:str,t:Lexicon,data:[u8],mut st:TuneState,r:Restart)
+    needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    // Recover the committed update before retrying its incomplete evaluation.
+    if r.pending>0 && st.stage=="base" && st.seen<st.total {
+        let mark=snapshot_tag(st.recipe,st.total,r.pending-1u64)
+        if !has("$out/at-$mark${if st.recipe==V1_TEXT {"m"}else{""}}") {
+            check(Post.snapshot(mark.to_i32(),counters_of(st))==0,"Milestone recovery failed")?
+        }
+    }
+    if r.holdout || r.pending>0 {
+        check(Post.observe(true)==0,"Unable to isolate a recovered evaluation")?
+        defer {let _=Post.observe(false)}
+        if r.holdout {loss_point(data,out,mut st)?}
+        if r.pending>0 {evaluation_pass(t,"$root/.cache/post",out,false,mut st,r.pending)?}
+    }
+    tune_log(out,mut st)?
+}
+
 fn tune_log(out:str,mut st:TuneState) needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
     st.elapsed=now()-st.started
     let s=json(st)
@@ -108,17 +210,23 @@ fn learn(b:TuneBatch,mut st:TuneState,rate:f64) needs {Post} fails {Problem} {
 // Keep the practice sample order, steps and LR fixed. Square-root weighting
 // reduces domination by long solutions without inflating one-token targets.
 fn answer_mass(recipe:str,length:u64) -> f32 {
-    if recipe!="balanced" {return 1.0f32}
+    if recipe!="balanced" && recipe!="mixed" {return 1.0f32}
     (96.0/maxn(6,length).to_f64()).sqrt().to_f32()
 }
 fn supervised(root:str,dir:str,out:str,mut st:TuneState,mode:u64) needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
-    let d=training_data(dir,st.recipe)?
-    let validation=validation_prefix(root)?
     let t=lexicon(root)?
+    let mixed=st.recipe=="mixed"
+    let d=training_data(dir,if mixed {"balanced"}else{st.recipe.clone()})?
+    if mixed {
+        add_continuations(root,st.parent,t,mut d)?
+        shuffle_tuning(mut d.order,d.words.len())
+    }
+    let validation=validation_prefix(root)?
     let panels=live_panels(t,dir,validation.view_of())?
-    let next=1u64
+    let next=st.resume_next
+    check(st.total==0 || st.total==d.order.len(),"SFT data changed")?
     st.total=d.order.len()
-    let peak=if st.recipe=="broad" {0.00018}else if st.recipe=="practice" || st.recipe=="balanced" {0.000055}else if st.recipe=="transfer" {0.000025}else{0.00010}
+    let peak=if st.recipe=="broad" {0.00018}else if st.recipe=="practice" || st.recipe=="balanced" || mixed {0.000055}else if st.recipe=="transfer" {0.000025}else{0.00010}
     tune_log(out,mut st)?
     while st.seen<st.total {
         let b=TuneBatch {}
@@ -172,6 +280,8 @@ fn post_parity(t:Lexicon) needs {Post,std.sys.Stdio} fails {std.sys.IoError,Prob
 }
 
 fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError,Problem} {
+    if args.len()==1 && args[0]=="reserve" {estimate_reserve(root_dir()?)?;return}
+    if args.len()==1 && args[0]=="dry-run" {rehearse_base(root_dir()?)?;return}
     check(Post.terminal(),"An interactive rental terminal is required")?
     if args.len()==3 && args[0]=="validate" {
         inspect_snapshot(root_dir()?,args[1],natural(args[2])?)?
@@ -179,8 +289,8 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     }
     check(args.len()==4 && run_id(args[1]) && (run_id(args[2]) || ((args[0]=="base" || args[0]=="resume") && args[2]=="scratch")) && recipe_name(args[3]),"Expected STAGE ID PARENT RECIPE")?
     let root=root_dir()?
-    let resumed=args[0]=="resume"
-    let stage=if resumed {"base"}else{args[0].clone()}
+    let resumed=(std.sys.Env.var("CH_RECOVER") ?? "")=="1"
+    let stage=args[0].clone()
     let out="$root/runs/${args[1]}"
     let data="$root/.cache/post"
     let st=TuneState {id:args[1].clone(),parent:args[2].clone(),stage:stage.clone(),recipe:args[3].clone(),started:now()}
@@ -196,16 +306,27 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?
     std.sys.Fs.truncate(lock,0)?
     std.sys.Fs.write_all(lock,st.id)?
-    if stage=="base" {st.total=base_ready(root,out,st.recipe)?}else{post_parent(root,st)?}
+    if stage=="base" {st.total=base_ready(root,out,st.recipe)?}else if !resumed {post_parent(root,st)?}
+    if resumed {
+        check(train && (std.sys.Env.var("CH_RESUME") ?? "")==out && tune_index(ledger(root)?,st.id)==NONE,
+            "Only an interrupted training stage may resume")?
+    }
     device()?
     let counters=[0u64;5]
     let ok=if stage=="base" {
         let prefix=v1_prefix(lexicon(root)?)
         Post.base_open(resumed,prefix.view_of())
-    }else{Post.open(train)}
+    }else if resumed {Post.resume_post()}else{Post.open(train)}
     check(ok==0,"Worker could not initialize weights")?
     defer { let _=Post.close() }
     if stage!="base" || resumed {check(Post.restore(mut counters)==0 && counters[0]>0,"Invalid parent weights")?}
+    if resumed {
+        let r=read_recovery(out,st,counters)?
+        st=r.state.clone()
+        st.resume_next=r.next
+        let validation=validation_prefix(root)?
+        finish_recovery(root,out,lexicon(root)?,validation.view_of(),mut st,r)?
+    }
     let mode=natural(std.sys.Env.var("CH_OBSERVATIONS") ?? "0")?
     check(mode<=9,"Unknown observation profile")?
     if stage=="base" {pretrain_release(root,out,counters,mut st,mode)?}
@@ -219,7 +340,7 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     else if stage=="check" {post_parity(lexicon(root)?)?}
     else {fail .Invalid {msg:"Unknown post-training action"}}
     if train {
-        let meta=[st.step,(st.signal.train_s*1e9).round().to_u64(),st.slots,st.targets,st.signal.bags]
+        let meta=counters_of(st)
         let write=now()
         check(st.step>0 && Post.save(meta)==0,"Unable to write the trained weights")?
         st.signal.io_s+=now()-write

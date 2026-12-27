@@ -109,3 +109,88 @@ fn prepare_post(root:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sy
         log_line("$split  kept=$count  filtered=$skipped  supervised=$targets")?
     }
 }
+
+// Use untouched documents from the training packs for response-only
+// continuation practice. The sampler visits each file in ascending row
+// order. Its saved bag cursors are final by the second checkpoint.
+fn check_tail(rows:u64,consumed:u64) -> u64 fails {Problem} {
+    let take=rows/250u64
+    check(take>0 && consumed<=rows-take,"Insufficient unconsumed continuation rows")?
+    rows-take
+}
+fn continuation(mut d:Collection,body:[u16]) fails {Problem} {
+    check(body.len()>=96 && body.len()<=2046,"Invalid continuation size")?
+    let begin=d.words.len()
+    d.words.push(0)
+    for w in body {
+        check(w>=16,"Control token in a continuation")?
+        d.words.push(w)
+    }
+    d.words.push(0)
+    d.order.push(TuneSample {source:3,start:begin,response:1u64+body.len()/4u64,n:body.len()+2u64})
+}
+fn add_continuations(root:str,id:str,t:Lexicon,mut d:Collection)
+    needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let cache="$root/.cache/post"
+    let receipt=question_report(root,RELEASE)?
+    check(receipt.matches==0 && run_id(id),"Unverified base inputs")?
+    let base="$root/runs/$id"
+    let meta=object(plain_text("$base/final/meta.json")?)
+    let saved=std.sys.Fs.read("$base/resume/sampler")?
+    let raw=saved.view_of()
+    let pools=loader(plain_text("$root/native/data.cu")?)?
+    check(pools.len()==20 && raw.len()==680 && std.bytes.load_u32_le(raw,660)==8,"Expected the V1 sampler")?
+    let bags=std.bytes.load_u32_le(raw,664).to_u64()
+    let complete=std.bytes.load_u32_le(raw,656).to_f64()==num(meta.root(),"step")
+    let ph=if complete {1u64}else{0u64}
+    let expected=std.bytes.load_u32_le(raw,664u64+ph*4u64).to_u64()
+    check(bags>0 && bags.to_f64()==num(meta.root(),"bag_updates") && std.bytes.load_u32_le(raw,668)>0 &&
+        std.bytes.load_u32_le(raw,656).to_f64()<=num(meta.root(),"step"),"Unfinished bag prefix")?
+    let idx=screen_index("$cache/prompts.tsv",t)?
+    let g=exclusions(root)?
+    add_holdout(root,t,mut g,true)?
+    guard_prompts(mut g,"$cache/rl.jsonl")?
+    guard_prompts(mut g,"$cache/dev.jsonl")?
+    let cursor_sum=0u64
+    let span=row_span(PHASE[ph])
+    for i in 0..pools.len() {
+        let used=std.bytes.load_u64_le(raw,16u64+(20u64*ph+i)*8u64)
+        cursor_sum+=used
+        if pools[i].mix[ph]==0 {check(used==0,"Unexpected source")?;continue}
+        let path="$root/data/v4/${pools[i].key}/${PHASE[ph]}.bin"
+        let bytes=plain_file(path)?.len
+        check(bytes%(span*2u64)==0,"Short bag file")?
+        let begin=check_tail(bytes/(span*2u64),used)?*span*2u64
+        let block=std.bytes.Bytes.with_capacity(bytes-begin)
+        let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+        defer {std.sys.Fs.close(move fd) ?? ()}
+        exactly(fd,begin,bytes-begin,mut block)?
+        let ids=words_le(block.view_of())?
+        let before=d.order.len()
+        for row in 0..ids.len()/span {
+            let first=row*span
+            let stop=first+span
+            check(ids[first]==0,"Broken document boundary")?
+            while first<stop {
+                let end=first+1u64
+                while end<stop && ids[end]!=0 {end+=1}
+                // A real following BOS establishes the end of this document.
+                if end==stop {break}
+                let start=first+1u64
+                if start<end && ids[start]==3 {
+                    while start<end && ids[start]!=4 {start+=1}
+                    start+=1
+                }
+                if end>=start+96u64 && end<=start+2046u64 && !prompt_overlap(t,idx,ids.slice(first,end)) {
+                    let body=ids.slice(start,end)
+                    if !token_match(mut g,body,false)? && !text_match(mut g,decoded(t,body,true),0)? {
+                        continuation(mut d,body)?
+                    }
+                }
+                first=end
+            }
+        }
+        check(d.order.len()>before,"No eligible continuations from ${pools[i].key}")?
+    }
+    check(cursor_sum==expected*128u64,"Incorrect saved sampler cursor total")?
+}

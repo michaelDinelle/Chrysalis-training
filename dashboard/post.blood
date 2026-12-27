@@ -11,12 +11,13 @@ fn stage_name(key:str) -> str {
     }
 }
 fn base_name(s:std.json.DocNode) -> str {
+    if field(s,"recipe")==V1_TEXT {return "Chrysalis V1 · 20B"}
     let h=num(s,"total")/V1_HOUR.to_f64()
     if h>0.0 {"Chrysalis V1 · ${fixed(h,0)} h"}else{"Chrysalis V1"}
 }
 fn stage_identity(state:std.json.DocNode) -> str {
     if state.get("post") is .Some(rows) && rows.at(stage_index(state,true)) is .Some(p) &&
-        p.get("state") is .Some(s) {return if field(s,"recipe")=="v1" {base_name(s)}else{field(s,"recipe")}}
+        p.get("state") is .Some(s) {return if is_v1(field(s,"recipe")) {base_name(s)}else{field(s,"recipe")}}
     "Post-training"
 }
 fn active_stage(state:std.json.DocNode) -> str {
@@ -37,6 +38,9 @@ fn stage_progress(s:std.json.DocNode) -> (f64,f64,str,str) {
     let key=field(s,"stage")
     let actual=num(s,if key=="bench" {"samples"}else{"seen"})
     let goal=num(s,"total")*if key=="bench" {9.0}else{1.0}
+    if key=="base" && field(s,"recipe")==V1_TEXT {
+        return (actual,goal,"${short(actual,4)} / ${short(goal,3)}","text targets")
+    }
     if key=="base" && field(s,"recipe")=="v1" {
         return (actual,goal,"${stage_clock(actual/1e6)} / ${stage_clock(goal/1e6)}","timed")
     }
@@ -60,7 +64,7 @@ fn stage_panel(p:std.json.DocNode,s:std.json.DocNode,server:f64) -> str {
     let samples=num(s,"samples")
     let elapsed=num(s,"elapsed")
     let (actual,goal,amount,label)=stage_progress(s)
-    let v1=key=="base" && field(s,"recipe")=="v1"
+    let v1=key=="base" && is_v1(field(s,"recipe"))
     let title=if v1 {base_name(s)}else if key=="base" && flag(p,"paused") {"Paused experiment"}else{stage_name(key)}
     let pct=if goal>0.0 {fixed(clip(100.0*actual/goal,0.0,100.0),1)}else{"0"}
     let heading=if v1 {"Pretraining"}else if key=="base" {text(s,"recipe")}else{"Post-training"}
@@ -97,7 +101,14 @@ fn stage_stats(s:std.json.DocNode,r:f64,paused:bool) -> str {
     let fit=key=="sft" || key=="rl" || key=="base"
     let v="<section class='livefacts' aria-label='Stage details'>"
     if fit {
-        v.push(stage_detail("Input positions",group(num(s,"slots"))))
+        v.push(stage_detail("Raw input slots",group(num(s,"slots"))))
+        if field(s,"recipe")==V1_TEXT {
+            v.push(stage_detail("Model positions",group(num(s,"step")*262144.0)))
+            if s.get("signal") is .Some(a) {
+                v.push(stage_detail("Bag targets",group(num(a,"grouped"))))
+                v.push(stage_detail("Individual targets",group(num(s,"targets")-num(a,"grouped"))))
+            }
+        }
         v.push(stage_detail(if key=="base" {"Text targets"}else if key=="sft" {"Response targets"}else{"Credited tokens"},group(num(s,"targets"))))
         if key=="base" {
             let t=num(s,"elapsed")
@@ -105,7 +116,12 @@ fn stage_stats(s:std.json.DocNode,r:f64,paused:bool) -> str {
             if t>0.0 && used>0.0 {
                 v.push(stage_detail("Wall-clock slots / s",short(used/t,3)))
                 if !paused && !flag(s,"finished") {
-                    if field(s,"recipe")=="v1" {
+                    if field(s,"recipe")==V1_TEXT && s.get("signal") is .Some(a) {
+                        let frac=text_progress(num(s,"targets").to_u64(),num(s,"total").to_u64())
+                        if frac>0.0 && num(a,"train_s")>0.0 {
+                            v.push(stage_detail("Est. training left",stage_clock(num(a,"train_s")*(1.0/frac-1.0))))
+                        }
+                    }else if field(s,"recipe")=="v1" {
                         v.push(stage_detail("Training remaining",stage_clock(high(0.0,num(s,"total")-num(s,"seen"))/1e6)))
                     }else{v.push(stage_detail("Est. remaining",stage_clock(t*(num(s,"total")/used-1.0))))}
                 }
@@ -175,7 +191,7 @@ fn experiment_picker(state:std.json.DocNode) -> str {
             let .Some(s)=entry.get("state") else {continue}
             let id=field(s,"id")
             let live=if flag(s,"finished") {""}else if flag(entry,"paused") {" · Paused"}else{" · Live"}
-            let what=if field(s,"stage")=="base" && field(s,"recipe")=="v1" {base_name(s)}else{"${if flag(entry,"paused") {"Experiment"}else{stage_name(field(s,"stage"))}} · ${field(s,"recipe")}"}
+            let what=if field(s,"stage")=="base" && is_v1(field(s,"recipe")) {base_name(s)}else{"${if flag(entry,"paused") {"Experiment"}else{stage_name(field(s,"stage"))}} · ${field(s,"recipe")}"}
             v.push(option(id,"$what · ${short_id(id)}$live",chosen==id))
         }
         v.push("</optgroup>")

@@ -75,7 +75,7 @@ fn transpose(src:[u8],mut dst:[u8],n:u64,undo:bool) {
     }
     for j in count*n..src.len() { dst[j]=src[j] }
 }
-fn planes(path:str) -> u64 { if std.text.ends_with(path,".p2.zst") { 2 } else { 4 } }
+fn planes(path:str) -> u64 { if std.text.ends_with(path,".bin.zst") {1} else if std.text.ends_with(path,".p2.zst") { 2 } else { 4 } }
 fn link_file(src:str,dst:str) needs {std.sys.Fs} fails {std.sys.IoError} {
     std.sys.Fs.link_os(std.path.OsPath.from_str(src),std.path.OsPath.from_str(dst))?
     let at=std.text.rfind(dst,"/") ?? 0u64
@@ -97,8 +97,10 @@ fn encode_file(src:str,to:str) needs {std.sys.Fs,HostAbi} fails {Problem,std.sys
     while pos<size {
         let len=minn(BLOCK,size-pos)
         exactly(a,pos,len,mut input)?
-        transpose(input.view_of(),mut tmpbuf.slice_mut(0,len),n,false)
-        let wrote=HostAbi.compress(mut out.slice_mut(0,MAX_FRAME),tmpbuf.view_range(0,len),3)
+        let wrote=if n==1 {HostAbi.compress(mut out.slice_mut(0,MAX_FRAME),input.view_of(),2)}else{
+            transpose(input.view_of(),mut tmpbuf.slice_mut(0,len),n,false)
+            HostAbi.compress(mut out.slice_mut(0,MAX_FRAME),tmpbuf.view_range(0,len),3)
+        }
         check(wrote>0 && wrote<=MAX_FRAME,"Zstd compression failed")?
         std.sys.Fs.write_all(dest,out.view_range(0,wrote))?
         pos+=len
@@ -134,13 +136,14 @@ fn unpack(src:str,path:str,mode:Decode) -> Info needs {std.sys.Fs,HostAbi} fails
         if pos==0 || !(mode is .Inspect) {
             let size=HostAbi.expand(mut block.slice_mut(0,BLOCK),data.view_range(0,len))
             check(size==total,"Invalid compressed weights")?
-            transpose(block.view_range(0,size),mut restored.slice_mut(0,size),n,true)
-            if pos==0 { info.header.push_bytes(restored.view_range(0,minn(size,48))) }
+            if n!=1 {transpose(block.view_range(0,size),mut restored.slice_mut(0,size),n,true)}
+            let uncompressed=if n==1 {block.view_range(0,size)}else{restored.view_range(0,size)}
+            if pos==0 { info.header.push_bytes(uncompressed[0..minn(size,48)]) }
             if mode is .Check {
                 exactly(handle,info.bytes,size,mut raw)?
-                check(std.bytes.eq(raw.view_of(),restored.view_range(0,size)),"Weights differ after decompression")?
+                check(std.bytes.eq(raw.view_of(),uncompressed),"Weights differ after decompression")?
             }
-            if mode is .Restore { std.sys.Fs.write_all(handle,restored.view_range(0,size))? }
+            if mode is .Restore { std.sys.Fs.write_all(handle,uncompressed)? }
         }
         info.bytes+=total;pos+=len
     }
@@ -168,4 +171,53 @@ fn pack_verified(path:str) -> u64 needs {std.sys.Fs,HostAbi} fails {Problem,std.
     let st=plain_file(path)?
     check(result.bytes==old.len && old.dev==st.dev && old.inode==st.inode && old.modified.ns==st.modified.ns,"Changed original file")?
     plain_file(dest)?.len
+}
+
+// The independent mirror may use ordinary lossless Zstandard frames. Every
+// verification decodes and compares every byte with the original. No digest,
+// modification-time shortcut, hardlink substitution or partial tree is valid.
+fn mirror(src:str,dst:str,mode:str) -> u64 needs {std.sys.Fs,std.sys.Process,HostAbi} fails {Problem,std.sys.IoError} {
+    let freed=0u64
+    if folder(src) {
+        let names=listing(src)?
+        let backup=listing(dst)?
+        let cells=0u64
+        check(!names.is_empty(),"Empty input folder")?
+        for k in names {
+            check(!std.text.ends_with(k,".zst"),"Unexpected source extension")?
+            let f="$dst/$k"
+            if has(f) {cells+=1}
+            if has("$f.zst") {cells+=1}
+            freed+=mirror("$src/$k",f,mode)?
+        }
+        check(cells==backup.len(),"Unexpected file in input mirror")?
+        return freed
+    }
+    let src_stat=plain_file(src)?
+    let z="$dst.zst"
+    let raw=has(dst)
+    check(raw || has(z),"Missing input mirror $dst")?
+    if raw {
+        let b=plain_file(dst)?
+        check((b.dev!=src_stat.dev || b.inode!=src_stat.inode) && equal_file(src,dst)?,"Altered or aliased data $dst")?
+    }
+    if mode=="pack" && raw && src_stat.len>=4194304 && !has(z) {
+        encode_file(dst,z)?
+    }
+    if has(z) {
+        check(std.text.ends_with(dst,".bin") && !folder(dst),"Unexpected compressed mirror")?
+        let n=unpack(z,src,.Check)?
+        check(n.bytes==src_stat.len,"Truncated mirror $dst")?
+        let seal=plain_file(z)?
+        if mode=="pack" && raw && seal.len<src_stat.len {
+            check(equal_file(src,dst)?,"Original changed while compacting")?
+            std.sys.Fs.remove(dst)?
+            freed=src_stat.len-seal.len
+        } else if mode=="restore" {
+            if !raw {let _=unpack(z,dst,.Restore)?}
+            check(equal_file(src,dst)?,"Different restored mirror")?
+            std.sys.Fs.remove(z)?
+        }
+    }
+    freed
 }

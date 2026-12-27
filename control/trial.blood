@@ -16,14 +16,17 @@ const FIXED:[str;22]=[
 ]
 fn protected(root:str) -> str { "$root/.cache/protocol-$FRESH" }
 
-fn verify_inputs(base:str,code:str) needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+fn verify_inputs(base:str,code:str) needs {std.sys.Fs,std.sys.Process,HostAbi} fails {Problem,std.sys.IoError} {
     let dest=protected(base)
     check(folder(dest) && folder("$base/data/v4"),"Fresh inputs unavailable. Prepare and audit the stream first.")?
     for f in NATIVE_CODE { same_tree("$dest/$f","$code/$f")? }
     for f in FIXED { same_tree("$dest/$f","$code/$f")? }
-    for f in INPUTS { same_tree("$dest/$f","$base/$f")? }
+    for f in INPUTS {
+        if f=="data/v4" {let _=mirror("$base/$f","$dest/$f","check")?}
+        else {same_tree("$dest/$f","$base/$f")?}
+    }
 }
-fn seal_inputs(base:str,code:str) needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+fn seal_inputs(base:str,code:str) needs {std.sys.Fs,std.sys.Process,HostAbi} fails {Problem,std.sys.IoError} {
     let dest=protected(base)
     if !has(dest) {
         let stage="$dest.building-${std.sys.Process.pid()}"

@@ -76,7 +76,7 @@ inline void write_weights(Network& c,const fs::path& dir,Counters meta){
                <<"\"train_ns\":"<<meta[1]<<",\"targets\":"<<meta[3]<<",\"bag_updates\":"<<meta[4]<<"}\n";
     description.close();
 }
-inline Counters load_weights(Network& c,const string& dir){
+inline Counters load_counters(const string& dir){
     auto text=read<char>(dir+"/meta.json");text.push_back(0);
     std::unique_ptr<json_object,decltype(&json_object_put)> doc(json_tokener_parse(text.data()),json_object_put);
     require(bool(doc),"malformed checkpoint metadata");
@@ -89,6 +89,10 @@ inline Counters load_weights(Network& c,const string& dir){
     Counters meta{val(doc.get(),"step"),val(doc.get(),"train_ns"),val(doc.get(),"tokens_seen"),
                   val(doc.get(),"targets"),val(doc.get(),"bag_updates")};
     require(meta[0]>0&&meta[2]>0,"empty V1 checkpoint");
+    return meta;
+}
+inline Counters load_weights(Network& c,const string& dir){
+    auto meta=load_counters(dir);
     c.p.load(dir+"/model.safetensors",c.s);c.p.sync(c.s);CUDA1(cudaStreamSynchronize(c.s));
     return meta;
 }
@@ -115,8 +119,8 @@ template<bool Save> void moments(Network& c,Average& average,const fs::path& dir
         if constexpr(Save)f.write((char*)&v,sizeof(v));else f.read((char*)&v,sizeof(v));
     };
     word(stamp);word(average.count);
-    require(stamp==0x43485231524D0001ULL&&average.count>=0&&average.count<=7,"unknown V1 recovery point");
-    if(average.count)transfer(average.sum,c.p.size*4);
+    require(stamp==0x43485231524D0001ULL&&average.count>=0&&average.count<=8,"unknown V1 recovery point");
+    if(average.count&&average.count<8)transfer(average.sum,c.p.size*4);
     for(auto* a:c.p.ordered){
         if(a->rule==Fixed)continue;
         if(a->mb){transfer(a->mb,2*a->n);transfer(a->vb,2*a->n);}
