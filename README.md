@@ -25,7 +25,37 @@ The rose bars show **Chrysalis 1**. The violet bars show [Superintelligence 1 v1
 
 <!-- chrysalis:comparison -->
 
-The public comparison is pending. Development runs stay separate.
+![GSM8K, one greedy answer per question](post/math.svg)
+
+![ARC-Challenge and MATH-500](post/science.svg)
+
+![SciQ, ARC-Easy and WinoGrande](post/general.svg)
+
+### Accuracy on the public splits
+
+The charts use published comparison scores. The table also includes our run of Superintelligence 1 (SI 1) on the same 19,514 questions. The gap is Chrysalis minus our SI 1 measurement, in percentage points.
+
+| Task | Metric | Chrysalis 1 | SI 1 rerun | Gap | SI 1 published |
+| --- | --- | ---: | ---: | ---: | ---: |
+| GSM8K | Greedy | 8.79% | 18.65% | -9.86 pp | 18.95% |
+| MATH-500 | Greedy | 3.00% | 4.00% | -1.00 pp | 4.00% |
+| ARC-Challenge | Length-normalized | 24.66% | 27.47% | -2.82 pp | 27.30% |
+| SciQ | Raw | 89.30% | 79.60% | +9.70 pp | 79.40% |
+| ARC-Easy | Raw | 52.69% | 47.39% | +5.30 pp | 47.52% |
+| WinoGrande | Raw | 50.83% | 50.36% | +0.47 pp | 50.91% |
+| HellaSwag | Length-normalized | 31.07% | 31.81% | -0.74 pp | 31.79% |
+| PIQA | Raw | 61.48% | 59.09% | +2.39 pp | 58.71% |
+
+| Multiple attempts | Chrysalis 1 | SI 1 rerun | SI 1 published |
+| --- | ---: | ---: | ---: |
+| GSM8K majority @ 8 | 7.81% | 22.67% | 23.58% |
+| MATH-500 majority @ 4 | 4.40% | 4.20% | 6.80% |
+| MATH-500 majority @ 8 | 5.60% | 5.00% | 7.20% |
+| MATH-500 pass @ 8 | 16.20% | 17.80% | 19.00% |
+
+[Exact counts](results.tsv) · Evaluation `20261227T115856Z-e5acfd` · Frozen checkpoint `20261227T115306Z-8ec9a3`
+
+The frozen model follows `base v1` → `sft balanced` → `rl loo8`.
 
 <!-- /chrysalis:comparison -->
 
