@@ -354,12 +354,13 @@ fn audit_post(root:str) needs {std.sys.Fs} fails {Problem} {
     let b=ledger(root)?
     for p in b.post {
         check_post_files(root,p)?
+        let .Some(last)=stage_tail("$root/runs/${p.state.id}") else { fail .Invalid {msg:"Missing stage trace"} }
         if !p.checks.is_empty() || p.wiki.tokens>0 || !p.validation.is_empty() {
-            let check_copy=PostRecord {state:p.state.clone(),rate:p.rate,scores:p.scores.clone()}
+            // Replay the terminal schedule from the actual trainer evidence.
+            let check_copy=PostRecord {state:last.clone(),rate:p.rate,scores:p.scores.clone()}
             attach_results(root,"$root/runs/${p.state.id}",mut check_copy)?
             check(post_lines(check_copy,true)==post_lines(p,true),"Changed post-training checkpoint evidence")?
         }
-        let .Some(last)=stage_tail("$root/runs/${p.state.id}") else { fail .Invalid {msg:"Missing stage trace"} }
         check(last.finished && last.id==p.state.id && last.stage==p.state.stage && last.recipe==p.state.recipe &&
             last.step==p.state.step && last.elapsed==p.state.elapsed && last.slots==p.state.slots && last.targets==p.state.targets &&
             last.samples==p.state.samples && last.seen==p.state.seen && last.correct==p.state.correct && last.groups==p.state.groups,

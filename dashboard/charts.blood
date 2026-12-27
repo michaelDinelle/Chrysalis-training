@@ -224,7 +224,7 @@ fn labels(p: Plot) -> str {
         if fixed_x && i >= 4u64 { break }
         let x = if fixed_x { BUDGETS[i].to_f64()/60.0 } else { xmin+i.to_f64()*dx }
         if x > r.x1+dx*1e-10 { break }
-        let t = if p.checks>0 && x==0.0 {"Base"}else if x.abs()<dx*1e-9 { "0" } else { short(x,5) }
+        let t = if p.checks>0 && x==0.0 {if !p.stages.is_empty() && p.stages[0]=="" && !p.lines.is_empty() {"Start"}else{"Base"}}else if x.abs()<dx*1e-9 { "0" } else { short(x,5) }
         out.push("<i class='gridx' style='height:${pixel(h)}px;left:${pixel(sx(p,x))}px'><span>$t</span></i>")
     }
     let dy = ticksize(h,r.y1-r.y0,38.0)

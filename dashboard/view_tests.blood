@@ -191,10 +191,10 @@ test "development charts keep honest axes before measurement and the header neve
 }
 test "a frozen public result and unrelated stages never replace the development trajectory" {
     let entry=r#"{"ordinal":1,"step":8,"at":125,"elapsed":2,"finished":true,"wiki":{"tokens":1000,"hits":300,"nll":2},"scores":[{"hits":4,"norm":7,"n":224},{"hits":5,"norm":8,"n":181},{"hits":6,"norm":9,"n":299},{"hits":7,"norm":10,"n":1000},{"hits":8,"norm":11,"n":570},{"hits":9,"norm":12,"n":1024},{"hits":10,"norm":13,"n":1024},{"hits":11,"norm":14,"n":1024}]}"#
-    let j=std.json.Doc.parse("{\"post\":[{\"state\":{\"id\":\"exam\",\"stage\":\"bench\",\"parent\":\"policy\",\"recipe\":\"\"},\"checks\":[$entry]},{\"state\":{\"id\":\"other\",\"stage\":\"sft\",\"parent\":\"base\",\"recipe\":\"\"},\"checks\":[$entry]},{\"state\":{\"id\":\"policy\",\"stage\":\"rl\",\"parent\":\"sft\",\"recipe\":\"loo8\"},\"checks\":[$entry]},{\"state\":{\"id\":\"sft\",\"stage\":\"sft\",\"parent\":\"base\",\"recipe\":\"broad\"},\"checks\":[$entry]},{\"state\":{\"id\":\"base\",\"stage\":\"base\",\"parent\":\"\",\"recipe\":\"\"},\"checks\":[$entry]}]}")?
+    let j=std.json.Doc.parse("{\"post\":[{\"state\":{\"id\":\"exam\",\"stage\":\"bench\",\"parent\":\"policy\",\"recipe\":\"\"},\"checks\":[$entry]},{\"state\":{\"id\":\"other\",\"stage\":\"sft\",\"parent\":\"base\",\"recipe\":\"\"},\"checks\":[$entry]},{\"state\":{\"id\":\"policy\",\"stage\":\"rl\",\"parent\":\"sft\",\"recipe\":\"loo8\"},\"checks\":[$entry]},{\"state\":{\"id\":\"sft\",\"stage\":\"sft\",\"parent\":\"base\",\"recipe\":\"broad\"},\"checks\":[$entry]},{\"state\":{\"id\":\"base\",\"stage\":\"base\",\"parent\":\"\",\"recipe\":\"v1\"},\"checks\":[$entry]}]}")?
     let d=dev_history(j.root())
-    assert d.marks.len()==3 && d.marks[0].x==0 && d.marks[1].x==2 && d.marks[2].x==6
-    assert std.text.contains(d.marks[0].name,"Base") && std.text.contains(d.marks[1].name,"broad") && std.text.contains(d.marks[2].name,"loo8")
+    assert d.marks.len()==3 && d.marks[0].x==1 && d.marks[1].x==2 && d.marks[2].x==6
+    assert std.text.contains(d.marks[0].name,"Base · 5 min") && std.text.contains(d.marks[1].name,"broad") && std.text.contains(d.marks[2].name,"loo8")
     assert d.end==9
 }
 

@@ -485,3 +485,59 @@ test "V1 auxiliary targets are the longest strict byte prefix with the model voc
         }
     }
 }
+
+test "a V1 base, four complete development checks and full holdouts survive recording and cold audit" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("v1-record")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let root=std.r#test.TempDir.path(td)
+        make_path("$root/logs")?
+        let g=fake(1,[1.5,1.4,1.3,1.2],0)
+        fixture(root,g)?
+        let b=Book {series:[g]}
+        install(root,b,"")?
+        let id=rid(2)
+        let p="$root/runs/$id"
+        make_path("$p/final")?
+        make_path("$p/source/lib")?
+        for file in ["source/tune","source/lib/libchcuda.so","final/model.safetensors","final/meta.json"] {
+            fresh_text("$p/$file","fixture")?
+        }
+        fresh_text("$p/usd_h","0.5")?
+        let s=TuneState {id:id.clone(),parent:"",stage:"base",recipe:"v1",started:1.0,step:3600,
+            slots:8640u64*V1_BATCH,elapsed:3901.0,seen:V1_HOUR,total:V1_HOUR,targets:1000000,finished:true}
+        s.signal=Signals {label:"V1",train_s:3600.1,average:8,bags:720}
+        for i in 0..4u64 {
+            let k=[0u64,720,1980,3060][i]
+            s.signal.transitions.push(Transition {step:k,tokens:(k+7u64*minn(k,720))*V1_BATCH,t:k.to_f64(),elapsed:k.to_f64(),
+                phase:V1_NAMES[i].clone(),label:V1_FULL[i].clone(),short:V1_SHORT[i].clone()})
+        }
+        let log=""
+        for i in 0..5u64 {
+            let k=[11u64,300,900,1800,3600][i]
+            let sample=s.clone()
+            sample.finished=false;sample.step=k;sample.slots=(k+7u64*minn(k,720))*V1_BATCH
+            let t=if i==0 {0.0}else{k.to_f64()+0.1}
+            sample.validation=.Some(Validation {at:t,step:k,slots:sample.slots,duration:1.0,bpb:1.0,tokens:5,bytes:10,per_source:Vec.filled(20,1.0f64)})
+            log.push("${json(sample)}\n")
+            if i==0 {continue}
+            let point=Probe {ordinal:i,step:k,examples:sample.slots,slots:sample.slots,at:t+50.0*i.to_f64(),elapsed:30.0,finished:true,
+                wiki:Language {tokens:130000,hits:47000,nll:4.789}}
+            for j in 0..8u64 {
+                point.scores.push(Result {task:SUITE[j].clone(),n:if j<2 {DEV_MATH[j]}else{DEV_N[j-2u64]},hits:11,norm:11})
+            }
+            sample.validation=.None;sample.evaluation=.Some(move point)
+            log.push("${json(sample)}\n")
+        }
+        fresh_text("$p/log.jsonl","$log${json(s)}\n")?
+        collect_post(root,id)?
+        let after=ledger(root)?
+        assert after.post.len()==1 && after.post[0].validation.len()==5 && after.post[0].checks.len()==4
+        assert after.post[0].validation[0].at==0.0 && selected(after).unwrap_or(Row {}).run==rid(1)
+        assert graph(b)==graph(after)
+        audit_post(root)?
+        let partial=after.clone()
+        let _=partial.post[0].checks.pop()?
+        assert try {let _=parse_table(dump(partial))?;false} catch {_=>true}
+    }
+}

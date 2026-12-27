@@ -301,7 +301,20 @@ fn parse_table(raw:str) -> Book fails { Problem } {
     }
     validate(book)?
     for p in book.post {
-        if !p.checks.is_empty() && p.state.stage!="base" {check(p.checks.len()==4 && p.checks[3].step==p.state.step,"Partial development trajectory")?}
+        let base=p.state.stage=="base"
+        if base || !p.checks.is_empty() {
+            check(p.checks.len()==4 && p.checks[3].step==p.state.step,"Partial development trajectory")?
+        }
+        if base {
+            for i in 0..4u64 {
+                let q:view Probe=p.checks[i]
+                let measured=false
+                for v in p.validation {
+                    if v.step==q.step && v.slots==q.slots && v.at>=H[i].to_f64() && (i==3 || v.at<H[i+1u64].to_f64()) {measured=true}
+                }
+                check(measured,"Missing synchronized V1 validation")?
+            }
+        }
     }
     book
 }

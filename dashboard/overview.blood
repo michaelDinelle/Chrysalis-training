@@ -11,7 +11,7 @@ fn warnings(state: std.json.DocNode,cohort: str) -> bool {
     if find(rows,"name",cohort) is .Some(d) { num(d,"matches")>0.0 } else { false }
 }
 fn question_notice(state:std.json.DocNode,scope:str) -> str {
-    let pool=if scope=="history" {"Historical training data"}else{"Release pretraining data"}
+    let pool=if scope=="history" {"The archived ${dataset(field(state,"protocol"))} training set"}else{"Release pretraining data"}
     if state.get("screening") is .Some(reports) && reports.get(scope) is .Some(audit) {
         let n=num(audit,"segments")
         let hits=num(audit,"matches")
@@ -108,7 +108,7 @@ fn overview(mut page: Page,state: std.json.DocNode,runs: std.json.DocNode,sel: S
     page.body.push("</div>")
     if sel.measured.len()>0 { results(mut page,runs,state,sel) }
     if stages {post_detail(mut page,state,opt)}
-    page.body.push("<div class='section'><h2>Diagnostics</h2><span>$pick · reported separately from selection</span></div><section class='grid diagnostics'>")
+    page.body.push("<div class='section'><h2>${if stages {"Diagnostics"}else{"Saved diagnostics"}}</h2><span>$pick · reported separately from selection</span></div><section class='grid diagnostics'>")
     if sel.measured.len()>0 {page.body.push(question_notice(state,"history"))}
     for (title,desc) in [("CORE","Centered accuracy · higher is better"),("MMLU","Correct answer"),("GSM8K","Reference solution"),("MATH","Reference solution"),("HumanEval","Reference continuation")] {
         scores(mut page,runs,sel,opt,brief,title,desc)
@@ -117,7 +117,7 @@ fn overview(mut page: Page,state: std.json.DocNode,runs: std.json.DocNode,sel: S
     if sel.traces.len()==1 && opt.trace!="all" && runs.at(sel.traces[0]) is .Some(r) {
         if active(r) || field(r,"name")==opt.trace { detail=text(r,"title"); if active(r) { detail.push(" · live") } }
     }
-    page.body.push("</section><div class='section'><h2>Training details</h2><span>$detail</span></div><div class='grid'>")
+    page.body.push("</section><div class='section'><h2>${if stages {"Training details"}else{"Saved training details"}}</h2><span>$detail</span></div><div class='grid'>")
     for (key,title,unit) in [("lr","Learning rate",""),("lr","LR multiplier","× peak"),("gnorm","Gradient norm","L2"),("moe","Max expert load","× mean"),("tokS","Throughput","slots / s"),("mfu","MFU","fraction of peak"),("mem","Trainer memory","GB")] {
         graph(mut page,runs,sel,opt,key,title,unit)
     }

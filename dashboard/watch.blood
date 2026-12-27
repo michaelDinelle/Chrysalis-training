@@ -198,17 +198,19 @@ fn dev_history(state:std.json.DocNode) -> DevHistory {
             if p.get("checks") is .Some(stages) {
                 let evals=stages.elems()
                 while evals.next(stages) is .Some(measurement) {
-                    if flag(measurement,"finished") {
-                        add_dev(mut h,measurement,offset,"Base · update ${group(num(measurement,"step"))}")
-                        offset+=1
-                    }
+                    let ordinal=num(measurement,"ordinal")
+                    if !flag(measurement,"finished") || !(ordinal>=1.0 && ordinal<=4.0) {continue}
+                    let k=ordinal.to_u64()
+                    let horizon=if field(s,"recipe")=="v1" {" · ${BUDGETS[k-1u64]/60u64} min"}else{""}
+                    add_dev(mut h,measurement,k,"Base$horizon · update ${group(num(measurement,"step"))}")
+                    offset=k
                 }
                 if offset>h.end {h.end=offset}
             }
             let it=rows.elems()
             while it.next(rows) is .Some(item) {
                 let .Some(t)=item.get("state") else {continue}
-                if field(t,"stage")=="dev" && field(t,"parent")==run && flag(t,"finished") {
+                if offset==0 && field(t,"stage")=="dev" && field(t,"parent")==run && flag(t,"finished") {
                     add_dev(mut h,item,offset,"Base · ${short_id(run)}")
                     break
                 }
