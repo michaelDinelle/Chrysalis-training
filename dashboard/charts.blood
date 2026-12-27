@@ -14,7 +14,7 @@ fn phases(mut p:Plot,r:std.json.DocNode,rgb:u32) {
     let .Some(ts)=r.get("transitions") else {return}
     let key=field(r,"revision")
     let label=if flag(r,"reference") {"nanochat"}else if key!="" {key}else{field(r,"label")}
-    let finish=pos(r,p.axis)
+    let finish=if p.until>0.0 && r.get("train_s").is_some() {p.until}else{pos(r,p.axis)}
     let begin=p.lanes.len()
     for j in 0..ts.len() {
         let .Some(t)=ts.at(j) else {continue}
@@ -36,7 +36,7 @@ struct Plot {
     id: str, axis: str, link: str, rows:u64=0, lanes: Vec<Band> = [], lines: Vec<Line> = []
     log: bool = false, points: bool = false, height: f64 = 211.0, width: f64 = 0.0
     range: Range = Range {}, zoom: bool = false, focus: str = ""
-    checks:u64=0, stages:Vec<str> = []
+    checks:u64=0, stages:Vec<str> = [], until:f64=0.0
 }
 struct Page {
     body: str = "", plots: Vec<Plot> = []
@@ -192,7 +192,8 @@ fn autoscale(mut p: Plot) {
         if p.points && p.axis == "min" && std.text.starts_with(p.link,"eval:") { a = 0.0; b = 60.0 }
         if !p.lanes.is_empty() {for band in p.lanes {if band.x>=0.0 {a=low(a,band.x)}}}
         if p.checks>0 {a=0.0;b=p.checks.to_f64()}
-        if a == b { a -= 1.0; b += 1.0 }
+        if p.until>0.0 {a=0.0;b=high(p.until,b)}
+        if a == b { a=high(0.0,a-1.0); b += 1.0 }
         p.range.x0 = a; p.range.x1 = b
     }
     let pad = if c != d { (d-c)*0.10 } else if p.log { 0.1 } else { high(0.001,c.abs()*0.10) }

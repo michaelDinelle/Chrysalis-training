@@ -278,3 +278,20 @@ test "the overview retains training graphs, live evaluation charts and stage con
     assert render(mut m)
     assert std.text.contains(m.page.body,"Saved pretraining runs") && std.text.split(m.page.body,"class='grid watch-grid eval-grid'").len()==2
 }
+
+test "a measured stage ends its band at the current clock without extending a sparse validation line" {
+    let doc=std.json.Doc.parse(r#"{"stage":"base","recipe":"v1","step":134,"slots":28,"elapsed":205,"signal":{"train_s":90,"label":"V1","transitions":[{"phase":"bag","short":"Bags ×8","step":0,"tokens":0,"elapsed":0}]}}"#)?
+    let s=doc.root()
+    let .Some(a)=s.get("signal") else {assert false;return}
+    for (axis,end) in [("min",1.5f64),("step",134.0),("slots",28.0)] {
+        let p=Plot {id:"Validation loss",axis:axis.clone(),link:"stage:test",points:true,until:observed_x(s,axis)}
+        add(mut p,Line {id:"live",label:"V1",rgb:PINK,data:[Pt {x:0.0,y:2.4}]})
+        phases(mut p,a,PINK)
+        autoscale(mut p)
+        assert p.range.x0==0.0 && p.range.x1==end && p.lines[0].data.len()==1
+        assert p.lanes[0].end==end
+        add(mut p,Line {id:"other",label:"other",rgb:REF,data:[Pt {x:3600.0,y:1.2}]})
+        autoscale(mut p)
+        assert p.range.x1==3600.0 && p.lanes[0].end==end
+    }
+}

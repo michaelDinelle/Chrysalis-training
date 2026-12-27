@@ -74,14 +74,14 @@ fn composition_bars(r:std.json.DocNode,data:std.json.DocNode,opt:Options) -> str
     let .Some(sch)=r.get("schedule") else { return "" }
     let groups=combine(data,opt.source)
     let release=field(data,"name")=="post-v1"
-    let labels=if release {["First","Main","Decay","No tags"]}else{PHASES}
     let observed=r.get("state") ?? r
+    let labels=if release && field(observed,"recipe")!="v1" {["First","Main","Decay","No tags"]}else{PHASES}
     let end=num(observed,"step")
     let tokens=num(observed,if release {"slots"}else{"tokens"})
     let capacity=num(data,"raw")
     if !(end>0.0 && capacity>0.0 && num(sch,"batch")>0.0) {return "<p class='empty'>Waiting for the source schedule.</p>"}
     let phase=[0.0f64,low(num(sch,"bagEnd"),end),start(r,"decay_meta",end),start(r,"decay",end),end]
-    if release && r.get("cuts") is .Some(cuts) && cuts.len()==3 {
+    if release && r.get("cuts") is .Some(cuts) {
         for i in 0..3u64 {if cuts.at(i) is .Some(v) {phase[i+1u64]=low(end,v.as_f64() ?? end)}}
     }
     let title=if opt.cumulative { "Expected raw slots" } else { "Share of the batch" }
