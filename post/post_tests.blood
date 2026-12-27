@@ -76,10 +76,12 @@ test "protected training results, post-training scores and deletion round trip t
     let out=parse_table(raw)?
     assert dump(out)==raw && graph(out)==initial && out.post.len()==2
     assert out.post[1].scores[1].pass8==9 && out.post[1].scores[2].norm==3
+    assert frozen_model(out)==rid(2) && release_path(out)=="`sft broad`"
     assert try {let _=parse_table(std.text.replace(raw,"4/1319","4/1318"))?;false} catch {_=>true}
     assert try {valid_post(out,report)?;false} catch {_=>true}
     remove_entry(mut out,rid(2))
     assert out.post.len()==1 && out.post[0].state.parent=="" && graph(out)==initial
+    assert frozen_model(out)=="" && release_path(out)==""
     remove_entry(mut out,rid(3))
     assert dump(out)==before
 }

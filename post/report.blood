@@ -29,6 +29,28 @@ fn release_index(b:Book) -> u64 {
     }
     NONE
 }
+fn frozen_model(b:Book) -> str {
+    let i=release_index(b)
+    if i==NONE {return ""}
+    let id=b.post[i].state.parent
+    let j=tune_index(b,id)
+    if j<i && fitted(b.post[j].state.stage) {id.clone()}else{""}
+}
+fn release_path(b:Book) -> str {
+    let id=frozen_model(b)
+    let limit=b.post.len()
+    let path=""
+    while id!="" {
+        let i=tune_index(b,id)
+        if i>=limit {break}
+        let s:view TuneState=b.post[i].state
+        let entry="`${s.stage} ${s.recipe}`"
+        path=if path=="" {entry.clone()}else{"$entry → $path"}
+        limit=i
+        id=s.parent.clone()
+    }
+    path
+}
 struct Peer {name:str,col:str,score:f64}
 fn peer(name:str,x:f64,ink:str) -> Peer {Peer {name:name.clone(),score:x,col:ink.clone()}}
 fn field_models(i:u64,ours:f64) -> Vec<Peer> {
@@ -182,6 +204,8 @@ fn public_table(b:Book) -> str {
     }
     out.push("\n[Exact counts](results.tsv) · Evaluation `${release.state.id}`")
     if release.state.parent!="" {out.push(" · Frozen checkpoint `${release.state.parent}`")}
+    let path=release_path(b)
+    if path!="" {out.push("\n\nThe frozen model follows $path.")}
     out
 }
 fn updated_readme(b:Book,s:str) -> str fails {Problem} {
