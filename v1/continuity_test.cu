@@ -1,4 +1,4 @@
-// No production data, no published state. The default path runs on CPU.
+// The default path runs on CPU and writes no production data.
 // The explicit GPU check uses temporary artificial packs and the live ABI.
 #include "stream.cuh"
 #include <iostream>
@@ -108,7 +108,47 @@ static void gpu_check(const fs::path& r){
     close_enough("signed loss",a[0],b[0]);close_enough("signed gradient norm",a[1],b[1]);
     assert(!ch_close());
 }
+// Read-only, independent count in the production draw order. The CPU
+// exercises the full target budget without loading or updating a model.
+static int exposure(){
+    std::array<unsigned,V> size{};
+    for(int i=0;i<V;i++)check(bool(std::cin>>size[i])&&((i<16)==(size[i]==0)),"token length");
+    constexpr uint64_t total=20000000000ULL;
+    auto plan=first::read_batches(".cache/production/batches",total);
+    Stream d; d.init("data/v4",0,1,Micro,8);
+    first::screened(d,"data/v4",".cache/post/omissions",".cache/production");
+    uint64_t bytes[4]{},used[4]{},left=total;
+    for(int n=0;n<plan.size();++n){
+        int ph=plan[n].phase;
+        d.prepare(n,ph,0);
+        int w=d.stride;
+        uint64_t before=left;
+        for(int j=0;j<Global&&left;j++){
+            const auto* p=d.desc[j].src;
+            bool meta=false;
+            for(int i=0;i<=T&&left;i++){
+                bool bos=false;
+                for(int b=0;b<w&&left;b++){
+                    int v=*p++;bos|=v==0;meta|=v==3;
+                    if(i>0&&v>=16&&!meta&&(w==1||!bos)){left--;bytes[ph]+=size[v];}
+                    if(v==4)meta=false;
+                }
+            }
+        }
+        check(before-left==plan[n].labels,"exposure differs from masked rehearsal");
+        used[ph]+=before-left;
+    }
+    check(left==0,"missing exposure");d.validate(d.rng);
+    uint64_t sum=0;
+    for(int i=0;i<4;++i){
+        std::cout<<Phase[i]<<" eligible="<<used[i]<<" bytes="<<bytes[i]<<'\n';
+        sum+=bytes[i];
+    }
+    std::cout<<"total="<<total<<" bytes="<<sum<<'\n';
+    return 0;
+}
 int main(int argc,char** argv){
+    if(argc==2&&std::string(argv[1])=="--exposure")return exposure();
     cutoff<1>();cutoff<8>();
     std::cout<<"Masked terminal targets, metadata and bag boundaries: PASS"<<std::endl;
     if(argc==1)return 0;

@@ -62,6 +62,13 @@ fn dispatch(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.s
     check(!args.is_empty(),"Expected a dashboard, playground, data or research command")?
     let a=args[0]
     let n=args.len()
+    if a=="token-lengths" && n==1 {
+        let t=lexicon(home)?
+        let sizes=""
+        for id in 0..VOCAB {sizes.push("${if id<16 {0u64}else{token_bytes(t,id.to_u16()).len()}}\n")}
+        std.sys.Stdio.write_out(sizes)?
+        return
+    }
     if a=="check-holdout" {let t=lexicon(home)?;verify_holdout(home,t,"$home/data/v4")?;return}
     if a=="audit-stream" {let t=lexicon(home)?;log_line(json(audit_stream(home,"$home/data/v4",t)?))?;return}
     if (a=="screen" || a=="inspect-screen" || a=="inspect-original" || a=="inspect-fresh") && n==2 {
