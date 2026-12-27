@@ -22,28 +22,8 @@ fn base_ready(root:str,out:str,recipe:str) needs {std.sys.Fs,std.sys.Env} fails 
     }
     check(recipe_field(plan,"V3_BAG")=="1" && recipe_field(plan,"CH_K")=="65536" &&
         recipe_field(plan,"CH_RELAY")=="3" && recipe_field(plan,"CH_INNER")=="2","Unexpected release geometry")?
-    let prompts=plain_file("$root/.cache/post/prompts.tsv")?
-    let pool=0u64
-    for source in sources() {
-        let k=source.name
-        let audit="$root/.cache/post/audits/$k.clean"
-        let checked=plain_file(audit)?.modified.ns
-        let proof=std.text.trim(plain_text(audit)?)
-        let attrs=std.text.split(proof," ")
-        check(checked>=prompts.modified.ns && attrs.len()==4 && attrs[0]==k &&
-            std.text.starts_with(attrs[1],"kept_targets=") && attrs[3]=="masked=0","Stale or incomplete release audit for $k")?
-        let kept=integer(attrs[1][13u64..attrs[1].len()])
-        check(kept>0 && kept<=100000000000u64,"Invalid release count for $k")?
-        pool+=kept
-        for phase in PHASE {
-            let original="$root/data/v4/$k/$phase.bin"
-            if !has(original) {continue}
-            let a=plain_file(original)?
-            let b=plain_file("$dir/$k/$phase.bin")?
-            check(b.modified.ns<=checked && a.len==b.len && b.nlink==1 && (b.dev!=a.dev || b.inode!=a.inode),"Unverified input $k/$phase")?
-        }
-    }
-    check(pool>=20000000000u64,"Screened supply is under 20 billion eligible targets")?
+    let verified=question_report(root,RELEASE)?
+    check(verified.matches==0 && verified.targets>=20000000000u64,"Question overlap or insufficient clean supply")?
 }
 fn pretrain_release(out:str,counts:[u64],mut st:TuneState)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {

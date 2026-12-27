@@ -64,7 +64,10 @@ fn dispatch(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.s
     let n=args.len()
     if a=="check-holdout" {let t=lexicon(home)?;verify_holdout(home,t,"$home/data/v4")?;return}
     if a=="audit-stream" {let t=lexicon(home)?;log_line(json(audit_stream(home,"$home/data/v4",t)?))?;return}
-    if (a=="screen" || a=="inspect-screen" || a=="refine-screen") && n==2 {screen_pool(home,args[1],a=="inspect-screen",a=="refine-screen")?;return}
+    if (a=="screen" || a=="inspect-screen" || a=="refine-screen" || a=="inspect-original" || a=="inspect-fresh") && n==2 {
+        screen_pool(home,args[1],a)?
+        return
+    }
     if a=="prepare-post" && n==1 { prepare_post(home)?;return }
     if a=="stream" && n==1 {stream(home)?;return}
     if a=="check-original" && n==1 {check_original(home,"$home/data/train")?;return}

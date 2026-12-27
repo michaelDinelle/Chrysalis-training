@@ -281,3 +281,42 @@ test "all development checks complete without a weight update or an official ans
         }
     }
 }
+
+test "the dashboard and release gate use the same pool receipts and invalidate stale responses" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("lab-questions")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let root=std.r#test.TempDir.path(td)
+        let dir="$root/.cache/post"
+        make_path("$dir/audits")?
+        fresh_text("$dir/prompts.tsv","fixture\n")?
+        let files=0u64
+        let first=""
+        for source in sources() {
+            let key=source.name
+            if first=="" {first=key.clone()}
+            make_path("$root/data/v4/$key")?
+            make_path("$dir/corpus/$key")?
+            for phase in PHASE {
+                if files>=72 {break}
+                fresh_text("$root/data/v4/$key/$phase.bin","source")?
+                fresh_text("$dir/corpus/$key/$phase.bin","copied")?
+                files+=1
+            }
+            fresh_text("$dir/audits/$key.fresh","$key kept_targets=50 segments=30 matches=2\n")?
+            fresh_text("$dir/audits/$key.clean","$key kept_targets=50 segments=30 masked=0\n")?
+        }
+        let a=screening(root,FRESH)
+        assert a.history.clone().unwrap_or(QuestionReport {}).matches==40
+        assert a.release.is_some() && a.release.clone().unwrap_or(QuestionReport {}).matches==0
+        assert !screening(root,OLD).history.is_some()
+        let tag=state_tag(root,FRESH,"",Book {},a)
+        let note="$dir/audits/$first.fresh"
+        std.sys.Fs.write_atomic(note,"incomplete")?
+        let pending=screening(root,FRESH)
+        assert !pending.history.is_some() && pending.release.is_some()
+        assert state_tag(root,FRESH,"",Book {},pending)!=tag
+        assert try {let _=receipt("$first kept_targets=50 segments=30 matches=31",first,"matches")?;false} catch {_=>true}
+        assert try {let _=receipt("$first kept_targets=50 segments=30 matches=0",first,"masked")?;false} catch {_=>true}
+    }
+}

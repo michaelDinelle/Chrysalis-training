@@ -138,6 +138,7 @@ fn post_page(mut page:Page,state:std.json.DocNode,opt:Options) {
     let .Some(p)=(if selected.is_some() {selected}else{rows.at(0)}) else {return}
     let .Some(s)=p.get("state") else {return}
     let key=field(s,"stage")
+    page.body.push(question_notice(state,"release"))
     evaluation_feed(mut page,s)
     if key=="sft" || key=="rl" || key=="base" {
         stage_metrics(mut page,p,s,opt)

@@ -9,7 +9,12 @@ find data/v4 -mindepth 1 -maxdepth 1 -type d -printf "%f\n" | sort | xargs -n1 -
 set -o pipefail
 key=$1
 if [[ ! -d ".cache/post/corpus/$key" ]];then
-    nice -n 15 ./lab screen "$key" | tee ".cache/post/audits/$key.filter"
+    nice -n 15 ./lab screen "$key" | tee ".cache/post/audits/$key.fresh"
+else
+    nice -n 15 ./lab inspect-fresh "$key" | tee ".cache/post/audits/$key.fresh"
+fi
+if [[ -d data/train/$key ]];then
+    nice -n 15 ./lab inspect-original "$key" | tee ".cache/post/audits/$key.original"
 fi
 nice -n 15 ./lab inspect-screen "$key" | tee ".cache/post/audits/$key.clean"
 ' screen-pass

@@ -170,19 +170,24 @@ fn prompt_overlap(t:Lexicon,idx:Screen,ids:[u16]) -> bool {
 
 // Preserve every source, order, context boundary and original byte in data/v4.
 // Write only to a new copy with distinct inodes. Only text targets count.
-fn screen_pool(root:str,key:str,inspect:bool,refine:bool) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+fn screen_pool(root:str,key:str,action:str) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let approved=false
     for src in sources() {if src.name==key {approved=true}}
     check(approved,"Unknown source")?
-    let src="$root/data/v4/$key"
+    let history=action=="inspect-original" || action=="inspect-fresh"
+    let inspect=action=="inspect-screen"
+    let readonly=history || inspect
+    let refine=action=="refine-screen"
+    check(readonly || refine || action=="screen","Unknown input action")?
+    let src=if action=="inspect-original" {"$root/data/train/$key"}else{"$root/data/v4/$key"}
     let cache="$root/.cache/post"
     let dst="$cache/corpus/$key"
     let tmp="$dst.building"
-    let existing=inspect || refine
-    let base=if existing {dst.clone()}else{tmp.clone()}
-    directory("$cache/corpus")?
-    check(live_post(root)=="" && live_id(root)=="","Cannot screen an active corpus")?
-    if existing { directory(dst)? } else {
+    let existing=readonly || refine
+    let base=if history {src.clone()}else if existing {dst.clone()}else{tmp.clone()}
+    if !readonly {check(live_post(root)=="" && live_id(root)=="","Cannot change an active corpus")?}
+    if existing { directory(base)? } else {
+        directory("$cache/corpus")?
         check(!has(dst) && !has(tmp),"Output already exists")?
         std.sys.Fs.create_dir_mode(tmp,448u32)?
     }
@@ -196,8 +201,8 @@ fn screen_pool(root:str,key:str,inspect:bool,refine:bool) needs {std.sys.Fs,std.
         if !existing {let _=command("cp",["--reflink=auto","--",path.clone(),file.clone()],"")?}
         let input=plain_file(path)?
         let result=plain_file(file)?
-        check(input.len==result.len && result.nlink==1 && (input.dev!=result.dev || input.inode!=result.inode),"Unsafe release file")?
-        let fd=std.sys.Fs.open(file,if inspect {.ReadNonBlockNoFollow}else{.ReadWriteCreateNoFollow})?
+        if !history {check(input.len==result.len && result.nlink==1 && (input.dev!=result.dev || input.inode!=result.inode),"Unsafe release file")?}
+        let fd=std.sys.Fs.open(file,if readonly {.ReadNonBlockNoFollow}else{.ReadWriteCreateNoFollow})?
         defer {std.sys.Fs.close(move fd) ?? ()}
         let span=row_span(phase)
         let bytes=std.bytes.Bytes.with_capacity(2u64*span*128u64)
@@ -217,10 +222,12 @@ fn screen_pool(root:str,key:str,inspect:bool,refine:bool) needs {std.sys.Fs,std.
                     count+=1
                     if prompt_overlap(t,idx,ids.slice(start,end)) {
                         check(!inspect,"Prompt match in release copy $file")?
-                        let n=(end-start-1u64)*2u64
-                        let pad=std.bytes.Bytes.with_capacity(n)
-                        for _ in start+1u64..end {pad.push_u16_le(2)}
-                        check(std.sys.Fs.write_at(fd,at+2u64*(start+1u64),pad.view_of())?==n,"Short exclusion write")?
+                        if !readonly {
+                            let n=(end-start-1u64)*2u64
+                            let pad=std.bytes.Bytes.with_capacity(n)
+                            for _ in start+1u64..end {pad.push_u16_le(2)}
+                            check(std.sys.Fs.write_at(fd,at+2u64*(start+1u64),pad.view_of())?==n,"Short exclusion write")?
+                        }
                         dropped+=1
                     } else {
                         let tag=false
@@ -236,9 +243,56 @@ fn screen_pool(root:str,key:str,inspect:bool,refine:bool) needs {std.sys.Fs,std.
             }
             at+=size
         }
-        if !inspect {std.sys.Fs.sync(fd,.Stable)?}
+        if !readonly {std.sys.Fs.sync(fd,.Stable)?}
     }
     check(total>0,"Empty source after exclusions")?
     if !existing {std.sys.Fs.rename(tmp,dst)?}
-    log_line("$key kept_targets=$total segments=$count masked=$dropped")?
+    let label=if history || action=="screen" {"matches"}else{"masked"}
+    log_line("$key kept_targets=$total segments=$count $label=$dropped")?
+}
+
+
+// Public-question screening is independent of the 64-token BPB holdout.
+// The launcher and dashboard both read the receipts for the actual pool.
+@derive(std.Json)
+struct QuestionReport { matches:u64=0,segments:u64=0,targets:u64=0 }
+fn receipt(s:str,key:str,field:str) -> QuestionReport fails {Problem} {
+    let kept=natural(setting(s,"kept_targets"))?
+    let count=natural(setting(s,"segments"))?
+    let hits=natural(setting(s,field))?
+    check(s=="$key kept_targets=$kept segments=$count $field=$hits" &&
+        kept>0 && kept<=100000000000u64 && count>0 && count<=100000000000u64 && hits<=count,
+        "Invalid question audit for $key")?
+    QuestionReport {targets:kept,segments:count,matches:hits}
+}
+fn question_report(root:str,cohort:str) -> QuestionReport needs {std.sys.Fs} fails {Problem} {
+    let release=cohort==RELEASE
+    let (base,suffix)=if release {("$root/.cache/post/corpus","clean")}
+        else if cohort==FRESH {("$root/data/v4","fresh")}
+        else if cohort==LEGACY || cohort==OLD {("$root/data/train","original")}
+        else {fail .Invalid {msg:"Unrecognized question-audit scope"}}
+    let prompts=plain_file("$root/.cache/post/prompts.tsv")?
+    let sum=QuestionReport {}
+    let paths=0u64
+    for source in sources() {
+        let k=source.name
+        let proof="$root/.cache/post/audits/$k.$suffix"
+        let checked=plain_file(proof)?.modified.ns
+        let entry=receipt(std.text.trim(plain_text(proof)?),k,if release {"masked"}else{"matches"})?
+        check(checked>=prompts.modified.ns,"Question list changed for $k")?
+        for phase in PHASE {
+            let path="$base/$k/$phase.bin"
+            if !has(path) {continue}
+            let b=plain_file(path)?
+            check(b.modified.ns<=checked,"Corpus changed after screening $k")?
+            if release {
+                let a=plain_file("$root/data/v4/$k/$phase.bin")?
+                check(b.nlink==1 && a.len==b.len && (b.dev!=a.dev || b.inode!=a.inode),"Unverified input $k/$phase")?
+            }
+            paths+=1
+        }
+        sum.matches+=entry.matches;sum.segments+=entry.segments;sum.targets+=entry.targets
+    }
+    check(paths==72,"Incomplete question audit")?
+    sum
 }

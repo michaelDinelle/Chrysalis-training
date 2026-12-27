@@ -152,3 +152,15 @@ test "long development plots never inherit the one-hour x-axis" {
     autoscale(mut p)
     assert p.range.x1>=180.0
 }
+
+test "historical exposure never transfers to the release and clears only on measured zero" {
+    let d=std.json.Doc.parse(r#"{"screening":{"history":{"matches":3,"segments":100},"release":{"matches":0,"segments":52}}}"#)?
+    assert std.text.contains(question_notice(d.root(),"history"),"exploratory")
+    assert question_notice(d.root(),"release")==""
+    let p=std.json.Doc.parse(r#"{"screening":{"history":{"matches":0,"segments":20},"release":{"matches":2,"segments":8}}}"#)?
+    assert question_notice(p.root(),"history")==""
+    assert std.text.contains(question_notice(p.root(),"release"),"exploratory")
+    let x=std.json.Doc.parse(r#"{"screening":{"history":null,"release":{"matches":0,"segments":0}}}"#)?
+    assert std.text.contains(question_notice(x.root(),"history"),"unverified")
+    assert std.text.contains(question_notice(x.root(),"release"),"unverified")
+}

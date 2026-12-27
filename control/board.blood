@@ -3,7 +3,15 @@ namespace lab
 @derive(std.Json)
 struct History { experiment:u64,bpb:f64 }
 @derive(std.Json)
+struct Screening { history:Option<QuestionReport> = .None,release:Option<QuestionReport> = .None }
+fn screening(root:str,cohort:str) -> Screening needs {std.sys.Fs} {
+    let history:Option<QuestionReport> = try {.Some(question_report(root,cohort)?)} catch {_=>.None}
+    let release:Option<QuestionReport> = try {.Some(question_report(root,RELEASE)?)} catch {_=>.None}
+    Screening {history:move history,release:move release}
+}
+@derive(std.Json)
 struct Board {
+    screening:Screening=Screening {}
     protocol:str, choices:Vec<str> = [], verifying:bool=false
     champion:Option<str> = .None, records:std.json.Value, history:Vec<History> = []
     datasets:Vec<Dataset> = [], now:f64, gpu:str, price:f64, rental:Option<Quote>
@@ -103,8 +111,8 @@ fn project(root:str,book:Book,key:str,live:str,t:f64,override:str) -> Board need
     out
 }
 
-fn state_tag(root:str,protocol:str,live:str,b:Book) -> str needs {std.sys.Fs} {
-    let tag="W/\"${b.key}-$protocol-$live"
+fn state_tag(root:str,protocol:str,live:str,b:Book,checks:Screening) -> str needs {std.sys.Fs} {
+    let tag="W/\"${b.key}-$protocol-$live-${json(checks)}"
     for p in ["results.tsv","runs/telemetry.jsonl",".cache/rental.json",".cache/v4/logs/independent-v4",".cache/v4/logs/independent-original"] {
         tag.push("-${snapshot_file("$root/$p")}")
     }
@@ -130,11 +138,13 @@ fn state_reply(root:str,req:http.Request) -> http.Response needs {std.sys.Fs,std
     let b=ledger(root)?
     let protocol=selected_protocol(options(b),key,b)
     let live=live_id(root)
-    let tag=state_tag(root,protocol,live,b)
+    let checks=screening(root,protocol)
+    let tag=state_tag(root,protocol,live,b,checks)
     if (req.header("if-none-match") ?? "")==tag {
         return http.Response.bytes(304,[]).with_header("ETag",tag).with_header("Cache-Control","no-store").with_header("Vary","Accept-Encoding")
     }
     let board=project(root,b,protocol,live,now(),std.sys.Env.var("HOURLY_USD") ?? "")?
+    board.screening=move checks
     if std.sys.Env.var("CH_DEVICE") is .Some(device) { if device!="" { board.gpu=device.clone() } }
     let body=json(board)
     let compressed=std.text.contains(req.header("accept-encoding") ?? "","gzip")

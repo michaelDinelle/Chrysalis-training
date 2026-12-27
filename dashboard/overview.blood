@@ -10,6 +10,18 @@ fn warnings(state: std.json.DocNode,cohort: str) -> bool {
     let .Some(rows)=state.get("datasets") else { return false }
     if find(rows,"name",cohort) is .Some(d) { num(d,"matches")>0.0 } else { false }
 }
+fn question_notice(state:std.json.DocNode,scope:str) -> str {
+    let pool=if scope=="history" {"Historical training data"}else{"Release pretraining data"}
+    if state.get("screening") is .Some(reports) && reports.get(scope) is .Some(audit) {
+        let n=num(audit,"segments")
+        let hits=num(audit,"matches")
+        if n>0.0 && hits==0.0 {return ""}
+        if hits>0.0 && hits<=n {
+            return "<p class='caution exposure' role='status'>$pool matched public benchmark prompts. Treat these diagnostics as exploratory.</p>"
+        }
+    }
+    "<p class='caution exposure' role='status'>$pool · Public-question check unverified.</p>"
+}
 fn trace_controls(runs: std.json.DocNode,sel: Selection,opt: Options) -> str {
     let controls="<select class='trace' aria-label='Training traces' data-option='trace'>"
     let all=opt.trace=="all" || sel.live==NONE
@@ -100,7 +112,7 @@ fn overview(mut page: Page,state: std.json.DocNode,runs: std.json.DocNode,sel: S
     page.body.push("</div>")
     if sel.measured.len()>0 { results(mut page,runs,state,sel) }
     page.body.push("<div class='section'><h2>Diagnostics</h2><span>$pick · reported separately from selection</span></div><section class='grid diagnostics'>")
-    if cohort=="fresh-60-v4" {page.body.push("<p class='caution exposure'>Public question overlap was found in this cohort. Treat its diagnostics as exploratory. The release uses a separately screened copy.</p>")}
+    if sel.measured.len()>0 {page.body.push(question_notice(state,"history"))}
     for (title,desc) in [("CORE","Centered accuracy · higher is better"),("MMLU","Correct answer"),("GSM8K","Reference solution"),("MATH","Reference solution"),("HumanEval","Reference continuation")] {
         scores(mut page,runs,sel,opt,brief,title,desc)
     }
