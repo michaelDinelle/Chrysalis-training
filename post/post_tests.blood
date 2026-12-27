@@ -534,6 +534,9 @@ test "a V1 base, four complete development checks and full holdouts survive reco
         let after=ledger(root)?
         assert after.post.len()==1 && after.post[0].validation.len()==5 && after.post[0].checks.len()==4
         assert after.post[0].validation[0].at==0.0 && selected(after).unwrap_or(Row {}).run==rid(1)
+        for t in [300u64,900,1800] {assert replay_point(after.post[0],t)?.step==t}
+        assert replay_point(after.post[0],0)?.step==3600
+        assert try {let _=replay_point(after.post[0],11)?;false} catch {_=>true}
         assert graph(b)==graph(after)
         audit_post(root)?
         let partial=after.clone()

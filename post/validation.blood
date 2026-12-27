@@ -126,25 +126,55 @@ fn loss_point(data:[u8],out:str,mut st:TuneState)
     st.validation=.None
 }
 
-// Read a saved in-flight snapshot without registering another model. This is
-// also the parity path for comparing a saved file to a live device copy.
-fn inspect_snapshot(root:str,id:str,step:u64)
+// Re-read an actual saved horizon with the same evaluator and compare it
+// with its on-device measurement. Never append another score or stage.
+fn replay_point(p:PostRecord,h:u64) -> Validation fails {Problem} {
+    let s:view TuneState=p.state
+    check(fitted(s.stage) && !p.validation.is_empty(),"No saved validation evidence")?
+    if h==0 {
+        let v=p.validation[p.validation.len()-1u64].clone()
+        check(v.step==s.step && v.slots==s.slots,"Missing final holdout")?
+        return v
+    }
+    check(s.stage=="base" && s.recipe=="v1" && p.checks.len()==4,"Expected V1 time checkpoints")?
+    for i in 0..3u64 {
+        if H[i]!=h {continue}
+        let q:view Probe=p.checks[i]
+        for v in p.validation {
+            if v.step==q.step && v.slots==q.slots && v.at>=h.to_f64() && v.at<H[i+1u64].to_f64() {return v.clone()}
+        }
+    }
+    fail .Invalid {msg:"No full holdout at the requested horizon"}
+}
+fn inspect_snapshot(root:str,id:str,h:u64)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env} fails {Problem,std.sys.IoError} {
-    check(run_id(id) && step>0 && step<=V1_HOUR,"Invalid source step")?
-    let path="$root/runs/$id/development/at-$step"
-    check((std.sys.Env.var("CH_RESUME") ?? "")==path && (std.sys.Env.var("CH_OUT") ?? "")==path,"Wrong checkpoint")?
+    check(run_id(id),"Invalid release ID")?
+    let dir="$root/runs/$id"
+    let at=if h==0 {""}else{"$h"}
+    check((std.sys.Env.var("CH_RESUME") ?? "")==dir && (std.sys.Env.var("CH_OUT") ?? "")==dir &&
+        (std.sys.Env.var("CH_AT") ?? "")==at,"Wrong checkpoint")?
     let guard=guard_generation(root)?
     defer {std.sys.Fs.close(move guard) ?? ()}
     let lease=lock_gpu(root)?
     defer {std.sys.Fs.close(move lease) ?? ()}
+    let book=ledger(root)?
+    let k=tune_index(book,id)
+    check(k!=NONE,"Not a recorded deployment checkpoint")?
+    let expected=replay_point(book.post[k],h)?
     let input=validation_prefix(root)?
     let meta=[0u64;5]
     check(Post.open(false)==0,"Snapshot initialization failed")?
     defer {let _=Post.close()}
-    check(Post.restore(mut meta)==0 && meta[0]==step && meta[2]==step*262144u64,"Invalid recovery counts")?
-    let v=Validation {step,slots:meta[2],at:meta[1].to_f64()/1e9}
+    check(Post.restore(mut meta)==0 && meta[0]==expected.step && meta[2]==expected.slots,"Saved counters disagree with the holdout")?
+    if book.post[k].state.stage=="base" {
+        check(meta[2]==(meta[0]+7u64*meta[4])*V1_BATCH && std.f64.abs(meta[1].to_f64()/1e9-expected.at)<1e-6,
+            "Wrong V1 training clock or bag counts")?
+    }
+    let v=Validation {step:meta[0],slots:meta[2],at:expected.at}
     let t=now()
     heldout(input.view_of(),mut v)?
     v.duration=now()-t
-    log_line(json(v))?
+    let gap=std.f64.abs(v.bpb-expected.bpb)
+    log_line("$id update ${v.step} · saved ${v.bpb} BPB · recorded ${expected.bpb} BPB · delta $gap")?
+    check(v.tokens==expected.tokens && gap<=1e-6,"Stored weights did not reproduce validation BPB")?
 }

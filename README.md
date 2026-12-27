@@ -144,6 +144,7 @@ Run each step explicitly in an interactive terminal. Pass the emitted run ID to 
 | Replay the four original V1 checkpoints on this host | `make verify-v1` |
 | Start release pretraining | `bash post/run.sh base scratch v1` |
 | Resume an interrupted base from the latest saved cursor | `bash post/run.sh resume BASE_ID v1` |
+| Replay saved validation and check it against the live measurement | `bash post/run.sh validate MODEL_ID final` (for an earlier V1 checkpoint use `300`, `900` or `1800` in seconds) |
 | Compare packed and interactive scores | `bash post/run.sh check BASE_ID parity` |
 | Supervised fine-tuning | `bash post/run.sh sft BASE_ID broad` |
 | Concise reasoning pass | `bash post/run.sh sft SFT_ID concise` |

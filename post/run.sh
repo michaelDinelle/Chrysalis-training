@@ -2,10 +2,11 @@
 # Every operation is explicit. Never chain a stage after an evaluation.
 set -euo pipefail
 cd "$(dirname "$0")"/..
-usage() { echo 'usage: bash post/run.sh base scratch v1 | resume ID v1 | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
+usage() { echo 'usage: bash post/run.sh base scratch v1 | resume ID v1 | validate ID 300|900|1800|final | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
 [[ $# == 3 && -t 0 && -t 1 ]] || usage
 stage=$1 parent=$2 recipe=$3
 case "$stage/$recipe" in
+    validate/300|validate/900|validate/1800|validate/final) ;;
     base/v1|resume/v1|sft/broad|sft/concise|sft/practice|rl/loo8|dev/greedy|bench/frozen|check/parity) ;;
     *) usage ;;
 esac
@@ -14,6 +15,15 @@ if [[ $stage == base ]]; then [[ $parent == scratch ]] || usage
 else [[ $parent =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ ]] || usage; fi
 rate=$(./lab rate)
 test -n "$rate"
+if [[ $stage == validate ]];then
+    dir="$PWD/runs/$parent"
+    at=$recipe
+    if [[ $at == final ]];then at=;fi
+    [[ -d "$dir" && ! -L "$dir" && -s "$dir/source/v1/model.cuh" && -s "$dir/source/lib/libchcuda.so" ]]
+    exec env -i PATH=/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin LC_ALL=C.UTF-8 HOME="$HOME" \
+      LD_LIBRARY_PATH="$dir/source/lib:/usr/local/cuda/lib64" CH_RESUME="$dir" CH_OUT="$dir" CH_AT="$at" \
+      .cache/app/tune validate "$parent" "${at:-0}"
+fi
 env_args=()
 engine=$PWD
 if [[ $stage == base || $stage == resume ]]; then
