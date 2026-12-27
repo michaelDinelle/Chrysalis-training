@@ -110,3 +110,14 @@ lib/v1/libchcuda.so: $(FIRST)/libchcuda.so
 	ldd $@ | (! grep -E 'not found|libtorch|libpython')
 verify-v1: lib/v1/libchcuda.so
 	bash v1/verify.sh
+# Artificial records only. The manual GPU test writes no run or score.
+$(OBJ)/continuity-test: v1/continuity_test.cu v1/stream.cuh native/data.cu lib/v1/libchcuda.so | $(OBJ)
+	$(NVCC) -std=c++17 -O2 -arch=sm_$(SM) -I native -Xcompiler=-pthread $< -Llib/v1 -lchcuda -o $@
+.PHONY: verify-targets verify-continuity
+verify-targets: $(OBJ)/continuity-test
+	LD_LIBRARY_PATH="$(CURDIR)/lib/v1:$(CUDA)/lib64" $<
+verify-continuity: $(OBJ)/continuity-test
+	@set -e; exec 8<>logs/generation.lock; flock -nx 8; exec 9<>logs/trial.lock; flock -nx 9; \
+	  cmp .cache/v1-parity/libchcuda.so lib/v1/libchcuda.so; \
+	  tmp=$$(mktemp -d); trap 'rm -rf -- "$$tmp"' EXIT; \
+	  LD_LIBRARY_PATH="$(CURDIR)/lib/v1:$(CUDA)/lib64" $< --gpu "$$tmp/check"
