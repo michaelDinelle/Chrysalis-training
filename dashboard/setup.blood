@@ -57,3 +57,38 @@ fn setup(mut page:Page,runs:std.json.DocNode,sel:Selection) {
     s.push("<p class='foot'>Each point is an evaluated checkpoint. Validation is the equal mean of 20 held-out source BPBs. The lowest unrounded 60-minute score among eligible Chrysalis models selects the champion. Each shorter budget keeps its own record. Nanochat is a measured reference. CORE reports chance-adjusted accuracy over 22 tasks. Text diagnostics use bits per byte.</p>")
     page.body.push(s)
 }
+
+fn release_setup(mut page:Page,state:std.json.DocNode) {
+    let .Some(rows)=state.get("post") else {return}
+    let .Some(p)=rows.at(stage_index(state,false)) else {return}
+    let .Some(s)=p.get("state") else {return}
+    let key=field(s,"stage")
+    let out="<div class='section'><h2>Run setup</h2><span>Chrysalis 1 · ${stage_name(key)}</span></div><div class='grid'>"
+    out.push("<section class='panel setup'><h3>Selected stage</h3><dl>")
+    pair(mut out,"Run",text(s,"id"))
+    pair(mut out,"Recipe",text(s,"recipe"))
+    pair(mut out,"Parent",text(s,"parent"))
+    pair(mut out,"Started",local(num(s,"started")))
+    pair(mut out,"Progress","${group(num(s,"seen"))} / ${group(num(s,"total"))} ${if key=="base" {"positions"}else if key=="sft" || key=="rl" {"examples"}else{"math prompts"}}")
+    if key=="base" {pair(mut out,"Recovery update",group(num(p,"backup")))}
+    if key=="sft" || key=="rl" {pair(mut out,"Development checks","${count(p,"checks")} / 4")}
+    out.push("</dl></section>")
+    if rows.at(stage_index(state,true)) is .Some(b) && b.get("state") is .Some(base) {
+        out.push("<section class='panel setup'><h3>Pretraining recipe</h3><dl>")
+        pair(mut out,"Source",text(base,"id"))
+        pair(mut out,"Geometry","${params(num(b,"params"))} stored · ${params(num(b,"blocks"))} active in blocks")
+        if b.get("schedule") is .Some(plan) && num(plan,"batch")>0.0 {pair(mut out,"Batch","${group(num(plan,"batch"))} individual positions")}
+        if b.get("config") is .Some(cfg) && cfg.is_object() {
+            pair(mut out,"Layers",group(num(cfg,"CH_LAYERS")))
+            pair(mut out,"Width",group(num(cfg,"CH_WIDTH")))
+            pair(mut out,"Experts","${group(num(cfg,"CH_MOE_K"))} of ${group(num(cfg,"CH_EXPERTS"))} per routed layer")
+            if num(cfg,"CH_FP4")==3.0 {pair(mut out,"Precision","NVFP4 projections · BF16 backward")}
+            let pretty=std.json.format_pretty(cfg.encode()) ?? cfg.encode()
+            out.push("</dl><details><summary>Recorded configuration</summary><pre>${esc(pretty)}</pre></details>")
+        } else {out.push("</dl>")}
+        out.push("</section>")
+    }
+    out.push("</div>")
+    page.body.push(out)
+    page.body.push(eval_schedule(state,s))
+}

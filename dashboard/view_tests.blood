@@ -126,13 +126,16 @@ test "post training is separate from the pretraining record and exposes the meas
     assert std.text.contains(p.body,"Supervised fine-tuning") && !std.text.contains(p.body,"Official evaluation")
 }
 
-test "Overview places post-training beside the pretraining card and keeps one butterfly" {
+test "a live release replaces all historical cards, sources and warnings together" {
     let m=Model {}
-    m.json=r#"{"protocol":"fresh-60-v4","now":10,"runs":[{"name":"20301225T000000Z-000011","status":"running","title":"Test run","protocol":"fresh-60-v4","steps":12,"params":30,"saved":[]}],"post":[]}"#
+    m.json=r#"{"protocol":"post-v1","selection":"","screening":{"history":{"segments":50,"matches":4},"release":{"segments":50,"matches":0}},"now":10,"runs":[],"post":[{"name":"abc","state":{"id":"abc","stage":"base","seen":12,"total":200,"step":1,"recipe":"iris16","finished":false},"trace":[]}],"choices":["fresh-60-v4"]}"#
     assert render(mut m)
     assert std.text.contains(m.page.body,"Post-training</h3>")
     assert !std.text.contains(m.page.body,"data-action='Post-training'")
-    assert std.text.contains(m.page.body,"class='horizons'")
+    assert !std.text.contains(m.page.body,"exploratory")
+    assert !std.text.contains(m.page.body,"Pretraining comparisons")
+    assert !std.text.contains(m.page.body,"Validation by checkpoint")
+    assert std.text.contains(m.page.body,"data-option='cohort'")
     assert std.text.split(m.page.body,"class='flight'").len()==2
 }
 

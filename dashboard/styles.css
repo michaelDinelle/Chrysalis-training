@@ -304,14 +304,8 @@ nav button {white-space:nowrap}
 .hero:has(.after) .vitals{padding-top:10px}
 .hero:has(.after) .meter{margin-top:10px}
 .hero:has(.after) .summary h1,.after h1{font-size:clamp(20px,1.7vw,26px);line-height:1.22;letter-spacing:-.032em;margin:10px 0 3px}
-.horizons{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:7px;padding:10px 0 4px;border-top:1px solid var(--line);margin-top:10px}
-.horizons b{display:flex;align-items:center;gap:5px;color:var(--muted);font-weight:460;font-size:11px}
-.horizons i{width:5px;height:5px;border-radius:50%;background:var(--line)}
-.horizons .measured i{background:var(--accent)}
-.horizons code{display:block;margin-top:3px;font-size:12px;color:var(--ink)}
-.after .trace{margin:14px 0 0;width:100%;max-width:100%}
 .after .checkpointlist b{font-size:13px;font-weight:450}
-.after .ledgerline,.horizons+.ledgerline{padding-top:9px;margin-top:7px}
+.after .ledgerline{padding-top:9px;margin-top:7px}
 .fit-grid{grid-template-columns:minmax(0,2fr) minmax(268px,1fr)}
 .fit-grid .savedpoints{display:flex;flex-direction:column;justify-content:center}
 @media(max-width:820px){.fit-grid{grid-template-columns:100%}.after .checkpointlist{gap:14px}}
@@ -361,3 +355,10 @@ nav button {white-space:nowrap}
  .taskrail{grid-template-columns:repeat(4,1fr)}
 }
 @media(max-width:680px){.watch-grid{grid-template-columns:minmax(0,1fr)}.taskrail{grid-template-columns:repeat(2,minmax(0,1fr))}.mixentry{gap:5px}.mixentry b,.mixentry code{font-size:10px}.rewardbins code{font-size:10px}}
+
+.brand .scope{font:500 12px var(--font,system-ui);letter-spacing:0;width:182px;padding:5px 7px;margin-left:5px;line-height:1.35;text-overflow:ellipsis}
+@media(max-width:1340px){header .clock{display:none}.rental{margin-left:auto}}
+@media(max-width:1200px){header .rental span{display:none}}
+@media(min-width:841px) and (max-width:1060px){.brand .scope{width:145px}header .shell{gap:12px}nav{gap:10px;font-size:12px}.rental{font-size:11px}}
+@media(max-width:660px){header .shell{gap:6px 10px}.brand{flex:1;min-width:0}.brand .scope{flex:1;min-width:0;max-width:220px}header .rental{max-width:28vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+@media(max-width:510px){header .rental{display:none}.brand .scope{margin-left:auto;width:0;max-width:64%}header .shell{padding-top:8px}.brand{gap:14px}}

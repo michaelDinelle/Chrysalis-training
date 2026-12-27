@@ -73,10 +73,17 @@ fn current(i:u64,selected:u64) -> str { if i==selected { "now" } else { "" } }
 fn composition_bars(r:std.json.DocNode,data:std.json.DocNode,opt:Options) -> str {
     let .Some(sch)=r.get("schedule") else { return "" }
     let groups=combine(data,opt.source)
-    let end=num(r,"step")
-    let tokens=num(r,"tokens")
+    let release=field(data,"name")=="post-v1"
+    let labels=if release {["First","Main","Decay","No tags"]}else{PHASES}
+    let observed=r.get("state") ?? r
+    let end=num(observed,"step")
+    let tokens=num(observed,if release {"slots"}else{"tokens"})
     let capacity=num(data,"raw")
-    let phase=[0.0f64,num(sch,"bagEnd"),start(r,"decay_meta",end),start(r,"decay",end),end]
+    if !(end>0.0 && capacity>0.0 && num(sch,"batch")>0.0) {return "<p class='empty'>Waiting for the source schedule.</p>"}
+    let phase=[0.0f64,low(num(sch,"bagEnd"),end),start(r,"decay_meta",end),start(r,"decay",end),end]
+    if release && r.get("cuts") is .Some(cuts) && cuts.len()==3 {
+        for i in 0..3u64 {if cuts.at(i) is .Some(v) {phase[i+1u64]=low(end,v.as_f64() ?? end)}}
+    }
     let title=if opt.cumulative { "Expected raw slots" } else { "Share of the batch" }
     let s="<div class='mixgrid'><div class='panel'><div class='heading'><h3>$title</h3><span class='caption'>Through update ${group(end)}</span></div><div class='chartbox'><div class='scale'>"
     for fraction in [1.0f64,0.75,0.5,0.25,0.0] {
@@ -100,14 +107,14 @@ fn composition_bars(r:std.json.DocNode,data:std.json.DocNode,opt:Options) -> str
     s.push("</div><div class='periods'>")
     for i in 0..4u64 {
         let span=(phase[i+1u64]-phase[i])/end
-        if span>0.0 { s.push("<span style='width:${percent(span,3)}' title='${PHASES[i]} at update ${group(phase[i])}'>${PHASES[i]}</span>") }
+        if span>0.0 { s.push("<span style='width:${percent(span,3)}' title='${labels[i]} at update ${group(phase[i])}'>${labels[i]}</span>") }
     }
     s.push("</div><div class='ticks'><span>0</span><span>Updates</span><span>${group(end)}</span></div></div></div><div class='readout'>")
     for g in groups { s.push("<span>${mark(g)}</span>") }
     let first=if opt.source { "<th>Source</th>" } else { "<th>Category</th><th>Sources</th>" }
     s.push("</div></div><div class='panel scroll'><div class='heading'><h3>${text(r,"title")}</h3><span class='caption'>${group(num(sch,"batch"))} positions / update</span></div><table class='mix'><thead><tr>$first")
     let stage=which(phase,end-1.0)
-    for j in 0..3u64 { s.push("<th class='${current(j,stage)}'>${PHASES[j]}</th>") }
+    for j in 0..3u64 { s.push("<th class='${current(j,stage)}'>${labels[j]}</th>") }
     s.push("<th>Est. drawn</th><th>Capacity</th><th>Passes</th></tr></thead><tbody>")
     let totals=draw_counts(sch,phase,end)
     for g in groups {
@@ -124,7 +131,7 @@ fn composition_bars(r:std.json.DocNode,data:std.json.DocNode,opt:Options) -> str
     s.push("<tr><td>Total</td>")
     if !opt.source { s.push("<td>${count(data,"pools")}</td>") }
     s.push("<td>100%</td><td>100%</td><td>100%</td><td>${fmt(tokens,3)}</td><td>${fmt(capacity,3)}</td><td>${fixed(tokens/capacity,2)}</td></tr></tbody></table></div></div>")
-    s.push("<p class='foot'>Shares are source sampling probabilities. Estimated draws use the recorded phase boundaries and bag widths. Passes measure expected draws divided by packed capacity. The last two phases share a mix and consume different files.</p>")
+    s.push("<p class='foot'>Shares are source sampling probabilities. Estimated draws use the phase schedule and positions per update. Passes measure expected draws divided by packed capacity. The last two phases share a mix and consume different files.</p>")
     s
 }
 
@@ -150,11 +157,8 @@ fn composition(mut page:Page,state:std.json.DocNode,runs:std.json.DocNode,sel:Se
         let suffix=if active(r) { " · live" } else { "" }
         s.push(option(field(r,"name"),"${field(r,"title")} · ${dataset(field(r,"protocol"))}$suffix",index==i))
     }
-    s.push("</select><div class='options'><div class='seg'>")
-    s.push(button("category","Category",!opt.source));s.push(button("source","Source",opt.source))
-    s.push("</div><div class='seg'>")
-    s.push(button("mix","Mix",!opt.cumulative));s.push(button("slots_drawn","Slots drawn",opt.cumulative))
-    s.push("</div></div></div>")
+    s.push("</select>")
+    s.push(mix_options(opt))
     let key=if runs.at(index) is .Some(run) { field(run,"protocol") } else { "fresh-60-v4" }
     if key=="standalone" { key="causal-60-v1" }
     let .Some(d)=find(all,"name",key) else { page.body.push(s);return }
@@ -175,4 +179,41 @@ fn composition(mut page:Page,state:std.json.DocNode,runs:std.json.DocNode,sel:Se
     if num(d,"windows")>0.0 { s.push(" The audit checked ${group(num(d,"windows"))} contiguous 64-token windows at every offset against validation. It cannot exclude paraphrases or quantify the effect on BPB.") }
     s.push("</p></details>")
     page.body.push(s)
+}
+
+fn mix_options(opt:Options) -> str {
+    let s=""
+    s.push("<div class='options'><div class='seg'>")
+    s.push(button("category","Category",!opt.source));s.push(button("source","Source",opt.source))
+    s.push("</div><div class='seg'>")
+    s.push(button("mix","Mix",!opt.cumulative));s.push(button("slots_drawn","Slots drawn",opt.cumulative))
+    s.push("</div></div></div>")
+    s
+}
+fn release_data(mut page:Page,state:std.json.DocNode,opt:Options) {
+    let .Some(rows)=state.get("post") else {return}
+    let .Some(p)=rows.at(stage_index(state,false)) else {return}
+    let .Some(s)=p.get("state") else {return}
+    let key=field(s,"stage")
+    page.body.push(question_notice(state,"release"))
+    if key=="sft" || key=="rl" {
+        page.body.push("<div class='section'><h2>Examples seen</h2><span>${stage_name(key)} · ${short_id(field(s,"id"))}</span></div>")
+        let mix=sample_details(s)
+        if mix!="" {page.body.push("<section class='panel'>$mix</section>")}
+        else {page.body.push("<p class='empty'>No measured source counts yet.</p>")}
+    } else if key=="base" {
+        page.body.push("<div class='section'><h2>Release data</h2><span>Individual tokens · ${short_id(field(s,"id"))}</span>${mix_options(opt)}")
+        if state.get("datasets") is .Some(ds) && find(ds,"name","post-v1") is .Some(data) {
+            page.body.push(composition_bars(p,data,opt))
+        }
+    } else {
+        page.body.push(eval_schedule(state,s))
+    }
+    if state.get("screening") is .Some(checks) && checks.get("release") is .Some(audit) && num(audit,"segments")>0.0 {
+        page.body.push("<details class='panel checks'><summary>Screened pretraining corpus</summary><div class='metrics'>")
+        page.body.push(vital("Eligible targets",fmt(num(audit,"targets"),3)))
+        page.body.push(vital("Segments checked",group(num(audit,"segments"))))
+        page.body.push(vital("Flagged segments",group(num(audit,"matches"))))
+        page.body.push("</div><p class='foot'>Checks cover public question text and short prompts with an answer choice. Paraphrases may remain.</p></details>")
+    }
 }

@@ -164,6 +164,7 @@ struct StagePoint {
 }
 @derive(std.Json)
 struct PostView {
+    config:std.json.Value = .Null,schedule:Schedule=Schedule {},cuts:Vec<u64> = []
     params:u64=0,blocks:f64=0.0,trace:Vec<StagePoint> = [],state:TuneState,
     scores:Vec<Result> = [],rate:f64=0.0,deletionKey:str="",name:str,title:str,
     checks:Vec<Probe> = [],wiki:Language=Language {},frozen:Vec<str> = []
@@ -228,7 +229,7 @@ fn task_plan() -> Vec<TaskPlan> {
     }
     tasks
 }
-fn post_view(root:str,b:Book) -> Vec<PostView> needs {std.sys.Fs} {
+fn post_view(root:str,b:Book,view:str) -> Vec<PostView> needs {std.sys.Fs} {
     let list:Vec<PostView> = []
     let live=live_post(root)
     if live!="" && tune_index(b,live)==NONE {
@@ -247,18 +248,25 @@ fn post_view(root:str,b:Book) -> Vec<PostView> needs {std.sys.Fs} {
     }
     for i in 0..list.len() {
         let s=list[i].state.clone()
+        let selected=if view==RELEASE {i==0}else{view==s.id}
+        if view=="history" || (!selected && s.stage!="base") {continue}
         let live_run=!s.finished
         if s.stage=="bench" {
             for k in 0..8u64 {list[i].reference.push(published_number(k))}
         }
         if !fitted(s.stage) {continue}
         if s.stage=="base" && s.step>0 && s.recipe=="iris16" {
+            list[i].title="Chrysalis 1"
             list[i].params=RELEASE_PARAMS
+            list[i].schedule=Schedule {batch:s.slots/s.step,bag:1,steps:RELEASE_STEPS,bagEnd:RELEASE_CUTS[0]}
+            for cutoff in RELEASE_CUTS {list[i].cuts.push(cutoff)}
             let recipe=optional_text("$root/runs/${s.id}/source/recipe.env")
             let v=object(recipe_map(recipe))
+            list[i].config=v.root().to_value()
             if block_use(v.root(),RELEASE_PARAMS.to_f64(),Inspect {}) is .Some(block) {list[i].blocks=block.base+block.extra}
             list[i].backup=recovery_step(root,s.id)
         } else {list[i].start=reference_point(b,s.parent)}
+        if !selected {continue}
         // Stage endpoints are canonical. Logs only supply the observed path
         // and in-flight measurements for a single lock owner.
         let old=TuneState {id:s.id.clone(),parent:s.parent.clone(),stage:s.stage.clone(),recipe:s.recipe.clone(),started:s.started}

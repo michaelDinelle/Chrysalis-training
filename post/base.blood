@@ -4,8 +4,9 @@ namespace lab
 // displace a one-hour record. All four source pools use individual tokens.
 const RELEASE_STEPS:u64=76293
 const RELEASE_PARAMS:u64=72441224
+const RELEASE_CUTS:[u64;3]=[39800u64,64800,73160]
 fn release_phase(step:u64) -> i32 {
-    if step<39800 {0}else if step<64800 {1}else if step<73160 {2}else{3}
+    if step<RELEASE_CUTS[0] {0}else if step<RELEASE_CUTS[1] {1}else if step<RELEASE_CUTS[2] {2}else{3}
 }
 fn release_multiplier(step:u64) -> f64 {
     if step<1000 {return (step+1u64).to_f64()/1000.0}

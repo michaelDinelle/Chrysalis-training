@@ -12,12 +12,14 @@ fn hardware(mut page:Page,state:std.json.DocNode,runs:std.json.DocNode,sel:Selec
     let source=if quoted { "${text(q,"provider")} · captured <time data-full='${num(q,"captured")}'></time>" }
         else if ok(price) { "Manual hourly rate" } else { "No quote available" }
     let hours=NULL
-    if quoted && runs.at(sel.live) is .Some(r) {
+    if quoted && field(state,"protocol")=="post-v1" && state.get("post") is .Some(rows) && rows.at(stage_index(state,false)) is .Some(p) && p.get("state") is .Some(s) {
+        if num(p,"rate")==num(q,"hourly") && num(s,"started")>=num(q,"since") { hours=num(s,"elapsed")/3600.0 }
+    } else if quoted && runs.at(sel.live) is .Some(r) {
         let since=if ok(num(q,"since")) { num(q,"since") } else { num(q,"captured") }
         if num(r,"rate")==num(q,"hourly") && num(r,"started")>=since { hours=num(r,"gpuHours") }
     }
     let s="<div class='section'><h2>Rental &amp; pricing</h2><span>$source</span></div><div class='grid'><div class='panel scroll'><table class='rates'><thead><tr><th>Rental</th><th>USD / hour</th>"
-    if ok(hours) { s.push("<th>Current run · est. USD</th>") }
+    if ok(hours) { s.push("<th>Selected run · est. USD</th>") }
     s.push("</tr></thead><tbody>")
     let disk=if num(q,"disk")>0.0 { "Storage · ${group(num(q,"disk"))} GiB" } else { "Storage" }
     for (label,rate) in [("Compute",num(q,"compute")),(disk,num(q,"storage")),("Total",price)] {

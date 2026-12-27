@@ -1,8 +1,8 @@
 namespace board
 
 fn header(state: std.json.DocNode, runs: std.json.DocNode, sel: Selection,opt: Options) -> str {
-    let area=if opt.tab=="Playground" {"playground"}else{"training"}
-    let s="<header><div class='shell'><div class='brand'>Chrysalis <span>$area</span></div><nav>"
+    let area=if opt.tab=="Playground" {"<span>playground</span>"}else{experiment_picker(state)}
+    let s="<header><div class='shell'><div class='brand'>Chrysalis $area</div><nav>"
     for tab in ["Overview","Playground","Data","Hardware","Setup"] { s.push(button(tab,tab,tab==opt.tab)) }
     let gpu=std.text.replace(std.text.replace(field(state,"gpu"),"NVIDIA ",""),"GeForce ","")
     let device=if gpu=="" || gpu=="?" { "GPU" } else { esc(gpu) }
@@ -31,7 +31,7 @@ fn trash(r: std.json.DocNode, champion: bool) -> str {
     "<button class='trash' aria-label='Delete $desc' data-delete='$id' data-version='$key' data-confirm='$msg'><svg width='16' height='16' viewBox='0 0 24 24' stroke='currentColor' stroke-width='1.6' fill='none' stroke-linecap='round' stroke-linejoin='round'><path d='M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7'/></svg></button>"
 }
 fn vital(label: str,value: str) -> str { "<div><small>$label</small><strong>$value</strong></div>" }
-fn monitor(r: std.json.DocNode,verified: bool,c: Clock,online: bool,post:str) -> str {
+fn monitor(r: std.json.DocNode,verified: bool,c: Clock,online: bool) -> str {
     let v=reading(c,0.0,online)
     let id=text(r,"name")
     let brief=field(r,"protocol")=="standalone"
@@ -74,11 +74,7 @@ fn monitor(r: std.json.DocNode,verified: bool,c: Clock,online: bool,post:str) ->
     }
     let saved=count(r,"saved")
     let legend=if c.live { "$saved / $n saved" } else { "Measured BPB" }
-    if post!="" {
-        s.push("<div class='horizons' aria-label='Pretraining checkpoints · $legend'>")
-    } else {
-        s.push("</section><div class='flight' aria-hidden='true'></div><section class='panel savedpoints'><div class='heading'><h3>Checkpoints</h3><span class='caption push'>$legend</span></div><div class='checkpointlist'>")
-    }
+    s.push("</section><div class='flight' aria-hidden='true'></div><section class='panel savedpoints'><div class='heading'><h3>Checkpoints</h3><span class='caption push'>$legend</span></div><div class='checkpointlist'>")
     for i in 0..n {
         let h=BUDGETS[i]
         let avail=saved_at(r,h)
@@ -86,19 +82,15 @@ fn monitor(r: std.json.DocNode,verified: bool,c: Clock,online: bool,post:str) ->
         let step=""
         if at(r,h) is .Some(e) { step="${group(e.step)} updates"; text=fmt(e.score,6) }
         let cl=if avail || step!="" { "measured" } else { "" }
-        if post!="" {
-            let shown=if step!="" {fmt(score_at(r,h),4)}else if text=="Scheduled" {"Later"}else if text=="Unavailable" {"—"}else{text.clone()}
-            s.push("<div class='$cl' title='${h/60} min · $text $step'><b><i></i>${h/60} min</b><code>$shown</code></div>")
-        } else {s.push("<div class='$cl'><i></i><b>${h/60} min</b><span>$step</span><code>$text</code></div>")}
+        s.push("<div class='$cl'><i></i><b>${h/60} min</b><span>$step</span><code>$text</code></div>")
     }
     let note=if c.live { v.status.clone() } else { "BPB at each saved checkpoint · lower is better" }
     let slots=num(r,"tokens")
     let total=if slots>0.0 { fmt(slots,3) } else { "—" }
     let price=if ok(c.rate) && c.rate>0.0 { "USD ${fixed(c.rate,6)}/h · elapsed rental time only" } else { "No rate recorded" }
     s.push("</div>")
-    if post=="" {s.push("<div class='caption'>$note</div>")}
+    s.push("<div class='caption'>$note</div>")
     s.push("<div class='ledgerline' title='$note'><span title='${group(slots)}'>$total raw slots</span><span title='$price'>${v.price}</span></div></section>")
-    if post!="" {s.push("<div class='flight' aria-hidden='true'></div>$post")}
     s.push("</section>")
     s
 }

@@ -17,7 +17,7 @@ fn active_stage(state:std.json.DocNode) -> str {
 }
 fn short_id(x:str) -> str {if x.len()>6 {esc(x[x.len()-6u64..x.len()].clone())}else{"—"}}
 fn percentage(h:f64,n:f64) -> str {if n>0.0 && ok(h) { "${fixed(100.0*h/n,2)}%" }else{"—"}}
-fn stage_panel(p:std.json.DocNode,s:std.json.DocNode,pick:str) -> str {
+fn stage_panel(p:std.json.DocNode,s:std.json.DocNode) -> str {
     let key=field(s,"stage")
     let id=field(s,"id")
     let done=flag(s,"finished")
@@ -34,7 +34,8 @@ fn stage_panel(p:std.json.DocNode,s:std.json.DocNode,pick:str) -> str {
     let amount=if key=="base" && goal>0.0 {"${short(actual,4)} / ${short(goal,3)}"}else if goal>0.0 { "${group(actual)} / ${group(goal)}" } else {"Loading"}
     let pct=if goal>0.0 {fixed(clip(100.0*actual/goal,0.0,100.0),1)}else{"0"}
     let heading=if key=="base" {"Chrysalis 1"}else{"Post-training"}
-    let result="<section class='panel savedpoints after'><div class='heading'><h3>$heading</h3><span class='signal push'><i class='dot'></i>$state</span>${trash(p,false)}</div>"
+    let side=if key=="base" {"summary"}else{"savedpoints"}
+    let result="<section class='panel $side after'><div class='heading'><h3>$heading</h3><span class='signal push'><i class='dot'></i>$state</span>${trash(p,false)}</div>"
     let note=if key=="base" && num(p,"blocks")>0.0 {"${params(num(p,"params"))} stored · ${params(num(p,"blocks"))} active in blocks"}else if key=="base" {"${text(s,"recipe")} · single tokens"}else{"Chrysalis 1 · parent ${short_id(field(s,"parent"))}"}
     result.push("<h1>$title</h1><div class='runid' title='${esc(id)}'>$note · ${short_id(id)}</div>")
     result.push("<div class='meter'><b>$amount</b><span>$label</span></div><div class='track'><i style='width:$pct%'></i></div><div class='vitals'>")
@@ -46,7 +47,8 @@ fn stage_panel(p:std.json.DocNode,s:std.json.DocNode,pick:str) -> str {
         result.push(vital("Generated",group(num(s,"targets"))))
         result.push(vital("Checks",if done {"8 / 8"}else if seen==total && total>0.0 && goal==actual {"Choices"}else{"Math"}))
     }
-    result.push("</div>$pick</section>")
+    let price=if num(p,"rate")>0.0 {money(num(p,"rate")*elapsed/3600.0)}else{"—"}
+    result.push("</div><div class='ledgerline'><span>${text(s,"recipe")}</span><span>Est. $price USD</span></div></section>")
     result
 }
 fn stage_detail(name:str,value:str) -> str {
@@ -108,34 +110,74 @@ fn stage_scores(mut page:Page,list:std.json.DocNode,exam:bool,p:std.json.DocNode
     }
     page.body.push("</div>")
 }
-fn post_card(state:std.json.DocNode,opt:Options) -> str {
+// One request identifies the active stage or a saved comparison on every page.
+fn experiment_picker(state:std.json.DocNode) -> str {
+    let chosen=field(state,"selection")
+    let v="<select class='scope' data-option='cohort' aria-label='Experiment or saved comparison'>"
+    let release=field(state,"protocol")=="post-v1"
+    let current=if release {"Chrysalis 1"}else{dataset(field(state,"protocol"))}
+    v.push(option("","Follow · $current",chosen==""))
     if state.get("post") is .Some(rows) && rows.len()>0 {
-        let selected=find(rows,"name",opt.post_id)
-        let .Some(p)=(if selected.is_some() {selected}else{rows.at(0)}) else {return ""}
-        let .Some(s)=p.get("state") else {return ""}
-        let picker="<select class='trace' aria-label='Post-training stage' data-option='post'>"
-        picker.push(option("","Follow latest stage",!selected.is_some()))
+        v.push("<optgroup label='Chrysalis 1'>")
         let it=rows.elems()
-        while it.next(rows) is .Some(x) {
-            let .Some(y)=x.get("state") else {continue}
-            let id=field(y,"id")
-            let label="${stage_name(field(y,"stage"))} · ${field(y,"recipe")} · ${short_id(id)}"
-            picker.push(option(id,label,id==opt.post_id))
+        while it.next(rows) is .Some(entry) {
+            let .Some(s)=entry.get("state") else {continue}
+            let id=field(s,"id")
+            let live=if flag(s,"finished") {""}else{" · Live"}
+            v.push(option(id,"${stage_name(field(s,"stage"))} · ${field(s,"recipe")} · ${short_id(id)}$live",chosen==id))
         }
-        picker.push("</select>")
-        return stage_panel(p,s,picker)
+        v.push("</optgroup>")
     }
-    let s="<section class='panel savedpoints after'><div class='heading'><h3>Post-training</h3><span class='caption push'>Not started</span></div><div class='checkpointlist'>"
-    for name in ["Supervised fine-tuning","Development evaluation","Reinforcement learning","Frozen comparison"] {
-        s.push("<div><i></i><b>$name</b><code>—</code></div>")
+    if state.get("choices") is .Some(values) && values.len()>0 {
+        v.push("<optgroup label='Saved comparisons'>")
+        let it=values.elems()
+        while it.next(values) is .Some(choice) {
+            let k=choice.as_str() ?? ""
+            v.push(option(k,dataset(k),chosen==k))
+        }
+        v.push("</optgroup>")
     }
-    s.push("</div><div class='ledgerline'><span>Chrysalis 1</span><span>Awaiting weights</span></div></section>")
-    s
+    if release && chosen!="" && stage_index(state,false)==NONE {v.push(option(chosen,"Stage unavailable",true))}
+    v.push("</select>")
+    v
+}
+fn stage_index(state:std.json.DocNode,base:bool) -> u64 {
+    let .Some(rows)=state.get("post") else {return NONE}
+    let id=field(state,"selection")
+    // Each parent must precede its child in the ledger. The wire list is newest first.
+    for i in 0..rows.len() {
+        let .Some(p)=rows.at(i) else {continue}
+        let .Some(s)=p.get("state") else {continue}
+        if id!="" && field(s,"id")!=id {continue}
+        if !base || field(s,"stage")=="base" {return i}
+        id=field(s,"parent")
+        if id=="" {break}
+    }
+    NONE
+}
+fn release_hero(state:std.json.DocNode) -> str {
+    let .Some(rows)=state.get("post") else {return ""}
+    let .Some(p)=rows.at(stage_index(state,false)) else {return "<p class='context'>Selected stage unavailable. Select Follow to see current work.</p>"}
+    let .Some(s)=p.get("state") else {return ""}
+    let v="<section class='hero' aria-label='Chrysalis 1'>"
+    if rows.at(stage_index(state,true)) is .Some(base) && base.get("state") is .Some(root) {
+        v.push(stage_panel(base,root))
+    } else {v.push("<section class='panel'><h3>Base checkpoint unavailable</h3></section>")}
+    v.push("<div class='flight' aria-hidden='true'></div>")
+    if field(s,"stage")=="base" {
+        let next=if flag(s,"finished") {"Base complete"}else{"Awaiting base weights"}
+        v.push("<section class='panel savedpoints after'><div class='heading'><h3>Post-training</h3><span class='caption push'>Release plan</span></div><div class='checkpointlist'>")
+        for name in ["Development evaluation","Supervised fine-tuning","Reinforcement learning","Frozen comparison"] {
+            v.push("<div><i></i><b>$name</b><code>—</code></div>")
+        }
+        v.push("</div><div class='ledgerline'><span>$next</span><span>8 tasks</span></div></section>")
+    } else {v.push(stage_panel(p,s))}
+    v.push("</section>")
+    v
 }
 fn post_page(mut page:Page,state:std.json.DocNode,opt:Options) {
     let .Some(rows)=state.get("post") else {return}
-    let selected=find(rows,"name",opt.post_id)
-    let .Some(p)=(if selected.is_some() {selected}else{rows.at(0)}) else {return}
+    let .Some(p)=rows.at(stage_index(state,false)) else {return}
     let .Some(s)=p.get("state") else {return}
     let key=field(s,"stage")
     page.body.push(question_notice(state,"release"))

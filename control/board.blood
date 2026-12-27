@@ -5,14 +5,14 @@ struct History { experiment:u64,bpb:f64 }
 @derive(std.Json)
 struct Screening { history:Option<QuestionReport> = .None,release:Option<QuestionReport> = .None }
 fn screening(root:str,cohort:str) -> Screening needs {std.sys.Fs} {
-    let history:Option<QuestionReport> = try {.Some(question_report(root,cohort)?)} catch {_=>.None}
+    let history:Option<QuestionReport> = if cohort==RELEASE {.None}else{ try {.Some(question_report(root,cohort)?)} catch {_=>.None} }
     let release:Option<QuestionReport> = try {.Some(question_report(root,RELEASE)?)} catch {_=>.None}
     Screening {history:move history,release:move release}
 }
 @derive(std.Json)
 struct Board {
     screening:Screening=Screening {}
-    protocol:str, choices:Vec<str> = [], verifying:bool=false
+    protocol:str, selection:str="", choices:Vec<str> = [], verifying:bool=false
     champion:Option<str> = .None, records:std.json.Value, history:Vec<History> = []
     datasets:Vec<Dataset> = [], now:f64, gpu:str, price:f64, rental:Option<Quote>
     post:Vec<PostView> = [], taskPlan:Vec<TaskPlan> = []
@@ -27,6 +27,7 @@ fn options(book:Book) -> Vec<str> {
     output
 }
 fn selected_protocol(choices:Vec<str>,key:str,book:Book) -> str {
+    if key==RELEASE || run_id(key) {return RELEASE.clone()}
     if key==LEGACY || !book.matched { return LEGACY.clone() }
     if key==FRESH || key==OLD { return key.clone() }
     if choices.contains(FRESH) { return FRESH.clone() }
@@ -64,7 +65,23 @@ fn project(root:str,book:Book,key:str,live:str,t:f64,override:str) -> Board need
     let rate=price(q,override)?
     let gpu=if q is .Some(qt) { qt.gpu.clone() } else { "?" }
     let out=Board {protocol:proto.clone(),choices:move choices,now:t,gpu:move gpu,price:rate,rental:move q,records:std.json.object().finish()}
-    out.post=post_view(root,book);out.taskPlan=task_plan()
+    out.post=post_view(root,book,if proto==RELEASE {key}else{"history"})
+    if proto==RELEASE {
+        out.taskPlan=task_plan()
+        // The release masks source rows in place on a separate copy.
+        // Read the actual copy's dimensions, never a historical score or audit.
+        let ds=Dataset {name:RELEASE.clone(),pools:try {loader(optional_text("$root/native/data.cu"))?} catch {_=>[]}}
+        for i in 0..ds.pools.len() {
+            for j in 0..4u64 {
+                let bytes=regular_len("$root/.cache/post/corpus/${ds.pools[i].key}/${PHASE[j]}.bin")
+                ds.pools[i].rows[j]=bytes/4098u64*2048u64
+                ds.raw+=ds.pools[i].rows[j]
+            }
+        }
+        out.datasets.push(move ds)
+        readings(mut out,root)
+        return out
+    }
     let ns:Vec<Notice> = []
     if run_id(live) && index_of(book,live)==NONE && original_index(book,live)==NONE && folder("$root/runs/$live") {
         out.runs.push(make_run(root,live,[],book,rate,t,false,mut ns))
@@ -136,14 +153,17 @@ fn state_reply(root:str,req:http.Request) -> http.Response needs {std.sys.Fs,std
     let query=std.bytes.to_str(req.query()) ?? ""
     let key=std.text.strip_prefix(query,"cohort=") ?? ""
     let b=ledger(root)?
-    let protocol=selected_protocol(options(b),key,b)
     let live=live_id(root)
+    let view=if key=="" && live=="" && (live_post(root)!="" || !b.post.is_empty()) {RELEASE.clone()}else{key.clone()}
+    let protocol=selected_protocol(options(b),view,b)
     let checks=screening(root,protocol)
     let tag=state_tag(root,protocol,live,b,checks)
-    if (req.header("if-none-match") ?? "")==tag {
-        return http.Response.bytes(304,[]).with_header("ETag",tag).with_header("Cache-Control","no-store").with_header("Vary","Accept-Encoding")
+    let response_tag=if key=="" {tag.clone()}else{ "W/\"${std.hash.xxh64("$tag-$key",0)}\"" }
+    if (req.header("if-none-match") ?? "")==response_tag {
+        return http.Response.bytes(304,[]).with_header("ETag",response_tag).with_header("Cache-Control","no-store").with_header("Vary","Accept-Encoding")
     }
-    let board=project(root,b,protocol,live,now(),std.sys.Env.var("HOURLY_USD") ?? "")?
+    let board=project(root,b,view,live,now(),std.sys.Env.var("HOURLY_USD") ?? "")?
+    board.selection=key.clone()
     board.screening=move checks
     if std.sys.Env.var("CH_DEVICE") is .Some(device) { if device!="" { board.gpu=device.clone() } }
     let body=json(board)
@@ -151,5 +171,5 @@ fn state_reply(root:str,req:http.Request) -> http.Response needs {std.sys.Fs,std
     let reply=if compressed {
         http.Response.bytes(200,std.compress.gzip.compress_level(body,1)).with_header("Content-Encoding","gzip")
     } else { http.Response.text(200,move body) }
-    reply.with_header("Cache-Control","no-store").with_header("Vary","Accept-Encoding").with_header("ETag",tag).with_content_type("application/json")
+    reply.with_header("Cache-Control","no-store").with_header("Vary","Accept-Encoding").with_header("ETag",response_tag).with_content_type("application/json")
 }

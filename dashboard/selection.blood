@@ -12,7 +12,7 @@ struct Selection {
 struct Options {
     axis: str = "min", smooth: f64 = 0.6, log: bool = false, trace: str = ""
     tab: str = "Overview", theme: str = "dark"
-    source: bool = false, cumulative: bool = false, selected_run: str = "", post_id: str = "", stage_axis:str="min", stage_log:bool=false, expand_rl:bool=false
+    source: bool = false, cumulative: bool = false, selected_run: str = "", stage_axis:str="min", stage_log:bool=false, expand_rl:bool=false
     online: bool = true
 }
 struct Clock {
