@@ -83,7 +83,7 @@ We split original math questions into supervised, reward and development sets be
 
 [Supervised fine-tuning](post/train.blood) scores only responses and end markers. Packed documents have independent causal boundaries. [Reinforcement learning](post/rollout.blood) samples eight responses per training question. Each response receives its verified reward minus the mean reward of its seven peers. Groups with equal rewards supply no policy gradient.
 
-The [pinned preparation script](post/fetch.sh) uses GSM8K and MATH training solutions, MetaMathQA variants, Orca Math, SmolTalk, SQuAD, ARC and CommonsenseQA. The supervised material includes synthetic solutions. The optional practice recipe adds filtered [OpenMathInstruct-2](https://huggingface.co/datasets/nvidia/OpenMathInstruct-2) by Toshniwal et al. and [QASC](https://huggingface.co/datasets/allenai/qasc) by Khot et al., both under CC BY 4.0. We select compact worked solutions whose final answer agrees with the supplied answer and turn QASC training examples into short questions. This checks the answer without guaranteeing every reasoning step.
+The [pinned preparation script](post/fetch.sh) uses GSM8K and MATH training solutions, MetaMathQA variants, Orca Math, SmolTalk, SQuAD, ARC and CommonsenseQA. The supervised material includes synthetic solutions. The optional practice recipe adds filtered [OpenMathInstruct-2](https://huggingface.co/datasets/nvidia/OpenMathInstruct-2) by Toshniwal et al. and [QASC](https://huggingface.co/datasets/allenai/qasc) by Khot et al., both under CC BY 4.0. We select compact worked solutions whose final answer agrees with the supplied answer and turn QASC training examples into short questions. This checks the answer without guaranteeing every reasoning step. Practice uses the first shard of `train_1M`. Transfer draws additional questions from the other two shards, removing duplicates across all three. It mixes them with a pass over the source solutions, conversation and QA examples, and science questions.
 
 Each supervised and reinforcement stage pauses for read-only development checks at the first complete batch crossing 25%, 50%, 75% and 100% of the examples. The diagnostic set contains 224 GSM8K and 181 MATH training questions reserved before augmentation, plus 4,941 multiple-choice items. Development uses greedy decoding. [WikiText-103](https://huggingface.co/datasets/Salesforce/wikitext) measures next-token accuracy and loss over a [131,072-position budget](https://github.com/CyberTofue/Superintelligence-1/blob/078be52ccd99e4c573dd8d702293bd53bb841727/data.py#L467-L487) with boundary masking. Token losses depend on tokenization.
 
@@ -91,7 +91,7 @@ Each supervised and reinforcement stage pauses for read-only development checks 
 
 ## One-hour experiments
 
-Which architecture learns the most in one hour on a single RTX 5090? Each run starts from scratch with seed 0. **Lower held-out bits per byte wins.** The release above has its own token budget and stays out of this series.
+Which architecture learns the most in one hour on a single RTX 5090? Each run starts from scratch with seed 0. **Lower held-out bits per byte wins.** The release uses screened inputs and stays out of this ranking.
 
 ![Validation BPB and five diagnostics at four measured training horizons](progress.svg)
 
@@ -149,6 +149,7 @@ Run each step explicitly in an interactive terminal. Pass the emitted run ID to 
 | Supervised fine-tuning | `bash post/run.sh sft BASE_ID broad` |
 | Concise reasoning pass | `bash post/run.sh sft SFT_ID concise` |
 | Additional practice | `bash post/run.sh sft SFT_ID practice` |
+| Additional supervised problems | `bash post/run.sh sft SFT_ID transfer` |
 | Held-out development check | `bash post/run.sh dev MODEL_ID greedy` |
 | Verifiable reinforcement learning | `bash post/run.sh rl SFT_ID loo8` |
 | Prepare the fixed external reference on CPU | `bash post/peer.sh` |

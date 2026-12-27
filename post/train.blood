@@ -49,13 +49,15 @@ fn training_data(dir:str,variant:str) -> Collection needs {std.sys.Fs} fails {Pr
         "broad"=>[2u64,1u64,1u64,1u64]
         "concise"=>[4u64,1u64,1u64,0u64]
         "practice"=>[4u64,1u64,1u64,0u64]
+        "transfer"=>[1u64,0u64,1u64,0u64]
         _=>fail .Invalid {msg:"Unknown SFT mixture"}
     }
     let names=["source","variants","conversation","explain"]
     for i in 0..4u64 {read_pack(mut d,"$dir/${names[i]}.pack",i,counts[i])?}
-    if variant=="practice" {
-        read_pack(mut d,"$dir/steps.pack",1,1)?
-        read_pack(mut d,"$dir/science.pack",2,2)?
+    if variant=="practice" || variant=="transfer" {
+        let pool=if variant=="practice" {"steps"}else{"transfer"}
+        read_pack(mut d,"$dir/$pool.pack",1,1)?
+        read_pack(mut d,"$dir/science.pack",2,if variant=="practice" {2u64}else{1u64})?
     }
     check(!d.order.is_empty(),"Empty post-training mix")?
     let seed=std.hash.mix64(d.words.len())
@@ -109,7 +111,7 @@ fn supervised(root:str,dir:str,out:str,mut st:TuneState,mode:u64) needs {Post,st
     let panels=live_panels(t,dir,validation.view_of())?
     let next=1u64
     st.total=d.order.len()
-    let peak=if st.recipe=="broad" {0.00018}else if st.recipe=="practice" {0.000055}else{0.00010}
+    let peak=if st.recipe=="broad" {0.00018}else if st.recipe=="practice" {0.000055}else if st.recipe=="transfer" {0.000025}else{0.00010}
     tune_log(out,mut st)?
     while st.seen<st.total {
         let b=TuneBatch {}

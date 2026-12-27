@@ -85,20 +85,23 @@ select part,kind,count(*) from gold group by part,kind order by part,kind;
 select kind,count(*) from augmented group by kind;
 select kind,count(*) from short group by kind;
 
--- Extra practice uses a single pinned training shard. Admit original problems
--- only from our supervised partition. A generated problem must have a new key.
-copy (
-    select 'derivation' kind, problem q, strip(generated_solution) a, strip(expected_answer) gold
-    from 'raw/openmath.parquet'
+-- Preserve the original practice shard and assign only previously unseen
+-- questions to the second supervised pass. Use the same partition and checks.
+create temp table worked as
+    select filename='raw/openmath.parquet' as initial_shard, 'derivation' kind, problem q, strip(generated_solution) a, strip(expected_answer) gold
+    from read_parquet(['raw/openmath.parquet','raw/openmath-1.parquet','raw/openmath-2.parquet'],filename=true)
     where len(strip(expected_answer)) between 1 and 128 and len(generated_solution) between 100 and 1024
       and not contains(generated_solution,'###') and not contains(generated_solution,repeat(chr(96),3))
       and key_of(problem) not in (select k from blocked)
       and key_of(problem) not in (select key_of(q) from augmented)
       and ((problem_source in ('gsm8k','math') and key_of(problem) in (select k from gold where part='sft'))
         or (problem_source in ('augmented_gsm8k','augmented_math') and key_of(problem) not in (select k from gold)))
-    qualify row_number() over(partition by key_of(problem) order by len(generated_solution),generated_solution,problem,expected_answer)=1
-    order by q,a
-) to 'steps.jsonl' (format json);
+    qualify row_number() over(partition by key_of(problem) order by initial_shard desc,len(generated_solution),generated_solution,problem,expected_answer)=1;
+copy (select kind,q,a,gold from worked where initial_shard order by q,a) to 'steps.jsonl' (format json);
+copy (select kind,q,a,gold from worked where not initial_shard
+      and key_of(q) not in (select k from gold union select key_of(q) from 'explain.jsonl'
+                           union select key_of(q) from 'conversation.jsonl')
+      order by q,a) to 'transfer.jsonl' (format json);
 copy (
     select 'context' kind, if(hash(id)%2=0,strip(fact1)||' '||strip(fact2)||chr(10),'')||qa(question) q,
            choices.text[list_position(choices.label,answerKey)] a, '' gold
