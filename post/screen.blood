@@ -176,18 +176,15 @@ fn screen_pool(root:str,key:str,action:str) needs {std.sys.Fs,std.sys.Process,st
     check(approved,"Unknown source")?
     let history=action=="inspect-original" || action=="inspect-fresh"
     let inspect=action=="inspect-screen"
-    let readonly=history || inspect
-    let refine=action=="refine-screen"
-    check(readonly || refine || action=="screen","Unknown input action")?
+    let readonly=action!="screen"
+    check(history || inspect || !readonly,"Unknown input action")?
     let src=if action=="inspect-original" {"$root/data/train/$key"}else{"$root/data/v4/$key"}
     let cache="$root/.cache/post"
-    let dst="$cache/corpus/$key"
+    let dst="$cache/omissions/$key"
     let tmp="$dst.building"
-    let existing=readonly || refine
-    let base=if history {src.clone()}else if existing {dst.clone()}else{tmp.clone()}
-    if !readonly {check(live_post(root)=="" && live_id(root)=="","Cannot change an active corpus")?}
-    if existing { directory(base)? } else {
-        directory("$cache/corpus")?
+    if !readonly {
+        check(live_post(root)=="" && live_id(root)=="","Cannot change an active corpus")?
+        directory("$cache/omissions")?
         check(!has(dst) && !has(tmp),"Output already exists")?
         std.sys.Fs.create_dir_mode(tmp,448u32)?
     }
@@ -197,12 +194,15 @@ fn screen_pool(root:str,key:str,action:str) needs {std.sys.Fs,std.sys.Process,st
     for phase in PHASE {
         let path="$src/$phase.bin"
         if !has(path) {continue}
-        let file="$base/$phase.bin"
-        if !existing {let _=command("cp",["--reflink=auto","--",path.clone(),file.clone()],"")?}
         let input=plain_file(path)?
-        let result=plain_file(file)?
-        if !history {check(input.len==result.len && result.nlink==1 && (input.dev!=result.dev || input.inode!=result.inode),"Unsafe release file")?}
-        let fd=std.sys.Fs.open(file,if readonly {.ReadNonBlockNoFollow}else{.ReadWriteCreateNoFollow})?
+        let file="$dst/$phase.bin"
+        let ranges:Vec<u8> = if inspect {std.sys.Fs.read(file)?}else{[]}
+        let fields=ranges.view_of()
+        let cursor=8u64
+        if inspect {check(fields.len()>=8 && fields.len()%16u64==8 && std.bytes.load_u64_le(fields,0)==input.len,"Invalid exclusion table")?}
+        let omit=std.bytes.Bytes.new()
+        omit.push_u64_le(input.len)
+        let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
         defer {std.sys.Fs.close(move fd) ?? ()}
         let span=row_span(phase)
         let bytes=std.bytes.Bytes.with_capacity(2u64*span*128u64)
@@ -220,14 +220,21 @@ fn screen_pool(root:str,key:str,action:str) needs {std.sys.Fs,std.sys.Process,st
                     let end=start+1u64
                     while end<stop && ids[end]!=0 {end+=1}
                     count+=1
-                    if prompt_overlap(t,idx,ids.slice(start,end)) {
-                        check(!inspect,"Prompt match in release copy $file")?
-                        if !readonly {
-                            let n=(end-start-1u64)*2u64
-                            let pad=std.bytes.Bytes.with_capacity(n)
-                            for _ in start+1u64..end {pad.push_u16_le(2)}
-                            check(std.sys.Fs.write_at(fd,at+2u64*(start+1u64),pad.view_of())?==n,"Short exclusion write")?
+                    let remove=prompt_overlap(t,idx,ids.slice(start,end))
+                    let first=at/2u64+start+1u64
+                    let stopword=at/2u64+end
+                    if inspect {
+                        let omitted=cursor<fields.len() && std.bytes.load_u64_le(fields,cursor)==first
+                        check(omitted==remove,"Screen does not match the source span in $file")?
+                        if omitted {
+                            check(std.bytes.load_u64_le(fields,cursor+8u64)==stopword,"Incorrect screening boundary")?
+                            cursor+=16
+                            for j in start+1u64..end {ids[j]=2}
+                            check(!prompt_overlap(t,idx,ids.slice(start,end)),"Masked input failed screen")?
                         }
+                    }
+                    if remove && !inspect {
+                        if !readonly {omit.push_u64_le(first);omit.push_u64_le(stopword)}
                         dropped+=1
                     } else {
                         let tag=false
@@ -243,10 +250,11 @@ fn screen_pool(root:str,key:str,action:str) needs {std.sys.Fs,std.sys.Process,st
             }
             at+=size
         }
-        if !readonly {std.sys.Fs.sync(fd,.Stable)?}
+        if inspect {check(cursor==fields.len(),"Unused exclusion spans in $file")?}
+        if !readonly {std.sys.Fs.write_atomic("$tmp/$phase.bin",omit.view_of())?}
     }
     check(total>0,"Empty source after exclusions")?
-    if !existing {std.sys.Fs.rename(tmp,dst)?}
+    if !readonly {std.sys.Fs.rename(tmp,dst)?}
     let label=if history || action=="screen" {"matches"}else{"masked"}
     log_line("$key kept_targets=$total segments=$count $label=$dropped")?
 }
@@ -267,7 +275,7 @@ fn receipt(s:str,key:str,field:str) -> QuestionReport fails {Problem} {
 }
 fn question_report(root:str,cohort:str) -> QuestionReport needs {std.sys.Fs} fails {Problem} {
     let release=cohort==RELEASE
-    let (base,suffix)=if release {("$root/.cache/post/corpus","clean")}
+    let (base,suffix)=if release {("$root/.cache/post/omissions","clean")}
         else if cohort==FRESH {("$root/data/v4","fresh")}
         else if cohort==LEGACY || cohort==OLD {("$root/data/train","original")}
         else {fail .Invalid {msg:"Unrecognized question-audit scope"}}
@@ -287,7 +295,8 @@ fn question_report(root:str,cohort:str) -> QuestionReport needs {std.sys.Fs} fai
             check(b.modified.ns<=checked,"Corpus changed after screening $k")?
             if release {
                 let a=plain_file("$root/data/v4/$k/$phase.bin")?
-                check(b.nlink==1 && a.len==b.len && (b.dev!=a.dev || b.inode!=a.inode),"Unverified input $k/$phase")?
+                check(b.nlink==1 && a.modified.ns<=checked && b.len>=8 && b.len%16u64==8 &&
+                    (b.dev!=a.dev || b.inode!=a.inode),"Unverified input $k/$phase")?
             }
             paths+=1
         }

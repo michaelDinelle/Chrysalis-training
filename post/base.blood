@@ -1,86 +1,156 @@
 namespace lab
 
-// A token-budget release stage. It has no time-horizon scores and cannot
-// displace a one-hour record. All four source pools use individual tokens.
-const RELEASE_STEPS:u64=76293
-const RELEASE_PARAMS:u64=72441224
-const RELEASE_CUTS:[u64;3]=[39800u64,64800,73160]
-fn release_phase(step:u64) -> i32 {
-    if step<RELEASE_CUTS[0] {0}else if step<RELEASE_CUTS[1] {1}else if step<RELEASE_CUTS[2] {2}else{3}
+// The release uses the exact fresh-cohort V1 recipe on screened source
+// rows. Its evidence is kept separate from the matched one-hour research.
+const V1_PARAMS:u64=390734174
+const V1_ACTIVE:f64=9834120.0
+const V1_HOUR:u64=3600000000
+const V1_WARM:u64=11
+const V1_BATCH:u64=262144
+const V1_NAMES:[str;4]=["bag","tok","decay_meta","decay"]
+const V1_SHORT:[str;4]=["Bags ×8","Token","Mix","No tags"]
+const V1_FULL:[str;4]=["Superposition · bags of 8","Individual tokens","Decay mix with metadata","Untagged text · FP8 readout"]
+struct V1Step {
+    phase:u64,window:i32,shortlist:i32,ratio:f64,momentum:f64,prefix:f64
 }
-fn release_multiplier(step:u64) -> f64 {
-    if step<1000 {return (step+1u64).to_f64()/1000.0}
-    let p=step.to_f64()/RELEASE_STEPS.to_f64()
-    if p<0.70 {1.0}else{1.0-0.96*((p-0.70)/0.30).sqrt()}
+fn v1_step(step:u64,seconds:f64) -> V1Step {
+    let p=seconds/3600.0
+    let phase=if p<0.2 {0u64}else if p<0.55 {1u64}else if p<0.85 {2u64}else{3u64}
+    let cold=11.0/760.0
+    let ramp=cold+(0.6-cold)*p/0.6
+    let window=if step<V1_WARM {-1i32}else if p>=0.6 {0i32}else{(8.0+2040.0*ramp/0.6).to_i32()}
+    let shortlist=if phase==0 {27648i32}else if phase==3 {0i32}else if p>=0.9*0.55 {24576i32}else{12288i32}
+    let ratio=if step<V1_WARM {(step+1u64).to_f64()/19.0}
+        else if p>=0.55 {1.0-0.95*((p-0.55)/(1.0-0.55)).sqrt()}
+        else {11.0/19.0+(1.0-11.0/19.0)*minf(1.0,p/0.025)}
+    let momentum=0.85+(0.98-0.85)*minf(1.0,p/0.1)
+    let prefix=0.25*minf(1.0,maxf(0.0,2.0*(1.0-p/0.667)))
+    V1Step{phase,window,shortlist,ratio,momentum,prefix}
+}
+fn spell_key(bytes:[u8]) -> str {
+    // BPE prefixes are bytes. Preserve incomplete UTF-8 sequences exactly.
+    let hex="0123456789abcdef"
+    let s=""
+    for b in bytes {
+        let x=b.to_u64()/16u64;let y=b.to_u64()%16u64
+        s.push(hex[x..x+1u64]);s.push(hex[y..y+1u64])
+    }
+    s
+}
+fn v1_prefix(t:Lexicon) -> Vec<i32> {
+    let index=std.Map.with_capacity<str,i32>(VOCAB)
+    let p=Vec.filled(VOCAB,-1i32)
+    for i in 16u64..VOCAB {index.insert(spell_key(token_bytes(t,i.to_u16())),i.to_i32())}
+    for i in 16u64..VOCAB {
+        let bytes=token_bytes(t,i.to_u16())
+        let n=bytes.len()
+        while n>1 {
+            n-=1
+            let k=index.get(spell_key(bytes[0..n])) ?? -1i32
+            if k>=0 {p[i]=k;break}
+        }
+    }
+    p
 }
 fn base_ready(root:str,out:str,recipe:str) needs {std.sys.Fs,std.sys.Env} fails {Problem} {
-    let dir="$root/.cache/post/corpus"
-    check(recipe=="iris16" && (std.sys.Env.var("CH_DATA") ?? "")==dir,"Release needs the screened source")?
+    check(recipe=="v1" && (std.sys.Env.var("CH_DATA") ?? "")=="$root/data/v4" &&
+        (std.sys.Env.var("CH_EXCLUSIONS") ?? "")=="$root/.cache/post/omissions","V1 needs the screened stream")?
     let plan=plain_text("$out/source/recipe.env")?
     for arg in recipe_args(plan)? {
         let fields=std.text.split(arg,"=")
         check((std.sys.Env.var(fields[0]) ?? "")==fields[1],"Different base recipe")?
     }
-    check(recipe_field(plan,"V3_BAG")=="1" && recipe_field(plan,"CH_K")=="65536" &&
-        recipe_field(plan,"CH_RELAY")=="3" && recipe_field(plan,"CH_INNER")=="2","Unexpected release geometry")?
+    check(recipe_field(plan,"V3_BAG")=="8" && recipe_field(plan,"CH_LAYERS")=="8" && recipe_field(plan,"CH_EXPERTS")=="128" &&
+          recipe_field(plan,"CH_MOE_K")=="3" && recipe_field(plan,"CH_SECONDS")=="3600","Wrong V1 configuration")?
     let verified=question_report(root,RELEASE)?
     check(verified.matches==0 && verified.targets>=20000000000u64,"Question overlap or insufficient clean supply")?
+    let .Some(owner)=selected(ledger(root)?) else {fail .Invalid {msg:"Missing the V1 reference"}}
+    check(owner.engine=="historical-v1" && owner.protocol==FRESH && owner.target_s=="3600","V1 is not the screened release parent recipe")?
 }
 fn pretrain_release(root:str,out:str,counts:[u64],mut st:TuneState,mode:u64)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let data=validation_prefix(root)?
     let tok=lexicon(root)?
-    st.total=RELEASE_STEPS*262144u64
-    st.step=counts[0];st.slots=counts[2];st.seen=st.slots;st.targets=counts[3]
-    check(st.slots==st.step*262144u64 && st.targets<=st.slots && st.step<RELEASE_STEPS,"Invalid release cursor")?
-    st.started-=counts[1].to_f64()/1e9
-    if counts[0]>0 && stage_tail(out) is .Some(prev) && prev.id==st.id && prev.step==st.step {
-        st.signal=prev.signal.clone()
-        st.loss=prev.loss;st.grad=prev.grad;st.lr=prev.lr
+    st.total=V1_HOUR;st.step=counts[0];st.slots=counts[2];st.targets=counts[3]
+    check(st.slots==(st.step+7u64*counts[4])*V1_BATCH && st.targets<=st.slots,"Invalid V1 cursor")?
+    if counts[0]>0 {
+        let .Some(prev)=stage_tail(out) else {fail .Invalid {msg:"Missing recovery trace"}}
+        check(prev.id==st.id && prev.step==st.step && prev.slots==st.slots && prev.targets==st.targets &&
+            prev.signal.bags==counts[4] && prev.signal.train_s<3600.0,"Resume only a matching completed checkpoint boundary")?
+        st=prev.clone()
+        st.validation=.None;st.evaluation=.None;st.rolling=.None
     }
+    st.signal.label="V1"
     let panels=live_panels(tok,"$root/.cache/post",data.view_of())?
     tune_log(out,mut st)?
-    if st.step>0 && !has("$out/dev-1.jsonl") {observe_base(root,out,tok,data.view_of(),mut st,true)?}
-    let info=[0.0f64;5]
-    while st.step<RELEASE_STEPS {
-        let p=st.step.to_f64()/RELEASE_STEPS.to_f64()
-        let ramp=if p>=0.15 {0i32}else{(256.0+1792.0*p/0.15).to_i32()}
-        let multiplier=release_multiplier(st.step)
-        let phase=release_phase(st.step)
-        check(Post.pretrain(st.step.to_i32(),phase,ramp,p,multiplier,mut info)==0,"Release step failed")?
+    let info=[0.0f64;7]
+    let anchor=now()
+    while st.signal.train_s<3600.0 {
+        let previous=st.signal.train_s
+        let a=v1_step(st.step,previous)
+        let ph=a.phase
+        if st.signal.transitions.len()==ph {
+            st.signal.transitions.push(Transition {step:st.step,tokens:st.slots,t:now(),elapsed:previous,
+                phase:V1_NAMES[ph].clone(),label:V1_FULL[ph].clone(),short:V1_SHORT[ph].clone()})
+        }
+        check(st.signal.transitions.len()==ph+1u64,"Invalid phase sequence")?
+        let warm=st.step<V1_WARM
+        if st.step==V1_WARM {anchor=now()}
+        check(Post.pretrain(st.step.to_i32(),ph.to_i32(),a.window,a.shortlist,a.ratio,a.momentum,a.prefix,mut info)==0,"V1 update failed")?
+        let tick=now()
+        if warm {st.signal.warm_s=tick-anchor}
+        else {check(tick>=anchor,"Backwards training clock")?;st.signal.train_s+=tick-anchor;anchor=tick}
+        let slots=if ph==0 {8u64*V1_BATCH}else{V1_BATCH}
         check(finite(info[0]) && info[0]>=0.0 && finite(info[1]) && info[1]>=0.0 &&
-            info[3]==RELEASE_PARAMS.to_f64() && info[4]>=0.0 && info[4]<=262144.0,"Invalid release measurements")?
-        st.step+=1;st.slots+=262144;st.seen=st.slots;st.targets+=info[4].to_u64()
-        st.grad=info[1];st.loss=info[0];st.lr=0.000205*multiplier
-        st.memory_gb=info[2]
-        if mode>0 {monitor_update(mut panels,tok,mut st,mode==2)?}
+            info[3]==V1_PARAMS.to_f64() && info[4]>0.0 && info[4]<=slots.to_f64() && info[5]>=1.0,"Invalid V1 metrics")?
+        st.step+=1;st.slots+=slots;st.targets+=info[4].to_u64()
+        st.seen=minn(V1_HOUR,(st.signal.train_s*1e6).to_u64())
+        if ph==0 {st.signal.bags+=1}
+        st.signal.window=if a.window<0 {8u64}else if a.window==0 {2048u64}else{a.window.to_u64()}
+        st.signal.max_load=info[5];st.signal.shortlist=info[6].to_u64()
+        st.grad=info[1];st.loss=info[0];st.lr=0.004*a.ratio;st.memory_gb=info[2]
+        let last=st.signal.train_s>=3600.0
+        if last || (st.signal.average<7 && st.signal.train_s/3600.0>=1.0-(7u64-st.signal.average).to_f64()*0.0107) {
+            check(Post.average(last)==0,"Terminal weight average failed")?
+            st.signal.average+=1
+        }
+        let crossed=0u64
+        for i in 0..4u64 {
+            let seconds=H[i].to_f64()
+            if previous<seconds && st.signal.train_s>=seconds {crossed=i+1u64}
+        }
+        let meta=[st.step,(st.signal.train_s*1e9).round().to_u64(),st.slots,st.targets,st.signal.bags]
+        if crossed>0 && !last {
+            let before=now()
+            check(Post.snapshot(H[crossed-1u64].to_i32(),meta)==0,"Checkpoint write failed")?
+            st.signal.io_s+=now()-before
+            anchor+=now()-before
+        }
+        let start=now()
+        if mode>0 {monitor_update(mut panels,tok,mut st,mode)?}
+        if st.step==V1_WARM || st.step%256u64==0 || crossed>0 {
+            check(Post.observe(true)==0,"Cannot isolate V1 validation")?
+            defer {let _=Post.observe(false)}
+            loss_point(data.view_of(),out,mut st)?
+            if crossed>0 {evaluation_pass(tok,"$root/.cache/post",out,false,mut st,crossed)?}
+        }
+        let end=now()
+        if !warm {anchor+=end-start}
+        if crossed>0 && !last {
+            let start_io=now()
+            check(Post.backup(meta)==0,"Checkpoint recovery write failed")?
+            let io=now()-start_io
+            st.signal.io_s+=io;anchor+=io
+        }
         tune_log(out,mut st)?
-        if st.step%2000==0 {
-            let meta=[st.step,((now()-st.started)*1e9).round().to_u64(),st.slots,st.targets,0u64]
-            check(Post.backup(meta)==0,"Failed to preserve release state")?
-        }
-        if st.step%256==0 || st.step%2000==0 {
-            observe_base(root,out,tok,data.view_of(),mut st,false)?
-        }
     }
+    check(st.signal.average==8 && st.signal.transitions.len()==4 && st.signal.bags>0,"Incomplete V1 schedule")?
 }
-
-test "corpus launch counts individual targets on a single continuous schedule" {
-    assert RELEASE_STEPS*262144u64==19999752192u64
-    assert release_phase(39799)==0 && release_phase(39800)==1 && release_phase(64800)==2
-    assert release_phase(73160)==3
-    assert release_multiplier(999)==1.0 && release_multiplier(50000)==1.0
-    assert release_multiplier(RELEASE_STEPS-1u64)>0.0
-}
-
-fn observe_base(root:str,out:str,tok:Lexicon,holdout:[u8],mut s:TuneState,first:bool)
-    needs {Post,std.sys.Clock,std.sys.Stdio,std.sys.Fs} fails {Problem,std.sys.IoError} {
-    check(Post.observe(true)==0,"Cannot isolate the current weights")?
-    defer {let _=Post.observe(false)}
-    loss_point(holdout,out,mut s)?
-    let ordinal=if first || s.step==8000 {1u64}else if s.step%20000==0 {1u64+s.step/20000u64}else{0u64}
-    if ordinal>0 && !has("$out/dev-$ordinal.jsonl") {
-        evaluation_pass(tok,"$root/.cache/post",out,false,mut s,ordinal)?
-    }
-    tune_log(out,mut s)?
+test "V1 preserves the warm-up, bags, prefix credit, decay and FP8 boundaries" {
+    assert v1_step(0,0.0).ratio==1.0/19.0
+    assert v1_step(10,0.0).window== -1 && v1_step(11,0.0).window==57
+    assert v1_step(11,719.99).phase==0 && v1_step(11,720.0).phase==1
+    assert v1_step(80,1783.0).shortlist==24576 && v1_step(81,1980.0).phase==2
+    assert v1_step(300,2402.0).prefix==0.0 && v1_step(400,3060.0).phase==3
+    assert v1_step(999,3599.8).shortlist==0 && v1_step(999,3599.8).ratio>0.05
 }

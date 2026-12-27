@@ -7,6 +7,8 @@ struct Signals {
     sources:Vec<u64> = [0u64,0u64,0u64,0u64],wins:Vec<u64> = [0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64],by_task:Vec<u64> = [0u64,0u64],passed:Vec<u64> = [0u64,0u64]
     gen:u64=0,context:u64=0,cut:u64=0,parsed:u64=0,entropy:f64=0.0
     gen_s:f64=0.0,train_s:f64=0.0,eval_s:f64=0.0
+    warm_s:f64=0.0,io_s:f64=0.0,max_load:f64=0.0,shortlist:u64=0,window:u64=0,bags:u64=0,average:u64=0
+    label:str="",transitions:Vec<Transition> = []
 }
 @derive(std.Json)
 struct Language {tokens:u64=0,hits:u64=0,nll:f64=0.0}
@@ -128,7 +130,7 @@ fn evaluation_pass(t:Lexicon,dir:str,out:str,exam:bool,mut st:TuneState,ordinal:
     let questions=if exam {"$dir/exam.jsonl"}else{"$dir/dev.clean"}
     let labels=if exam {"$dir/exam.jsonl"}else{"$dir/choice-dev.jsonl"}
     let data=problems(t,questions,exam)?
-    let q=Probe {ordinal,step:st.step,examples:st.seen,slots:st.slots,at:now()-st.started}
+    let q=Probe {ordinal,step:st.step,examples:if st.stage=="base" {st.slots}else{st.seen},slots:st.slots,at:now()-st.started}
     if ordinal==0 {st.total=data.len()}
     probe_tick(out,mut st,mut q,"WikiText-103",0,WIKI_SLOTS)?
     q.wiki=language_check(t,dir)?

@@ -102,7 +102,9 @@ fn models(root:str) -> http.Response needs {std.sys.Fs} fails {Problem,std.sys.I
 fn worker_args(root:str,row:Row) -> std.sys.Command needs {std.sys.Fs,std.sys.Env} fails {Problem} {
     let dir="$root/runs/${row.run}"
     let source="$root/${row.source}"
-    let archive=historical(row.engine) || row.protocol==""
+    let ported=row.engine=="historical-v1" && row.protocol==FRESH && has("$root/.cache/v1-parity/libchcuda.so")
+    let archive=(historical(row.engine) || row.protocol=="") && !ported
+    let library=if ported {"$root/.cache/v1-parity"}else{"$source/lib"}
     let seconds=if row.protocol=="" {"300"}else{"3600"}
     let at=if row.protocol=="" || row.protocol==RELEASE {""}else{"3600"}
     let args:Vec<str> = ["--pdeathsig","SIGKILL","--"]
@@ -110,12 +112,12 @@ fn worker_args(root:str,row:Row) -> std.sys.Command needs {std.sys.Fs,std.sys.En
         args.push("$root/.venv/bin/python");args.push("-IBu");args.push("-c");args.push(PAST_INFER.clone())
         args.push(root.clone());args.push(if row.protocol!="" {source.clone()}else{root.clone()});args.push("$root/${row.checkpoint}")
     } else {
-        let _=plain_file("$source/lib/libchcuda.so")?
+        let _=plain_file("$library/libchcuda.so")?
         let _=plain_file("$root/.cache/app/infer")?
         args.push("$root/.cache/app/infer")
     }
     let env:Vec<str> = ["PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}","HOME=${std.sys.Env.var("HOME") ?? "/root"}",
-        "LD_LIBRARY_PATH=$source/lib:/usr/local/cuda/lib64","OMP_NUM_THREADS=4","PYTHONDONTWRITEBYTECODE=1",
+        "LD_LIBRARY_PATH=$library:/usr/local/cuda/lib64","OMP_NUM_THREADS=4","PYTHONDONTWRITEBYTECODE=1",
         "CH_OUT=$dir","CH_RESUME=$dir","CH_SECONDS=$seconds","CH_AT=$at","WORLD_SIZE=1","RANK=0","LOCAL_RANK=0"]
     std.sys.Command {program:"/usr/bin/setpriv",args:move args,cwd:root.clone(),env:.Some(move env),stdout:.Capture,
         stderr:.Inherit,timeout_ns:255000000000u64}

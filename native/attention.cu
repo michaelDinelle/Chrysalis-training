@@ -72,6 +72,9 @@ std::shared_ptr<Scratch> pool(cudaStream_t stream,size_t bytes) {
 #include <cuda_bf16.h>
 #include <cmath>
 #include <new>
+#ifdef CH_V1_ATTENTION
+#define UNFUSE_FMA
+#endif
 #include "flash.h"
 #include "flash_fwd_kernel.h"
 #include "flash_bwd_preprocess_kernel.h"
@@ -82,7 +85,13 @@ using B16 = cutlass::bfloat16_t;
 using B64 = Flash_bwd_kernel_traits<64,64,128,8,2,4,4,true,false,B16>;
 using B128 = Flash_bwd_kernel_traits<128,64,64,8,4,2,2,true,false,B16>;
 using F64 = Flash_fwd_kernel_traits<64,128,128,4,false,false,B16>;
+// Key tile width changes online softmax rounding. Preserve each
+// original trajectory's kernel organization.
+#ifdef CH_V1_ATTENTION
+using F128 = Flash_fwd_kernel_traits<128,128,64,4,false,false,B16>;
+#else
 using F128 = Flash_fwd_kernel_traits<128,128,32,4,false,false,B16>;
+#endif
 template<class T> __global__ void forward_flash(__grid_constant__ const flash::Flash_fwd_params p) {
     flash::compute_attn<T,false,true,false,false,false,true,false,false>(p);
 }

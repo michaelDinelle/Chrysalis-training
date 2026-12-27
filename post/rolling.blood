@@ -146,7 +146,7 @@ fn refresh_math(mut w:StreamEval,t:Lexicon,d:Draw,i:u64,tick:u64) {
 fn advance_math(mut w:StreamEval,t:Lexicon,step:u64,amount:u64) -> u64 needs {Post} fails {Problem} {
     let fresh=w.sample.is_empty()
     if fresh {
-        let hi=minn(w.cursor+32u64,w.math.len())
+        let hi=minn(w.cursor+96u64,w.math.len())
         for i in w.cursor..hi {w.sample.push(Draw {ids:w.math[i].prompt.clone(),offset:w.math[i].prompt.len()})}
         w.generated=0;w.pinned=step
     }
@@ -176,16 +176,19 @@ fn advance_math(mut w:StreamEval,t:Lexicon,step:u64,amount:u64) -> u64 needs {Po
     changed
 }
 
-fn score_slice(mut w:StreamEval,t:Lexicon,step:u64,update:bool) -> Rolling needs {Post} fails {Problem} {
+// The period is a measured throughput setting. A set bit always means
+// newly scored evidence, even when a correct count happens to stay the same.
+fn score_slice(mut w:StreamEval,t:Lexicon,step:u64,period:u64) -> Rolling needs {Post} fails {Problem} {
     let first=w.ticks==0
     let updated=0u64
     let result=Validation {step,slots:0,at:0.0}
+    let i=if first {0u64}else{w.ticks-1u64}
     {
         check(Post.observe(true)==0,"Unable to copy observation weights")?
         defer {let _=Post.observe(false)}
         let (rate,nll)=quick_loss(w.hold)?
         result.bpb=rate;result.nats=nll
-        if !update {
+        if period==0 {
             return Rolling {bpb:rate,nats:nll,tick:w.ticks,changed:0,generated:w.reviewed,
                 pinned:w.pinned,oldest:0,first:w.first}
         }
@@ -196,23 +199,26 @@ fn score_slice(mut w:StreamEval,t:Lexicon,step:u64,update:bool) -> Rolling needs
             // Warm every denominator at the same weights, including after recovery.
             let lo=0u64
             while lo<w.math.len() {
-                let hi=minn(lo+48u64,w.math.len())
+                let hi=minn(lo+96u64,w.math.len())
                 let samples=generate_batch(w.math,lo,hi,1,0.0f32,512,1701)?
-                for i in lo..hi {refresh_math(mut w,t,samples[i-lo],i,step)}
+                for row in lo..hi {refresh_math(mut w,t,samples[row-lo],row,step)}
                 lo=hi
             }
             w.reviewed+=w.math.len()
-            updated=3
+            updated=1023
         } else {
-            let i=w.ticks-1u64
-            refresh_choices(mut w,i%256u64)?
-            let j=i%64u64
-            w.wiki[j]=language_batch(w.language[j])?
+            let j=i/period
+            if i%period==0 {refresh_choices(mut w,j%256u64)?;updated|=252u64}
+            if i%period==period/2u64 {
+                w.wiki[j%64u64]=language_batch(w.language[j%64u64])?;updated|=768u64
+            }
         }
     }
-    if !first {updated=advance_math(mut w,t,step,2)?}
+    if !first && i%maxn(period/2u64,1)==0 {
+        updated|=advance_math(mut w,t,step,if period==1 {2u64}else{1u64})?
+    }
     let stats=Rolling {bpb:result.bpb,nats:result.nats,tick:w.ticks,changed:updated,generated:w.reviewed,
-        pinned:if first {step}else{w.pinned},oldest:step,first:w.first}
+        pinned:if first {step}else{w.pinned},oldest:step,first:w.first,period}
     for a in w.stamps {stats.oldest=minn(stats.oldest,a)}
     for r in w.totals {
         check(r.n>0 && r.hits<=r.n,"Broken development denominator")?
@@ -228,10 +234,10 @@ fn score_slice(mut w:StreamEval,t:Lexicon,step:u64,update:bool) -> Rolling needs
 }
 // The benchmarked profile controls only supplementary observations. Neither
 // final scores nor the number of training examples depend on it.
-fn monitor_update(mut w:StreamEval,t:Lexicon,mut st:TuneState,monitor:bool)
+fn monitor_update(mut w:StreamEval,t:Lexicon,mut st:TuneState,mode:u64)
     needs {Post,std.sys.Clock} fails {Problem} {
     let start=now()
-    let sample=score_slice(mut w,t,st.step,monitor)?
+    let sample=score_slice(mut w,t,st.step,mode-1u64)?
     let cost=now()-start
     check(cost>=0.0 && finite(cost),"Invalid telemetry interval")?
     w.spent+=cost

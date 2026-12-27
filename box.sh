@@ -14,7 +14,7 @@ nccl=2.28.9-1+cuda13.0
 packages=(git libzstd1 ca-certificates curl unzip zlib1g-dev make g++ clang lld-18 esbuild brotli cuda-nvcc-13-0 cuda-cccl-13-0
     cuda-cudart-dev-13-0 libcublas-dev-13-0 cuda-nvrtc-13-0 libnvjitlink-13-0
     libnccl2=$nccl libnccl-dev=$nccl)
-if [[ ${1:-} == --references ]]; then packages+=(python3-dev python3-venv build-essential);fi
+packages+=(libjson-c5 python3-dev python3-venv build-essential)
 missing=()
 for p in "${packages[@]}"; do
     current=$(dpkg-query -W -f='${db:Status-Status} ${Version}' "${p%%=*}" 2>/dev/null || :)
@@ -61,7 +61,18 @@ verify 94a976eface5c6d2aa6e47ecc67791e0efbd041c6cc01b56c430428855e3d654 "$blood/
 "$blood/bin/blood" --version
 export PATH="$PWD/.cache/blood/bin:/usr/local/cuda/bin:$PATH"
 mkdir -p logs runs
-make -j${JOBS:-3} all
+# The frozen FLA dependency uses an offline kernel compiler. No model
+# execution, Python interpreter or PyTorch runtime in the native program.
+if [[ ! -x .venv/bin/python ]];then
+    python3.12 -m venv .venv
+    .venv/bin/pip install -q uv==0.14.0
+    export UV_NO_CACHE=1
+    .venv/bin/uv pip install --python .venv/bin/python torch==2.14.0 --index-url https://download.pytorch.org/whl/cu130
+    .venv/bin/uv pip install --python .venv/bin/python fla-core==0.5.2 einops==0.8.2 numpy==2.5.5 pyyaml==6.0.5 \
+      jinja2==3.1.6 safetensors==0.8.0 tokenizers==0.22.2 triton==3.8.0
+    .venv/bin/uv pip check
+fi
+make -j${JOBS:-2} all
 ./lab original
 ./lab check-original
 [[ -s data/eval.bin ]] || ./lab pack-evaluation "$PWD/data/eval.bin"
@@ -77,15 +88,6 @@ if [[ ${1:-} == --references ]]; then
     for pin in 370a366 87dce62 4880eff;do
         git cat-file -e "$pin^{commit}" || die "Fetch the full project history for the reference engines."
     done
-    if [[ ! -x .venv/bin/python ]];then
-        python3.12 -m venv .venv
-        .venv/bin/pip install -q uv==0.14.0
-        export UV_NO_CACHE=1
-        .venv/bin/uv pip install --python .venv/bin/python torch==2.14.0 --index-url https://download.pytorch.org/whl/cu130
-        .venv/bin/uv pip install --python .venv/bin/python fla-core==0.5.2 einops==0.8.2 numpy==2.5.5 pyyaml==6.0.5 \
-          jinja2==3.1.6 safetensors==0.8.0 tokenizers==0.22.2 triton==3.8.0
-        .venv/bin/uv pip check
-    fi
     nano="$PWD/.cache/nanochat-d6"
     if [[ ! -s $nano/src/scripts/clocked.py ]];then
         [[ ! -e $nano ]] || die "Incomplete d6 source. Preserve the old cache before rebuilding."

@@ -26,6 +26,9 @@ fn append_samples(mut cache:Samples,state:std.json.DocNode) -> bool {
 fn chart_value(r:StagePoint,key:str) -> f64 {
     match key {
         "value"=>r.value
+        "moe"=>r.moe
+        "window"=>r.window.to_f64()
+        "shortlist"=>r.shortlist.to_f64()
         "probe"=>if r.rolling is .Some(v) {v.bpb}else{NULL}
         "probe_ms"=>if r.rolling is .Some(v) {1000.0*v.cost}else{NULL}
         "grad"=>r.grad
@@ -124,6 +127,7 @@ fn watch_chart(past:std.json.DocNode,mut page:Page,p:std.json.DocNode,rows:Vec<S
     training_line(mut series,move line,if train {o.smooth}else{0.0})
     if key!="value" && key!="policy" && series.lines.is_empty() {return}
     if field(v,"stage")=="base" {
+        if v.get("signal") is .Some(signals) {phases(mut series,signals,PINK)}
         if key=="value" {overlays(past,mut series,o,"loss")}
         else if key=="grad" {overlays(past,mut series,o,"gnorm")}
         else if key=="speed" {overlays(past,mut series,o,"tokS")}
@@ -246,8 +250,8 @@ fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<S
             plot.points=false;plot.checks=0
             for r in rows {
                 if r.rolling is .Some(v) && v.dev.len()==10 {
-                    // A math point requires at least one newly completed answer.
-                    if i<2 && (v.changed & (1u64<<i))==0 {continue}
+                    // No synthetic points between measurements.
+                    if (v.changed & (1u64<<i))==0 {continue}
                     let pos=if plot.axis=="step" {r.step.to_f64()}else if plot.axis=="slots" {r.positions.to_f64()}else{r.minute}
                     line.data.push(Pt{x:pos,y:v.dev[i]})
                 }
@@ -274,7 +278,7 @@ fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<S
     }
     page.body.push("</section>")
     if online && rows[rows.len()-1u64].rolling is .Some(last) {
-        page.body.push("<p class='foot'>Each point replaces measured examples. Six choice tasks cycle over 256 observations, WikiText over 64. Math answers use one pinned model each, with the oldest from update ${group(last.oldest.to_f64())}. The table uses only complete evaluations on a single checkpoint.</p>")
+        page.body.push("<p class='foot'>Each point replaces measured examples. Every ${group(last.period.to_f64())} reports we rescore 1/256 of the choice set and 1/64 of WikiText. Each math answer uses one fixed model. The oldest is from update ${group(last.oldest.to_f64())}. The table shows full checkpoint evaluations.</p>")
     }
     check_table(mut page,h)
 }
@@ -378,6 +382,7 @@ fn validation_chart(past:std.json.DocNode,mut page:Page,p:std.json.DocNode,s:std
     }
     let value=if line.data.is_empty() {"—"}else{fixed(line.data[line.data.len()-1u64].y,6)}
     add(mut plot,move line)
+    if s.get("signal") is .Some(signals) {phases(mut plot,signals,PINK)}
     overlays(past,mut plot,o,"validation")
     card(mut page,move plot,"BPB","Full holdout · 640 rows · 20 sources","<b class='devmetric push'>$value</b>","Awaiting the first complete holdout pass.",false)
 }
@@ -402,7 +407,7 @@ fn stage_metrics(mut page:Page,state:std.json.DocNode,p:std.json.DocNode,s:std.j
     let time=if opt.stage_axis=="slots" {"positions"}else if opt.stage_axis=="step" {"updates"}else{"minutes"}
     let title=if rl {"Training loss · policy"}else{"Training loss"}
     let unit=if base {"nats / position"}else{"nats / target"}
-    let sub=if rl {"Signed policy objective · mixed-reward groups"}else if base {"Next token · full vocabulary · raw observations"}else{"Response tokens only · raw observations"}
+    let sub=if rl {"Signed policy objective · mixed-reward groups"}else if base && field(s,"recipe")=="v1" {"Logged objective · see the measured phase below"}else if base {"Next token · full vocabulary · raw observations"}else{"Response tokens only · raw observations"}
     page.body.push("<div class='section watchtitle'><h2>${if flag(p,"paused") {"Paused experiment"}else{stage_name(key)}}</h2><span>${text(s,"recipe")} · ${short_id(field(s,"id"))}</span>${stage_controls(past,state,opt)}</div>")
     if opt.compare_error {page.body.push("<p class='caution'>Saved comparison unavailable. Retry using Compare.</p>")}
     else if opt.comparison!="" {
@@ -420,9 +425,14 @@ fn stage_metrics(mut page:Page,state:std.json.DocNode,p:std.json.DocNode,s:std.j
     let more=if rl {"Rollout & optimizer metrics"}else{"Training metrics"}
     let toggle=if rl {button("stage-more",if opt.expand_rl {"Fewer metrics"}else{"All rollout metrics"},opt.expand_rl)}else{""}
     page.body.push("<div class='section'><h2>$more</h2><span>By $time · raw observations</span><div class='push'>$toggle</div></div><div class='grid watch-grid'>")
-    watch_chart(past,mut page,p,rows,opt,"speed",if rl {"Generation speed"}else{"Throughput"},if rl {"tokens / s"}else{"positions / s"},"")
+    watch_chart(past,mut page,p,rows,opt,"speed",if rl {"Generation speed"}else{"Throughput"},if rl {"tokens / s"}else{"slots / s"},if rl {"Generated tokens only"}else{"Training time · excludes evaluation and checkpoint writes"})
     watch_chart(past,mut page,p,rows,opt,"grad","Gradient norm","L2","Before clipping")
     watch_chart(past,mut page,p,rows,opt,"lr","Learning rate","","")
+    if base && field(s,"recipe")=="v1" {
+        watch_chart(past,mut page,p,rows,opt,"moe","Max expert load","× mean","Peak over the four routed blocks")
+        watch_chart(past,mut page,p,rows,opt,"window","Context window","positions","Scheduled training window")
+        watch_chart(past,mut page,p,rows,opt,"shortlist","Output vocabulary","tokens","Last microbatch · full vocabulary in validation")
+    }
     if observing {watch_chart(past,mut page,p,rows,opt,"probe_ms","Monitoring time","ms","Measured per report · includes decoding")}
     if !rl {
         watch_chart(past,mut page,p,rows,opt,"step_ms","Update time","ms","Evaluation time excluded")

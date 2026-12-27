@@ -70,12 +70,11 @@ fn project(root:str,book:Book,key:str,live:str,t:f64,override:str) -> Board need
     out.post=post_view(root,book,if proto==RELEASE {key}else{"history"})
     out.taskPlan=task_plan()
     if proto==RELEASE {
-        // The release masks source rows in place on a separate copy.
-        // Read the actual copy's dimensions, never a historical score or audit.
+        // The screened mapping substitutes padding without changing row lengths.
         let ds=Dataset {name:RELEASE.clone(),pools:try {loader(optional_text("$root/native/data.cu"))?} catch {_=>[]}}
         for i in 0..ds.pools.len() {
             for j in 0..4u64 {
-                let bytes=regular_len("$root/.cache/post/corpus/${ds.pools[i].key}/${PHASE[j]}.bin")
+                let bytes=regular_len("$root/data/v4/${ds.pools[i].key}/${PHASE[j]}.bin")
                 ds.pools[i].rows[j]=bytes/4098u64*2048u64
                 ds.raw+=ds.pools[i].rows[j]
             }

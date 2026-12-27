@@ -55,7 +55,7 @@ $(OBJ)/stream-test: native/data.cu native/data.h | $(OBJ)
 
 # Both servers, the measurement CLI and the browser clients share one
 # pinned workspace. The CUDA library is linked only by the inference child.
-app: lib/libchcuda.so
+app: lib/libchcuda.so lib/v1/libchcuda.so
 	bash control/build.sh
 
 stream: $(OBJ)/stream-test lib/libeval.so app
@@ -76,3 +76,30 @@ verify: test
 	test -s lib/libeval.so
 	./lab verify
 	ldd lib/libchcuda.so | (! grep -E 'not found|libtorch|libpython')
+
+
+# V1 and V3 keep distinct attention tile shapes and rounding modes. Both
+# engines link the same immutable evaluator and read the same output ABI.
+FIRST := .cache/first-$(SM)
+V1NV := -std=c++17 -O3 --expt-relaxed-constexpr --expt-extended-lambda -Xcompiler=-fPIC,-pthread -arch=sm_$(SM) -I native -I $(FIRST)/fla -I $(DEPS)/cutlass/include
+CH_REFERENCE_PREFIX ?= $(CURDIR)/.venv
+$(FIRST):
+	mkdir -p $@
+$(FIRST)/fla/fla.a: v1/fla.sh | $(FIRST)
+	CH_REFERENCE_PREFIX="$(CH_REFERENCE_PREFIX)" bash $< $(FIRST)/fla
+$(FIRST)/attention.o: native/attention.cu native/attention.h $(DEPS)/ready | $(FIRST)
+	$(NVCC) $(V1NV) --split-compile=3 -I$(DEPS)/flash -DCH_V1_ATTENTION -c $< -o $@
+$(FIRST)/groups.o: v1/groups.cu $(DEPS)/ready | $(FIRST)
+	$(NVCC) $(V1NV) -c $< -o $@
+$(FIRST)/engine.o: v1/engine.cu v1/seed.cu $(wildcard v1/*.cuh v1/*.h) native/attention.h native/data.cu native/data.h native/eval.h $(FIRST)/fla/fla.a | $(FIRST)
+	$(NVCC) $(V1NV) -Xcompiler=-mavx2,-mfma -I"$(CH_REFERENCE_PREFIX)/lib/python3.12/site-packages/torch/include" -I v1 -c $< -o $@
+$(FIRST)/libchcuda.so: $(FIRST)/engine.o $(FIRST)/groups.o $(FIRST)/attention.o $(OBJ)/eval.o $(FIRST)/fla/fla.a
+	g++ -shared -Wl,-z,defs -o $@.tmp $^ -L$(CUDA)/lib64 -lcudart -lcuda -lcublas -lcublasLt -l:libjson-c.so.5 -pthread -ldl
+	mv $@.tmp $@
+.PHONY: lib/v1/libchcuda.so verify-v1
+lib/v1/libchcuda.so: $(FIRST)/libchcuda.so
+	mkdir -p lib/v1
+	test $< -ef $@ || { ln -f $< $@.tmp && mv $@.tmp $@; }
+	ldd $@ | (! grep -E 'not found|libtorch|libpython')
+verify-v1: lib/v1/libchcuda.so
+	bash v1/verify.sh

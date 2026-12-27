@@ -110,7 +110,11 @@ fn valid_post(book:Book,r:PostRecord) fails {Problem} {
           original_index(book,s.id)==NONE,"Invalid or duplicate post-training stage")?
     if fitted(s.stage) {
         check(s.slots>=s.targets && r.scores.is_empty(),"Training cannot supply test scores")?
-        if s.stage=="base" {check(s.parent=="" && s.recipe=="iris16" && s.step==RELEASE_STEPS && s.slots==s.step*262144u64 && s.seen==s.slots,"Incomplete deployment trajectory")?}
+        if s.stage=="base" {
+            check(s.parent=="" && s.recipe=="v1" && s.slots%V1_BATCH==0 && s.slots/V1_BATCH>s.step &&
+                (s.slots/V1_BATCH-s.step)%7u64==0 && s.slots<=s.step*8u64*V1_BATCH && s.seen==V1_HOUR && s.elapsed>=3600.0,
+                "Incomplete V1 release trajectory")?
+        }
         if s.stage=="rl" {check(s.groups>0 && s.samples==s.seen*8u64,"Invalid reinforcement evidence")?}
         return
     }
@@ -127,7 +131,7 @@ fn collect_post(root:str,id:str) needs {std.sys.Fs,std.sys.Process} fails {Probl
     let .Some(st)=stage_tail(dir) else {fail .Invalid {msg:"Missing post-training evidence"}}
     check(st.id==id && (run_id(st.parent) || (st.parent=="" && st.stage=="base")),"Missing post-training parent")?
     let p=PostRecord {state:st.clone(),rate:decimal(std.text.trim(plain_text("$dir/usd_h")?))}
-    if fitted(st.stage) {let _=plain_file("$dir/final/model")?}
+    if fitted(st.stage) {let _=plain_file("$dir/final/model.safetensors")?}
     else {
         let _=plain_file("$dir/answers.jsonl")?
         p.scores=std.json.decode<Vec<Result>>(plain_text("$dir/measurements")?) ?? fail .Invalid {msg:"Invalid measurements"}
@@ -173,10 +177,10 @@ struct PostView {
 fn ratio(v:f64,n:f64) -> f64 {if n>0.0 {v/n}else{0.0}}
 fn post_sample(s:TuneState,old:TuneState) -> StagePoint {
     let a:view Signals=s.signal;let b:view Signals=old.signal
-    let time=s.elapsed-old.elapsed-(a.eval_s-b.eval_s)
+    let time=s.elapsed-old.elapsed-(a.eval_s-b.eval_s)-(a.io_s-b.io_s)
     let rl=s.stage=="rl"
     let y=if rl {100.0*ratio(s.correct.to_f64(),s.samples.to_f64())}else{s.loss}
-    let p=StagePoint {minute:s.elapsed/60.0,step:s.step,positions:s.slots,value:y,lr:s.lr,grad:s.grad,memory:s.memory_gb,rolling:s.rolling.clone(),seen:s.seen,targets:s.targets,updated:s.step>old.step}
+    let p=StagePoint {minute:if s.stage=="base" && s.recipe=="v1" {a.train_s/60.0}else{s.elapsed/60.0},moe:a.max_load,window:a.window,shortlist:a.shortlist,step:s.step,positions:s.slots,value:y,lr:s.lr,grad:s.grad,memory:s.memory_gb,rolling:s.rolling.clone(),seen:s.seen,targets:s.targets,updated:s.step>old.step}
     let delta=s.slots.to_f64()-old.slots.to_f64()
     if !rl {
         let active=s.targets.to_f64()-old.targets.to_f64()
@@ -238,7 +242,7 @@ fn visible_stage(root:str) -> str needs {std.sys.Fs} {
     let job=live_post(root)
     if job!="" {return job}
     let id=std.text.trim(optional_text("$root/logs/post.lock"))
-    if !run_id(id) || has("$root/runs/$id/final/model") || recovery_step(root,id)==0 {return ""}
+    if !run_id(id) || (has("$root/runs/$id/final/model.safetensors") || has("$root/runs/$id/final/model")) || recovery_step(root,id)==0 {return ""}
     if stage_tail("$root/runs/$id") is .Some(s) && !s.finished && s.id==id && s.stage=="base" {return id}
     ""
 }
@@ -269,15 +273,31 @@ fn post_view(root:str,b:Book,view:str) -> Vec<PostView> needs {std.sys.Fs} {
             for k in 0..8u64 {list[i].reference.push(published_number(k))}
         }
         if !fitted(s.stage) {continue}
-        if s.stage=="base" && s.step>0 && s.recipe=="iris16" {
+        if s.stage=="base" && s.recipe=="v1" {
+            if s.finished && stage_tail("$root/runs/${s.id}") is .Some(last) && last.id==s.id && last.step==s.step && last.finished {
+                list[i].state.signal=last.signal.clone()
+            }
+            let signal:view Signals=list[i].state.signal
+            let cuts:Vec<u64> = []
+            for tr in signal.transitions {if tr.step>0 {cuts.push(tr.step)}}
+            let config=object(recipe_map(optional_text("$root/runs/${s.id}/source/recipe.env")))
+            let bags=signal.bags
+            list[i].title="Chrysalis V1"
+            list[i].params=V1_PARAMS
+            list[i].blocks=V1_ACTIVE
+            list[i].config=config.root().to_value()
+            list[i].schedule=Schedule {batch:V1_BATCH,bag:8,steps:s.step,bagEnd:bags}
+            list[i].cuts=move cuts
+            list[i].backup=recovery_step(root,s.id)
+        } else if s.stage=="base" && s.step>0 && s.recipe=="iris16" {
             list[i].title="Iris16"
-            list[i].params=RELEASE_PARAMS
-            list[i].schedule=Schedule {batch:s.slots/s.step,bag:1,steps:RELEASE_STEPS,bagEnd:RELEASE_CUTS[0]}
-            for cutoff in RELEASE_CUTS {list[i].cuts.push(cutoff)}
+            list[i].params=72441224
+            list[i].schedule=Schedule {batch:s.slots/s.step,bag:1,steps:s.total/(s.slots/s.step),bagEnd:39800}
+            list[i].cuts=[39800u64,64800u64,73160u64]
             let recipe=optional_text("$root/runs/${s.id}/source/recipe.env")
             let v=object(recipe_map(recipe))
             list[i].config=v.root().to_value()
-            if block_use(v.root(),RELEASE_PARAMS.to_f64(),Inspect {}) is .Some(block) {list[i].blocks=block.base+block.extra}
+            if block_use(v.root(),72441224.0,Inspect {}) is .Some(block) {list[i].blocks=block.base+block.extra}
             list[i].backup=recovery_step(root,s.id)
         } else {list[i].start=reference_point(b,s.parent)}
     }
@@ -302,7 +322,7 @@ fn post_parent(root:str,st:TuneState) needs {std.sys.Fs,std.sys.Env} fails {Prob
         check(if train {at=="" && path=="$base/at-3600"}else{at=="3600" && path==base},"Wrong base checkpoint")?
         let tr=trace(base,Cohort{protocol:FRESH})?
         check(unscored(base,tr)?.is_empty(),"Finish the matched evaluation first")?
-        let _=available(root,Row {run:st.parent.clone(),engine:"v3",protocol:FRESH,target_s:"3600",checkpoint:"runs/${st.parent}/at-3600"})?
+        let _=available(root,Row {run:st.parent.clone(),engine:"historical-v1",protocol:FRESH,target_s:"3600",checkpoint:"runs/${st.parent}/at-3600"})?
     }
     if st.stage=="bench" {
         check(k!=NONE && b.post[k].state.stage!="base","Choose supervised or RL weights")?
@@ -384,7 +404,7 @@ fn post_lines(p:PostRecord,observe:bool) -> str {
 fn validate_point(p:PostRecord,q:Probe) fails {Problem} {
     let s:view TuneState=p.state
     check(fitted(s.stage) && q.finished && q.ordinal==p.checks.len()+1u64 && q.ordinal<=4 &&
-        q.step>0 && q.step<=s.step && (if s.stage=="base" {q.examples==q.slots && q.slots==q.step*262144u64}else{q.examples*4u64>=s.total*q.ordinal}) && q.examples<=s.total &&
+        q.step>0 && q.step<=s.step && (if s.stage=="base" {q.examples==q.slots && q.slots>=q.step*V1_BATCH && q.slots<=q.step*V1_BATCH*8u64}else{q.examples*4u64>=s.total*q.ordinal}) && (s.stage=="base" || q.examples<=s.total) &&
         q.slots<=s.slots && q.at>0.0 && q.elapsed>0.0 && q.at+q.elapsed<=s.elapsed+0.001 &&
         q.scores.len()==8 && q.wiki.tokens>0 && q.wiki.tokens<=WIKI_SLOTS && q.wiki.hits<=q.wiki.tokens &&
         finite(q.wiki.nll) && q.wiki.nll>0.0,"Invalid development checkpoint")?
@@ -433,6 +453,9 @@ fn attach_results(root:str,dir:str,mut p:PostRecord) needs {std.sys.Fs} fails {P
     }
     let events=eval_events(dir)?
     if kind=="base" {
+        check(events.len()==4 && p.state.signal.train_s>=3600.0 && p.state.signal.average==8 &&
+            p.state.signal.bags>0 && p.state.slots==(p.state.step+7u64*p.state.signal.bags)*V1_BATCH &&
+            p.state.signal.transitions.len()==4,"Wrong V1 schedule or missing measurements")?
         for q in events {validate_point(p,q)?;p.checks.push(q.clone())}
         return
     }

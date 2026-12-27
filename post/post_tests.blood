@@ -160,7 +160,8 @@ test "a local SFT receipt round trips and deletion clears the model and files" {
         let header=std.bytes.Bytes.new()
         header.resize(8,0)
         header.put_u64_le(0,0x4348525953000004u64)
-        std.sys.Fs.write_atomic("$p/final/model",header.view_of())?
+        std.sys.Fs.write_atomic("$p/final/model.safetensors",header.view_of())?
+        fresh_text("$p/final/meta.json","{}")?
         fresh_text("$p/source/lib/libchcuda.so","fixture")?
         assert try {collect_post(root,id)?;false} catch {_=>true}
         fresh_text("$p/source/tune","fixture")?
@@ -242,8 +243,10 @@ test "historical release telemetry can still be read before any probe" {
 layer ReadOnlyFixture:Post {
     fn decode_snapshot(fresh:bool) -> i32 {0}
     fn observe(begin:bool) -> i32 {0}
-    fn base_open(resumed:bool) -> i32 {-1}
-    fn pretrain(step:i32,ph:i32,window:i32,p:f64,mult:f64,mut info:[f64]) -> i32 {-1}
+    fn base_open(resumed:bool,prefix:[i32]) -> i32 {-1}
+    fn pretrain(step:i32,ph:i32,window:i32,count:i32,ratio:f64,momentum:f64,prefix:f64,mut info:[f64]) -> i32 {-1}
+    fn snapshot(horizon:i32,meta:[u64]) -> i32 {-1}
+    fn average(last:bool) -> i32 {-1}
     fn backup(meta:[u64]) -> i32 {-1}
     fn diagnostics() -> i32 {-1}
     fn hits(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32 {for i in 0..loss.len() {loss[i]=0.0f32};0}
@@ -298,11 +301,11 @@ test "the dashboard and release gate use the same pool receipts and invalidate s
             let key=source.name
             if first=="" {first=key.clone()}
             make_path("$root/data/v4/$key")?
-            make_path("$dir/corpus/$key")?
+            make_path("$dir/omissions/$key")?
             for phase in PHASE {
                 if files>=72 {break}
                 fresh_text("$root/data/v4/$key/$phase.bin","source")?
-                fresh_text("$dir/corpus/$key/$phase.bin","copied")?
+                fresh_text("$dir/omissions/$key/$phase.bin","00000000")?
                 files+=1
             }
             fresh_text("$dir/audits/$key.fresh","$key kept_targets=50 segments=30 matches=2\n")?
@@ -436,17 +439,49 @@ test "a rotating sweep preserves full denominators and counts a completed sequen
             let t=lexicon(root)?
             let raw=validation_prefix(root)?
             let w=live_panels(t,"$root/.cache/post",raw.view_of())?
-            let first=score_slice(mut w,t,10,true)?
+            let first=score_slice(mut w,t,10,1)?
             let exact=Validation {step:10,slots:1,at:10.0}
             heldout(raw.view_of(),mut exact)?
             assert first.bpb>0.0 && first.nats==3.0 && first.dev.len()==10
             assert first.dev[8]==3.0 && first.dev[9]==0.0 && first.generated==405
-            let next=score_slice(mut w,t,12,true)?
-            assert next.generated==437 && next.pinned==12 && next.oldest==10
+            let next=score_slice(mut w,t,12,1)?
+            assert next.generated==501 && next.changed==1023 && next.pinned==12 && next.oldest==10
             assert next.bpb==first.bpb && next.dev==first.dev
             assert w.hold.ids.len()==5120 && w.hold.stops.len()==20 && w.language.len()==64 && w.science.len()==256
-            let third=score_slice(mut w,t,15,true)?
-            assert third.generated==469 && third.dev==next.dev && third.tick==2
+            let third=score_slice(mut w,t,15,1)?
+            assert third.generated==597 && third.dev==next.dev && third.tick==2
+            let fourth=score_slice(mut w,t,16,4)?
+            assert fourth.generated==693 && fourth.changed==771 && fourth.period==4
+            let quiet=score_slice(mut w,t,17,4)?
+            assert quiet.generated==693 && quiet.changed==0 && quiet.bpb==first.bpb
+            let regular=score_slice(mut w,t,18,4)?
+            assert regular.generated==789 && regular.changed==255
+            let none=score_slice(mut w,t,19,0)?
+            assert none.dev.is_empty() && none.changed==0
+        }
+    }
+}
+
+test "V1 auxiliary targets are the longest strict byte prefix with the model vocabulary" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) {
+            let t=lexicon(root)?
+            let table=v1_prefix(t)
+            for i in 0..16u64 {assert table[i]== -1}
+            for i in 16u64..VOCAB {
+                let token=token_bytes(t,i.to_u16())
+                if table[i]<0 {assert token.len()==1;continue}
+                let short=token_bytes(t,table[i].to_u16())
+                assert short.len()<token.len() && std.bytes.eq(short,token[0..short.len()])
+            }
+            if std.sys.Env.var("CH_PREFIX_REFERENCE") is .Some(file) {
+                let bytes=std.sys.Fs.read(file)?
+                assert bytes.len()==VOCAB*4u64
+                for i in 0..VOCAB {
+                    let v=array_u32(bytes.view_of(),i*4u64)
+                    assert if table[i]<0 {v==4294967295u64}else{v==table[i].to_u64()}
+                }
+            }
         }
     }
 }

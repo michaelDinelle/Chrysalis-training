@@ -5,8 +5,10 @@ namespace lab
 pub service Post {
     fn decode_snapshot(fresh:bool) -> i32
     fn observe(begin:bool) -> i32
-    fn base_open(resumed:bool) -> i32
-    fn pretrain(step:i32,ph:i32,window:i32,p:f64,mult:f64,mut info:[f64]) -> i32
+    fn base_open(resumed:bool,prefix:[i32]) -> i32
+    fn pretrain(step:i32,ph:i32,window:i32,count:i32,ratio:f64,momentum:f64,prefix:f64,mut info:[f64]) -> i32
+    fn snapshot(horizon:i32,meta:[u64]) -> i32
+    fn average(last:bool) -> i32
     fn backup(meta:[u64]) -> i32
     fn diagnostics() -> i32
     fn hits(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32
@@ -123,7 +125,7 @@ fn supervised(root:str,dir:str,out:str,mut st:TuneState,mode:u64) needs {Post,st
         let started=now()
         learn(b,mut st,lr)?
         st.signal.train_s+=now()-started
-        if mode>0 {monitor_update(mut panels,t,mut st,mode==2)?}
+        if mode>0 {monitor_update(mut panels,t,mut st,mode)?}
         tune_log(out,mut st)?
         checkpoint_eval(t,dir,out,mut st,mut next,validation.view_of())?
     }
@@ -188,12 +190,15 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     if stage=="base" {base_ready(root,out,st.recipe)?}else{post_parent(root,st)?}
     device()?
     let counters=[0u64;5]
-    let ok=if stage=="base" {Post.base_open(resumed)}else{Post.open(train)}
+    let ok=if stage=="base" {
+        let prefix=v1_prefix(lexicon(root)?)
+        Post.base_open(resumed,prefix.view_of())
+    }else{Post.open(train)}
     check(ok==0,"Worker could not initialize weights")?
     defer { let _=Post.close() }
     if stage!="base" || resumed {check(Post.restore(mut counters)==0 && counters[0]>0,"Invalid parent weights")?}
     let mode=natural(std.sys.Env.var("CH_OBSERVATIONS") ?? "0")?
-    check(mode<=2,"Unknown observation profile")?
+    check(mode<=9,"Unknown observation profile")?
     if stage=="base" {pretrain_release(root,out,counters,mut st,mode)?}
     else if stage=="sft" {supervised(root,data,out,mut st,mode)?}
     else if stage=="rl" {reinforce(root,data,out,mut st,mode)?}
@@ -205,14 +210,10 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     else if stage=="check" {post_parity(lexicon(root)?)?}
     else {fail .Invalid {msg:"Unknown post-training action"}}
     if train {
-        let meta=[st.step,((now()-st.started)*1e9).round().to_u64(),st.slots,0u64,0u64]
-        check(st.step>0 && Post.save(meta)==0,"Unable to write the tuned weights")?
-        if stage=="base" {
-            let data=validation_prefix(root)?
-            check(Post.observe(true)==0,"Cannot inspect the final blended weights")?
-            defer {let _=Post.observe(false)}
-            loss_point(data.view_of(),out,mut st)?
-        }
+        let meta=[st.step,(st.signal.train_s*1e9).round().to_u64(),st.slots,st.targets,st.signal.bags]
+        let write=now()
+        check(st.step>0 && Post.save(meta)==0,"Unable to write the trained weights")?
+        st.signal.io_s+=now()-write
     }
     st.finished=true
     tune_log(out,mut st)?

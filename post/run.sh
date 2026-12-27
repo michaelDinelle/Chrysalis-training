@@ -2,11 +2,11 @@
 # Every operation is explicit. Never chain a stage after an evaluation.
 set -euo pipefail
 cd "$(dirname "$0")"/..
-usage() { echo 'usage: bash post/run.sh base scratch iris16 | resume ID iris16 | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
+usage() { echo 'usage: bash post/run.sh base scratch v1 | resume ID v1 | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
 [[ $# == 3 && -t 0 && -t 1 ]] || usage
 stage=$1 parent=$2 recipe=$3
 case "$stage/$recipe" in
-    base/iris16|resume/iris16|sft/broad|sft/concise|sft/practice|rl/loo8|dev/greedy|bench/frozen|check/parity) ;;
+    base/v1|resume/v1|sft/broad|sft/concise|sft/practice|rl/loo8|dev/greedy|bench/frozen|check/parity) ;;
     *) usage ;;
 esac
 [[ -x .cache/app/tune ]]
@@ -17,13 +17,16 @@ test -n "$rate"
 env_args=()
 engine=$PWD
 if [[ $stage == base || $stage == resume ]]; then
-    test -d .cache/post/corpus
+    test -d .cache/post/omissions
     test "$(find .cache/post/audits -type f -name '*.clean' -size +0c |wc -l)" == 20
-    env_args+=("CH_DATA=$PWD/.cache/post/corpus")
+    env_args+=("CH_DATA=$PWD/data/v4" "CH_EXCLUSIONS=$PWD/.cache/post/omissions")
+    test "$(find .cache/post/omissions -type f -name '*.bin' | wc -l)" = 72
+    cmp -s .cache/v1-parity/libchcuda.so lib/v1/libchcuda.so || { echo 'Replay the four V1 checkpoints with make verify-v1 first.' >&2;exit 1; }
+    ./lab verify
 else
     base="$PWD/runs/$parent"
     [[ -d "$base" && ! -L "$base" ]]
-    if [[ -f "$base/at-3600/model" ]];then
+    if [[ -f "$base/at-3600/model.safetensors" ]];then
         [[ $stage == check ]] || usage
         checkpoint="$base/at-3600"
         env_args+=(CH_AT=3600)
@@ -31,15 +34,15 @@ else
         checkpoint="$base/final"
         tail -1 "$base/log.jsonl" | grep -Fq '"finished":true'
     fi
-    [[ -f "$checkpoint/model" && ! -L "$checkpoint" && ! -L "$checkpoint/model" ]]
-    # New monitoring entry points wrap the published forward pass. Refuse
-    # to use the current ABI with different parent model kernels.
-    if [[ -s $base/source/native/post.cuh ]];then
-        diff -qr --exclude=post.cuh "$base/source/native" "$engine/native"
-    fi
-    env_args+=("CH_EVAL=$PWD/data/eval.bin" CH_SECONDS=3600 CH_ROWS=8 CH_FP4=0 CH_CLIP=1 CH_GRAPH=1)
+    [[ -f "$checkpoint/model.safetensors" && ! -L "$checkpoint" && ! -L "$checkpoint/model.safetensors" ]]
     if [[ $stage == rl || $stage == sft ]];then
-        env_args+=("CH_RESUME=$checkpoint")
+        test -s "$base/source/v1/model.cuh"
+        cmp "$base/source/recipe.env" post/base.env
+        diff -qr "$base/source/v1" v1
+    fi
+    env_args+=("CH_EVAL=$PWD/data/eval.bin")
+    if [[ $stage == rl || $stage == sft ]];then
+        env_args+=("CH_RESUME=$checkpoint" CH_OBSERVATIONS=5)
     else
         env_args+=("CH_RESUME=$base")
     fi
@@ -48,20 +51,22 @@ if [[ $stage == resume ]];then
     id=$parent
     parent=scratch
     out="$PWD/runs/$id"
-    [[ -s $out/resume/model && -s $out/resume/sampler && ! -d $out/final && ! -L $out ]]
-    for f in .cache/post/prompts.tsv .cache/post/audits/*.clean .cache/post/corpus/*/*.bin;do
+    cmp "$out/source/lib/libchcuda.so" lib/v1/libchcuda.so
+    cmp "$out/source/recipe.env" post/base.env
+    [[ -s $out/resume/model.safetensors && -s $out/resume/sampler && ! -d $out/final && ! -L $out ]]
+    for f in .cache/post/prompts.tsv .cache/post/audits/*.clean .cache/post/omissions/*/*.bin;do
         [[ -s $f && ! $f -nt $out/source/tune ]] || { echo 'Release inputs changed since launch. Start fresh.' >&2;exit 1; }
     done
-    [[ $(find .cache/post/corpus -name '*.bin' -type f |wc -l) == 72 ]]
+    [[ $(find .cache/post/omissions -name '*.bin' -type f |wc -l) == 72 ]]
     env_args+=("CH_RESUME=$out")
 else
     id="$(date -u +%Y%m%dT%H%M%SZ)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' ')"
     out="$PWD/runs/$id"
     mkdir -m700 "$out"
     mkdir -p "$out/source/lib"
-    cp -R post control prep main.blood package.blood Makefile "$out/source/"
+    cp -R post control prep v1 main.blood package.blood Makefile "$out/source/"
     cp -R "$engine/native" "$out/source/"
-    cp "$engine/lib/libchcuda.so" "$out/source/lib/"
+    cp "$engine/lib/v1/libchcuda.so" "$out/source/lib/"
     cp .cache/app/tune "$out/source/"
     if [[ $stage == base ]];then
         cp post/base.env "$out/source/recipe.env"

@@ -27,14 +27,15 @@ fn packed(p:str) -> str {
     if std.text.ends_with(p,"/lexical") || std.text.ends_with(p,"/sense") { "$p.p2.zst" } else { "$p.p4.zst" }
 }
 fn checkpoint_files(r:Row) -> Vec<str> {
-    if r.engine=="nanochat-d6" { ["model.pt"] }
+    if r.protocol==RELEASE {["model.safetensors","meta.json"]}
+    else if r.engine=="nanochat-d6" { ["model.pt"] }
     else if r.protocol=="" || std.text.starts_with(r.engine,"historical-") { ["model.safetensors","meta.json"] }
     else { ["model","lexical","sense"] }
 }
 // Optional native planes are declared by the saved model, never inferred
 // from whatever files happen to remain on disk.
 fn required_parts(root:str,r:Row) -> Vec<str> needs {std.sys.Fs} fails {Problem} {
-    if historical(r.engine) || r.protocol=="" {return checkpoint_files(r)}
+    if historical(r.engine) || r.protocol=="" || r.protocol==RELEASE {return checkpoint_files(r)}
     let base=if r.protocol==RELEASE {"final"}else{"at-${r.target_s}"}
     let file="$root/runs/${r.run}/$base/model"
     let f=try {std.sys.Fs.open(file,.ReadNonBlockNoFollow)?} catch {_=>return checkpoint_files(r)}

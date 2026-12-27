@@ -202,7 +202,7 @@ fn release_data(mut page:Page,state:std.json.DocNode,opt:Options) {
         if mix!="" {page.body.push("<section class='panel'>$mix</section>")}
         else {page.body.push("<p class='empty'>No measured source counts yet.</p>")}
     } else if key=="base" {
-        page.body.push("<div class='section'><h2>Release data</h2><span>Individual tokens · ${short_id(field(s,"id"))}</span>${mix_options(opt)}")
+        page.body.push("<div class='section'><h2>Release data</h2><span>${if field(s,"recipe")=="v1" {"V1 · Bags ×8 → individual tokens"}else{"Individual tokens"}} · ${short_id(field(s,"id"))}</span>${mix_options(opt)}")
         if state.get("datasets") is .Some(ds) && find(ds,"name","post-v1") is .Some(data) {
             page.body.push(composition_bars(p,data,opt))
         }

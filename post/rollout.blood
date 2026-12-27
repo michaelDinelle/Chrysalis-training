@@ -184,7 +184,7 @@ fn reinforce(root:str,dir:str,out:str,mut st:TuneState,mode:u64)
             learn(batch,mut st,0.000003*minf(1.0,(st.step+1u64).to_f64()/12.0)*(1.0-0.85*p))?
             st.signal.train_s+=now()-before
         }
-        if mode>0 {monitor_update(mut panels,t,mut st,mode==2)?}
+        if mode>0 {monitor_update(mut panels,t,mut st,mode)?}
         tune_log(out,mut st)?
         checkpoint_eval(t,dir,out,mut st,mut next,validation.view_of())?
     }

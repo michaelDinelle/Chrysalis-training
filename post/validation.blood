@@ -117,7 +117,7 @@ fn heldout(data:[u8],mut v:Validation) needs {Post} fails {Problem} {
 fn loss_point(data:[u8],out:str,mut st:TuneState)
     needs {Post,std.sys.Clock,std.sys.Stdio,std.sys.Fs} fails {Problem,std.sys.IoError} {
     let t=now()
-    let v=Validation {step:st.step,slots:st.slots,at:t-st.started}
+    let v=Validation {step:st.step,slots:st.slots,at:if st.stage=="base" {st.signal.train_s}else{t-st.started}}
     heldout(data,mut v)?
     v.duration=now()-t
     st.signal.eval_s+=v.duration
@@ -130,7 +130,7 @@ fn loss_point(data:[u8],out:str,mut st:TuneState)
 // also the parity path for comparing a saved file to a live device copy.
 fn inspect_snapshot(root:str,id:str,step:u64)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env} fails {Problem,std.sys.IoError} {
-    check(run_id(id) && step>0 && step<=RELEASE_STEPS,"Invalid source step")?
+    check(run_id(id) && step>0 && step<=V1_HOUR,"Invalid source step")?
     let path="$root/runs/$id/development/at-$step"
     check((std.sys.Env.var("CH_RESUME") ?? "")==path && (std.sys.Env.var("CH_OUT") ?? "")==path,"Wrong checkpoint")?
     let guard=guard_generation(root)?

@@ -37,7 +37,7 @@ fn append_trace(mut t:Journal,owner:str,id:str,chunk:str) fails {Problem} {
             while !t.points.is_empty() && t.points[t.points.len()-1u64].seen>r.seen {let n=t.points.len()-1u64;t.points.truncate(n)}
             while !t.observations.is_empty() && t.observations[t.observations.len()-1u64].step>r.step {let n=t.observations.len()-1u64;t.observations.truncate(n)}
             while !t.checks.is_empty() && t.checks[t.checks.len()-1u64].step>r.step {let n=t.checks.len()-1u64;t.checks.truncate(n)}
-        } else if r.seen>prior.seen && r.elapsed>prior.elapsed {
+        } else if (r.seen>prior.seen || r.step>prior.step) && r.elapsed>prior.elapsed {
             check(r.signal.wins.len()==9 && prior.signal.wins.len()==9,"Missing reward bins")?
             t.points.push(post_sample(r,prior))
         }

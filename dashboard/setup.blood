@@ -77,11 +77,17 @@ fn release_setup(mut page:Page,state:std.json.DocNode) {
         out.push("<section class='panel setup'><h3>Pretraining recipe</h3><dl>")
         pair(mut out,"Source",text(base,"id"))
         pair(mut out,"Geometry","${params(num(b,"params"))} stored · ${params(num(b,"blocks"))} active in blocks")
-        if b.get("schedule") is .Some(plan) && num(plan,"batch")>0.0 {pair(mut out,"Batch","${group(num(plan,"batch"))} individual positions")}
+        if b.get("schedule") is .Some(plan) && num(plan,"batch")>0.0 {pair(mut out,"Batch","${group(num(plan,"batch"))} model positions")}
         if b.get("config") is .Some(cfg) && cfg.is_object() {
             pair(mut out,"Layers",group(num(cfg,"CH_LAYERS")))
             pair(mut out,"Width",group(num(cfg,"CH_WIDTH")))
             pair(mut out,"Experts","${group(num(cfg,"CH_MOE_K"))} of ${group(num(cfg,"CH_EXPERTS"))} per routed layer")
+            if field(base,"recipe")=="v1" {
+                pair(mut out,"Bags","8 tokens · first 20% of training")
+                pair(mut out,"Mixer","6 gated delta blocks · 2 attention blocks")
+                pair(mut out,"Precision","BF16 · FP8 output in the final phase")
+                pair(mut out,"Budget","11 warm-up updates + 60 timed minutes")
+            }
             if num(cfg,"CH_FP4")==3.0 {pair(mut out,"Precision","NVFP4 projections · BF16 backward")}
             let pretty=std.json.format_pretty(cfg.encode()) ?? cfg.encode()
             out.push("</dl><details><summary>Recorded configuration</summary><pre>${esc(pretty)}</pre></details>")

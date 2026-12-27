@@ -56,7 +56,7 @@ sed '/toolchain:/d;s/"prep_\*", //' "$root/prep/packing/package.blood" >pkg/pack
 sed '/^@export/d;s/^priv extern service Zlib/pub extern service Zlib/' "$root/prep/packing/pack.blood" >pkg/packing/pack.blood
 mkdir -p pkg/{worker,lab,tune}/lib
 cp "$root/lib/libchcuda.so" pkg/worker/lib/
-cp "$root/lib/libchcuda.so" pkg/tune/lib/
+cp "$root/lib/v1/libchcuda.so" pkg/tune/lib/
 cp -L /lib/x86_64-linux-gnu/libzstd.so.1 pkg/lab/lib/libzstd.so
 
 # Supply the SDK's frame ABI intact, dispatching through our ui.App model.
