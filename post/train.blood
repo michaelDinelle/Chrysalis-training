@@ -48,16 +48,17 @@ fn training_data(dir:str,variant:str) -> Collection needs {std.sys.Fs} fails {Pr
     let counts=match variant {
         "broad"=>[2u64,1u64,1u64,1u64]
         "concise"=>[4u64,1u64,1u64,0u64]
-        "practice"=>[4u64,1u64,1u64,0u64]
+        "practice"|"balanced"=>[4u64,1u64,1u64,0u64]
         "transfer"=>[1u64,0u64,1u64,0u64]
         _=>fail .Invalid {msg:"Unknown SFT mixture"}
     }
     let names=["source","variants","conversation","explain"]
     for i in 0..4u64 {read_pack(mut d,"$dir/${names[i]}.pack",i,counts[i])?}
-    if variant=="practice" || variant=="transfer" {
-        let pool=if variant=="practice" {"steps"}else{"transfer"}
+    if variant=="practice" || variant=="balanced" || variant=="transfer" {
+        let extra=variant=="transfer"
+        let pool=if extra {"transfer"}else{"steps"}
         read_pack(mut d,"$dir/$pool.pack",1,1)?
-        read_pack(mut d,"$dir/science.pack",2,if variant=="practice" {2u64}else{1u64})?
+        read_pack(mut d,"$dir/science.pack",2,if extra {1u64}else{2u64})?
     }
     check(!d.order.is_empty(),"Empty post-training mix")?
     let seed=std.hash.mix64(d.words.len())
@@ -104,6 +105,12 @@ fn learn(b:TuneBatch,mut st:TuneState,rate:f64) needs {Post} fails {Problem} {
     st.slots+=b.x.len();st.targets+=b.targets
     st.loss=metrics[0];st.grad=metrics[1];st.lr=rate
 }
+// Keep the practice sample order, steps and LR fixed. Square-root weighting
+// reduces domination by long solutions without inflating one-token targets.
+fn answer_mass(recipe:str,length:u64) -> f32 {
+    if recipe!="balanced" {return 1.0f32}
+    (96.0/maxn(6,length).to_f64()).sqrt().to_f32()
+}
 fn supervised(root:str,dir:str,out:str,mut st:TuneState,mode:u64) needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let d=training_data(dir,st.recipe)?
     let validation=validation_prefix(root)?
@@ -111,14 +118,14 @@ fn supervised(root:str,dir:str,out:str,mut st:TuneState,mode:u64) needs {Post,st
     let panels=live_panels(t,dir,validation.view_of())?
     let next=1u64
     st.total=d.order.len()
-    let peak=if st.recipe=="broad" {0.00018}else if st.recipe=="practice" {0.000055}else if st.recipe=="transfer" {0.000025}else{0.00010}
+    let peak=if st.recipe=="broad" {0.00018}else if st.recipe=="practice" || st.recipe=="balanced" {0.000055}else if st.recipe=="transfer" {0.000025}else{0.00010}
     tune_log(out,mut st)?
     while st.seen<st.total {
         let b=TuneBatch {}
         while st.seen<st.total {
             let r:view TuneSample=d.order[st.seen]
             if b.x.len()+r.n>TUNE_BATCH {break}
-            train_doc(mut b,d.words.slice(r.start,r.start+r.n),r.response,1.0f32)?
+            train_doc(mut b,d.words.slice(r.start,r.start+r.n),r.response,answer_mass(st.recipe,r.n-r.response))?
             st.signal.sources[r.source]+=1
             st.seen+=1
         }

@@ -7,7 +7,7 @@ usage() { echo 'usage: bash post/run.sh base scratch v1 | resume ID v1 | validat
 stage=$1 parent=$2 recipe=$3
 case "$stage/$recipe" in
     validate/300|validate/900|validate/1800|validate/final) ;;
-    base/v1|resume/v1|sft/broad|sft/concise|sft/practice|sft/transfer|rl/loo8|dev/greedy|bench/frozen|check/parity) ;;
+    base/v1|resume/v1|sft/broad|sft/concise|sft/practice|sft/balanced|sft/transfer|rl/loo8|dev/greedy|bench/frozen|check/parity) ;;
     *) usage ;;
 esac
 [[ -x .cache/app/tune ]]

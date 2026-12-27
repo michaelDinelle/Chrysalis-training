@@ -544,3 +544,22 @@ test "a V1 base, four complete development checks and full holdouts survive reco
         assert try {let _=parse_table(dump(partial))?;false} catch {_=>true}
     }
 }
+
+test "answer-length weighting changes only response mass" {
+    assert answer_mass("broad",1)==1.0f32 && answer_mass("practice",384)==1.0f32
+    assert answer_mass("balanced",1)==4.0f32 && answer_mass("balanced",96)==1.0f32
+    assert answer_mass("balanced",384)==0.5f32
+    let b=TuneBatch {}
+    train_doc(mut b,[0u16,20,30,40,0],3,answer_mass("balanced",2))?
+    assert b.targets==2 && b.w[0]==0.0f32 && b.w[1]==0.0f32 && b.w[2]==4.0f32 && b.w[3]==4.0f32 && b.w[4]==0.0f32
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) {
+            let first=training_data("$root/.cache/post","practice")?
+            let other=training_data("$root/.cache/post","balanced")?
+            assert first.order.len()==other.order.len() && first.words.len()==other.words.len()
+            for i in 0..first.order.len() {
+                assert first.order[i].start==other.order[i].start && first.order[i].response==other.order[i].response
+            }
+        }
+    }
+}
