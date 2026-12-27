@@ -295,7 +295,7 @@ fn play_event(mut out:Output,x:std.json.DocNode,shade:bool) -> str {
             }
         }
         let rate=num(timing,"tokens_per_s")
-        if ok(rate) {summary.push("${pref_num(rate)} tok/s · ")}
+        if ok(rate) {summary.push("${fixed(rate,1)} tok/s · ")}
         out.timing=move summary
     }
     let .Some(choices)=x.get("choices") else {return ""}
