@@ -54,6 +54,7 @@ fn update(mut o: Options, cmd: str, x: str) {
     if cmd=="stage-log" {o.stage_log=x=="true"}
     if cmd=="min" || cmd=="step" || cmd=="slots" { o.axis=cmd.clone() }
     if cmd=="trace" { o.trace=x.clone() }
+    if cmd=="saved-data" {o.archive=x.clone()}
     if cmd=="compare-data" {
         o.against="";o.comparison=x.clone();o.compare_error=false
     }
@@ -96,10 +97,16 @@ fn render(mut s: Model) -> bool {
         if field(state,"protocol")=="post-v1" {
             if s.opt.tab=="Setup" {release_setup(mut page,state)}
             else if s.opt.tab=="Data" {release_data(mut page,state,s.opt)}
-            else {post_page(mut page,state,s.opt,s.samples.rows)}
+            else {
+                post_page(mut page,state,s.opt,s.samples.rows)
+                if s.opt.archive!="" {saved_overview(mut page,s.opt,mut s.palette)}
+            }
         } else if s.opt.tab=="Setup" {setup(mut page,runs,sel)}
         else if s.opt.tab=="Data" {composition(mut page,state,runs,sel,s.opt)}
-        else {overview(mut page,state,runs,sel,s.opt)}
+        else {
+            post_summary(mut page,state)
+            overview(mut page,state,runs,sel,s.opt,true)
+        }
     }
     let rate=hourly(num(state,"price"))
     let info=if rate!="" { "Rental $rate" } else { "Rental rate unavailable" }

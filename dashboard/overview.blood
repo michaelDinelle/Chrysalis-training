@@ -71,7 +71,7 @@ fn scores(mut page: Page,runs: std.json.DocNode,sel: Selection,opt: Options,brie
         else if !core && !main { "$desc · lower is better" } else { desc.clone() }
     card(mut page,move p,if core { "accuracy" } else { "BPB" },mode,"","Scores appear as each checkpoint finishes evaluation.",brief)
 }
-fn overview(mut page: Page,state: std.json.DocNode,runs: std.json.DocNode,sel: Selection,opt: Options) {
+fn overview(mut page: Page,state: std.json.DocNode,runs: std.json.DocNode,sel: Selection,opt: Options,stages:bool) {
     let cohort=field(state,"protocol")
     let pick=dataset(cohort)
     let brief=cohort=="standalone"
@@ -107,6 +107,7 @@ fn overview(mut page: Page,state: std.json.DocNode,runs: std.json.DocNode,sel: S
     scores(mut page,runs,sel,opt,brief,"Validation loss","$pick · held-out BPB · $note")
     page.body.push("</div>")
     if sel.measured.len()>0 { results(mut page,runs,state,sel) }
+    if stages {post_detail(mut page,state,opt)}
     page.body.push("<div class='section'><h2>Diagnostics</h2><span>$pick · reported separately from selection</span></div><section class='grid diagnostics'>")
     if sel.measured.len()>0 {page.body.push(question_notice(state,"history"))}
     for (title,desc) in [("CORE","Centered accuracy · higher is better"),("MMLU","Correct answer"),("GSM8K","Reference solution"),("MATH","Reference solution"),("HumanEval","Reference continuation")] {
@@ -131,4 +132,16 @@ fn overview(mut page: Page,state: std.json.DocNode,runs: std.json.DocNode,sel: S
         }
     }
     page.body.push("</details>")
+}
+
+fn saved_overview(mut page:Page,opt:Options,mut palette:Vec<Swatch>) {
+    let doc=std.json.Doc.parse(opt.archive) ?? return
+    let d=doc.root()
+    let .Some(runs)=d.get("runs") else {return}
+    let sel=select_runs(runs,d,opt,mut palette)
+    page.body.push("<div class='section archivehead'><h2>Saved pretraining runs</h2><span>${dataset(field(d,"protocol"))}</span></div>")
+    if runs.at(sel.hero) is .Some(base) {
+        page.body.push("<div class='ledgerline'><strong>${text(base,"title")} · champion</strong><span>${fmt(score_at(base,3600),6)} validation BPB · 60 min</span></div>")
+    }
+    overview(mut page,d,runs,sel,opt,false)
 }

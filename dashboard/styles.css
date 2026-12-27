@@ -412,3 +412,16 @@ header .shell>.clock{white-space:nowrap}
 .signal[data-age].late{color:var(--sub)}
 .signal[data-age].late .dot{background:var(--sub)}
 .signal[data-age].late:after{content:attr(data-seconds) 's since update';font-size:10px;font-family:var(--mono)}
+
+.program{margin:16px 0;padding:15px 18px}
+.program h2{font-size:14px;margin:0}
+.program .heading{margin-bottom:12px}
+.program .route{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px}
+.program .route>*{display:grid;text-align:left;border:0;border-left:1px solid var(--grid);background:none;min-width:0;gap:4px;padding:2px 10px 2px 13px;border-radius:0;color:var(--ink);font:12px system-ui}
+.program .route :is(span,small){font:11px system-ui;color:var(--muted)}
+.program .route b{font:500 13px var(--mono);overflow-wrap:anywhere}
+.program .route button{cursor:pointer;border-left-color:var(--accent)}
+.program .route button:hover{background:color-mix(in srgb,var(--accent) 7%,transparent)}
+.program .route .running small{color:var(--accent)}
+.archivehead{padding-top:25px;border-top:1px solid var(--grid)}
+@media(max-width:820px){.program .route{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.program .route>*{padding-left:8px}}

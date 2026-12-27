@@ -3,7 +3,7 @@ import {openWindow} from "./window.js"
 
 const root=document.querySelector("#root"),$=(s,el=document)=>el.querySelector(s)
 const all=(s,el=document)=>el.querySelectorAll(s)
-const app=await openWindow(fetch("/board.wasm"),620,211,matchMedia("(prefers-reduced-motion: reduce)").matches)
+const app=await openWindow(fetch("/board.wasm?v="+document.documentElement.dataset.build),620,211,matchMedia("(prefers-reduced-motion: reduce)").matches)
 const {handle:h,e}=app,encoder=new TextEncoder(),decoder=new TextDecoder()
 function input(x,f) {
   const data=typeof x==="string"?encoder.encode(x):x,size=data.length||1,p=e.blood_alloc(size,16)

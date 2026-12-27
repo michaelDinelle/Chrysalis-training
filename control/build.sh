@@ -44,6 +44,10 @@ for file in "$root/prep/"*.blood;do
     if [[ $file == */columns.blood ]];then cp "$file" pkg/parquet/chrysalis.blood;else cp "$file" pkg/lab/;fi
 done
 cp "$root/dashboard/"*.blood pkg/board/
+# One UI build identifier for the compiled reader and its matching assets.
+# It is never an experiment identifier or part of results.tsv.
+view=$(cat "$root/dashboard/"*.{blood,css,html,js} "$root/post/points.blood" "$root/control/"*.blood "$root/control/build.sh" | cksum | cut -d' ' -f1)
+sed -i "s/UI_BUILD:str=\"development\"/UI_BUILD:str=\"$view\"/" pkg/lab/board.blood
 # One wire type is shared by the native reader and WebAssembly consumer.
 sed 's/^namespace lab/namespace board/' "$root/post/points.blood" >pkg/board/points.blood
 cp "$root/playground/worker/"*.blood pkg/worker/
@@ -80,7 +84,8 @@ printf '\nexport { createStrokePainter }\n' >>browser/render.js
 cp "$root/dashboard/"*.js browser/
 cat LICENSE UNICODE-LICENSE.txt THIRD-PARTY-NOTICES.md >out/Blood-LICENSE.txt
 cp "$root/dashboard/logo.svg" out/dashboard/
-cp "$root/dashboard/"{index.html,styles.css} out/dashboard/
+cp "$root/dashboard/styles.css" out/dashboard/
+sed "s/__VIEW__/$view/g" "$root/dashboard/index.html" >out/dashboard/index.html
 esbuild browser/main.js --bundle --minify --format=esm --target=es2022 --charset=utf8 --outfile=out/dashboard/main.js
 # Static compression is outside the serving and training paths.
 for f in out/board.wasm out/dashboard/*.{html,js,css,svg};do

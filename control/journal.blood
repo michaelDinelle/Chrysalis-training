@@ -60,7 +60,7 @@ fn trace_page(t:Journal,after:str) -> TracePage {
 fn trace_packet(root:str,mut board:Board,queue:std.sync.Shared<std.sync.Mutex<Queue>>,after:str)
     -> str needs {std.sys.Fs} fails {Problem} {
     let j=0u64
-    if board.selection!="" && board.selection!=RELEASE {
+    if after!="summary" && board.selection!="" && board.selection!=RELEASE {
         while j<board.post.len() && board.post[j].name!=board.selection {j+=1}
     }
     if j>=board.post.len() {return ""}
@@ -88,6 +88,12 @@ fn trace_packet(root:str,mut board:Board,queue:std.sync.Shared<std.sync.Mutex<Qu
         })
         check(accepted,"Invalid or mismatched training observations")?
         at+=end
+    }
+    if after=="summary" {
+        let (checks,values)=std.sync.Shared.with_mutex(queue,{q=>(q.trace.checks.clone(),q.trace.observations.clone())})
+        board.post[j].checks=move checks
+        board.post[j].validation=move values
+        return ""
     }
     let frame=std.sync.Shared.with_mutex(queue,{q=>trace_page(q.trace,after)})
     if board.post[j].state.finished {

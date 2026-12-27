@@ -1,4 +1,4 @@
-import {playground} from "./play.js"
+import {playground,generating} from "./play.js"
 import {app,e,h,input,read,root,shell,$,all,patch} from "./dom.js"
 import {EV,STRIDE} from "./abi.js"
 import {createStrokePainter} from "./render.js"
@@ -128,7 +128,18 @@ for(const ev of ["pointerover","pointerout"])root.addEventListener(ev,event=>{
     draw(el)
   }
 })
-let compared="",comparisonRequest,book=""
+let compared="",comparisonRequest,book="",historyBook=""
+async function loadHistory(r,key,ctl){
+  const scope=r.headers.get("X-Chrysalis-History")
+  if(!scope||historyBook===key+scope)return
+  const req=await fetch("/api/state?cohort="+encodeURIComponent(scope),{signal:AbortSignal.any([ctl.signal,AbortSignal.timeout(12000)])})
+  if(!req.ok||req.headers.get("X-Chrysalis-Book")!==key)return
+  const bytes=new Uint8Array(await req.arrayBuffer())
+  if(!ctl.signal.aborted){
+    show("saved-data",bytes)
+    historyBook=key+scope
+  }
+}
 async function comparison(id){
   comparisonRequest?.abort()
   compared=id
@@ -142,11 +153,48 @@ async function comparison(id){
   }catch(err){if(!ctl.signal.aborted){compared="";show("compare-error")}}
 }
 let cohort="",abort,timer,etag="",cursor="",interval=1000
+// A live tab can outlast a deployment. Carry only UI preferences
+// across an asset change and request a fresh trace from the new reader.
+let resume
+try {
+  resume=JSON.parse(sessionStorage.getItem("chrysalis.handoff"))
+  sessionStorage.removeItem("chrysalis.handoff")
+  if(resume?.cohort)cohort=resume.cohort
+} catch {}
+function refreshBuild(r){
+  const build=r.headers.get("X-Chrysalis-UI")
+  if(!build||build===document.documentElement.dataset.build||drag||generating()||$("[data-console], [data-delete]:disabled"))return false
+  if(!/^[0-9]+$/.test(build))return false
+  const prefs={cohort,compared,tab:$('nav [aria-pressed="true"]')?.dataset.action,scroll:scrollY,
+    axis:$('.options .seg [aria-pressed="true"]')?.dataset.action}
+  for(const key of ["smooth","trace","against","log","stage-log"]){
+    const el=$('[data-option="'+key+'"]')
+    if(el)prefs[key]=el.type==="checkbox"?String(el.checked):el.value
+  }
+  try{
+    if(sessionStorage.getItem("chrysalis.reloading")===build)return false
+    sessionStorage.setItem("chrysalis.handoff",JSON.stringify(prefs))
+    sessionStorage.setItem("chrysalis.reloading",build)
+  }catch{}
+  location.reload()
+  return true
+}
+function restoreView(){
+  const p=resume;resume=undefined
+  try{sessionStorage.removeItem("chrysalis.reloading")}catch{}
+  if(!p)return
+  if(["Overview","Data","Setup","Hardware"].includes(p.tab))show(p.tab)
+  if(["min","step","slots","stage-min","stage-step","stage-slots"].includes(p.axis))show(p.axis)
+  for(const key of ["smooth","trace","log","stage-log"])if(p[key]!=null)show(key,p[key])
+  if(p.compared)comparison(p.compared).then(()=>{if(p.against&&compared===p.compared)show("against",p.against)})
+  requestAnimationFrame(()=>scrollTo(0,p.scroll||0))
+}
 async function poll(){
   const ctl=abort=new AbortController()
   try{
     const r=await fetch("/api/state?cohort="+encodeURIComponent(cohort),{
       signal:AbortSignal.any([ctl.signal,AbortSignal.timeout(12000)]),headers:{...(etag?{"If-None-Match":etag}:{}),...(cursor?{"X-Chrysalis-After":cursor}:{})}})
+    if(ctl.signal.aborted||refreshBuild(r))return
     if(r.status!==304){
       if(!r.ok)throw Error(r.statusText)
       const data=new Uint8Array(await r.arrayBuffer())
@@ -155,6 +203,9 @@ async function poll(){
       const key=r.headers.get("X-Chrysalis-Book")||""
       if(key!==book&&compared)comparison(compared)
       book=key
+      if(!cohort||r.headers.get("X-Chrysalis-History"))await loadHistory(r,key,ctl)
+      if(ctl.signal.aborted)return
+      if(resume)restoreView()
       cursor=r.headers.get("X-Chrysalis-After")||""
       interval=cursor?250:1000
       etag=r.headers.get("etag")||""
@@ -181,6 +232,12 @@ root.addEventListener("input",ev=>{
 root.addEventListener("click",async ev=>{
   const button=ev.target.closest("button")
   if(!button)return
+  if(button.dataset.openStage){
+    const pick=$('[data-option="cohort"]')
+    pick.value=button.dataset.openStage
+    pick.dispatchEvent(new Event("input",{bubbles:true}))
+    scrollTo(0,0);return
+  }
   const {action,delete:id,confirm:msg,version}=button.dataset
   if(id){
     if(!confirm(msg))return

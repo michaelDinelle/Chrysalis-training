@@ -145,7 +145,7 @@ fn experiment_picker(state:std.json.DocNode) -> str {
             let .Some(s)=entry.get("state") else {continue}
             let id=field(s,"id")
             let live=if flag(s,"finished") {""}else if flag(entry,"paused") {" · Paused"}else{" · Live"}
-            v.push(option(id,"${stage_name(field(s,"stage"))} · ${field(s,"recipe")} · ${short_id(id)}$live",chosen==id))
+            v.push(option(id,"${if flag(entry,"paused") {"Experiment"}else{stage_name(field(s,"stage"))}} · ${field(s,"recipe")} · ${short_id(id)}$live",chosen==id))
         }
         v.push("</optgroup>")
     }
@@ -214,5 +214,48 @@ fn post_page(mut page:Page,state:std.json.DocNode,opt:Options,samples:Vec<StageP
         page.body.push(language_row(p))
         page.body.push(extra_results(p))
         dev_charts(mut page,state,s,samples,opt)
+    }
+}
+
+// The same stage list powers Follow, the experiment selector and the
+// overview. Do not infer that an unscored candidate is the champion.
+fn post_summary(mut page:Page,state:std.json.DocNode){
+    let .Some(stages)=state.get("post") else {return}
+    let active=if stages.at(0) is .Some(p) && p.get("state") is .Some(s) && !flag(s,"finished") && !flag(p,"paused") {field(s,"id")}else{""}
+    let status=if active!="" {"Live"}else if stages.len()>0 {"No active run"}else{"Awaiting a base checkpoint"}
+    page.body.push("<section class='panel program' aria-label='Post-training'><div class='heading'><h2>Post-training</h2><span class='caption'>$status</span></div><div class='route'>")
+    for (key,label) in [("base","Pretraining"),("sft","Supervised fine-tuning"),("rl","Reinforcement learning"),("bench","Frozen evaluation")] {
+        let found=false
+        for i in 0..stages.len() {
+            let .Some(p)=stages.at(i) else {continue}
+            let .Some(s)=p.get("state") else {continue}
+            if field(s,"stage")!=key {continue}
+            let id=text(s,"id")
+            let live=id==active
+            let flagtext=if flag(p,"paused") {"Paused"}else if live {"Live"}else{"Complete"}
+            let column=if flag(p,"paused") {"Paused experiment"}else{label.clone()}
+            let cl=if live {"running"}else{""}
+            page.body.push("<button class='$cl' data-open-stage='$id'><span>$column</span><b>${text(s,"recipe")} · ${short_id(id)} ↗</b><small>$flagtext · ${group(num(s,"step"))} updates</small></button>")
+            found=true
+            break
+        }
+        if !found {page.body.push("<div><span>$label</span><b>Pending</b><small>—</small></div>")}
+    }
+    page.body.push("</div></section>")
+}
+fn post_detail(mut page:Page,state:std.json.DocNode,opt:Options) {
+    let .Some(stages)=state.get("post") else {return}
+    if stages.at(0) is .Some(p) && p.get("state") is .Some(s) {
+        evaluation_feed(mut page,s)
+        dev_charts(mut page,state,s,[],opt)
+        if field(s,"stage")=="bench" && flag(s,"finished") && p.get("scores") is .Some(scores){
+            stage_scores(mut page,scores,true,p)
+            page.body.push(language_row(p));page.body.push(extra_results(p))
+        }
+        page.body.push(eval_schedule(state,s))
+    } else {
+        let empty=std.json.Doc.parse("{}") ?? return
+        dev_charts(mut page,state,empty.root(),[],opt)
+        page.body.push(eval_schedule(state,empty.root()))
     }
 }

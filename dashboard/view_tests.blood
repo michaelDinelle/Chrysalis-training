@@ -265,3 +265,16 @@ test "a paused candidate is named accurately without a false ETA or promotion" {
     assert std.text.contains(m.page.body,"Paused experiment") && std.text.contains(m.page.body,"iris16")
     assert !std.text.contains(m.page.body,"Est. remaining") && !std.text.contains(m.page.body,"Chrysalis 1")
 }
+
+test "the overview retains training graphs, live evaluation charts and stage controls once" {
+    let m=Model {}
+    let history=r#"{"protocol":"fresh-60-v4","selection":"","choices":["fresh-60-v4"],"now":50,"runs":[{"revision":"V1","label":"V1","title":"Chrysalis V1","name":"c","status":"done","train":[{"elapsed":5,"loss":4.0}],"evals":[]}],"post":[{"state":{"id":"s","recipe":"broad","stage":"sft","seen":2,"step":1,"total":8}}]}"#
+    m.json=history.clone()
+    assert render(mut m)
+    assert std.text.contains(m.page.body,"Post-training") && std.text.contains(m.page.body,"Supervised fine-tuning")
+    assert std.text.contains(m.page.body,"Pretraining comparisons") && std.text.split(m.page.body,"class='grid watch-grid eval-grid'").len()==2
+    m.opt.archive=history.clone()
+    m.json=r#"{"protocol":"post-v1","selection":"","now":50,"runs":[],"post":[{"state":{"id":"s","recipe":"broad","stage":"sft","seen":2,"step":1,"total":8},"trace":[]}]}"#
+    assert render(mut m)
+    assert std.text.contains(m.page.body,"Saved pretraining runs") && std.text.split(m.page.body,"class='grid watch-grid eval-grid'").len()==2
+}

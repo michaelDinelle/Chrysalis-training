@@ -30,6 +30,7 @@ async function compare(jobs,job) {
     await complete(body,index,job)
   }
 }
+export function generating(){return !!active}
 function stop(){active?.abort();active=null;show("cancel")}
 async function complete(body,index,ctl) {
   try {

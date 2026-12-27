@@ -1,5 +1,7 @@
 namespace lab
 
+const UI_BUILD:str="development"
+
 @derive(std.Json)
 struct History { experiment:u64,bpb:f64 }
 @derive(std.Json)
@@ -66,8 +68,8 @@ fn project(root:str,book:Book,key:str,live:str,t:f64,override:str) -> Board need
     let gpu=if q is .Some(qt) { qt.gpu.clone() } else { "?" }
     let out=Board {protocol:proto.clone(),choices:move choices,now:t,gpu:move gpu,price:rate,rental:move q,records:std.json.object().finish()}
     out.post=post_view(root,book,if proto==RELEASE {key}else{"history"})
+    out.taskPlan=task_plan()
     if proto==RELEASE {
-        out.taskPlan=task_plan()
         // The release masks source rows in place on a separate copy.
         // Read the actual copy's dimensions, never a historical score or audit.
         let ds=Dataset {name:RELEASE.clone(),pools:try {loader(optional_text("$root/native/data.cu"))?} catch {_=>[]}}
@@ -161,17 +163,25 @@ fn state_reply(root:str,req:http.Request,queue:std.sync.Shared<std.sync.Mutex<Qu
     let tag=state_tag(root,protocol,live,b,checks)
     let response_tag=if key=="" {tag.clone()}else{ "W/\"${std.hash.xxh64("$tag-$key",0)}\"" }
     if (req.header("if-none-match") ?? "")==response_tag {
-        return http.Response.bytes(304,[]).with_header("ETag",response_tag).with_header("Cache-Control","no-store").with_header("Vary","Accept-Encoding")
+        return http.Response.bytes(304,[]).with_header("ETag",response_tag).with_header("Cache-Control","no-store").with_header("X-Chrysalis-UI",UI_BUILD).with_header("Vary","Accept-Encoding")
     }
     let board=project(root,b,view,live,now(),std.sys.Env.var("HOURLY_USD") ?? "")?
     board.selection=key.clone()
     board.screening=move checks
     if std.sys.Env.var("CH_DEVICE") is .Some(device) { if device!="" { board.gpu=device.clone() } }
-    let cursor=if protocol==RELEASE {trace_packet(root,mut board,queue,req.header("x-chrysalis-after") ?? "")?}else{""}
+    let cursor=if protocol==RELEASE {trace_packet(root,mut board,queue,req.header("x-chrysalis-after") ?? "")?}else{
+        // Include the current stage's checks on the historical overview
+        // without sending a second copy of its high-frequency trace.
+        if !board.post.is_empty() && !board.post[0].state.finished {
+            let _=trace_packet(root,mut board,queue,"summary")?
+        }
+        ""
+    }
     let body=json(board)
     let compressed=std.text.contains(req.header("accept-encoding") ?? "","gzip")
     let reply=if compressed {
         http.Response.bytes(200,std.compress.gzip.compress_level(body,1)).with_header("Content-Encoding","gzip")
     } else { http.Response.text(200,move body) }
-    reply.with_header("X-Chrysalis-Book",b.key).with_header("X-Chrysalis-After",cursor).with_header("Cache-Control","no-store").with_header("Vary","Accept-Encoding").with_header("ETag",response_tag).with_content_type("application/json")
+    let saved=if protocol==RELEASE && !board.choices.is_empty() {board.choices[0].clone()}else{""}
+    reply.with_header("X-Chrysalis-History",saved).with_header("X-Chrysalis-UI",UI_BUILD).with_header("X-Chrysalis-Book",b.key).with_header("X-Chrysalis-After",cursor).with_header("Cache-Control","no-store").with_header("Vary","Accept-Encoding").with_header("ETag",response_tag).with_content_type("application/json")
 }

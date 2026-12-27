@@ -164,7 +164,7 @@ fn dev_history(state:std.json.DocNode) -> DevHistory {
     let h=DevHistory {}
     let .Some(rows)=state.get("post") else {return h}
     let trail:Vec<u64> = []
-    let id=field(state,"selection")
+    let id=if field(state,"protocol")=="post-v1" {field(state,"selection")}else{""}
     for i in 0..rows.len() {
         let .Some(p)=rows.at(i) else {continue}
         let .Some(s)=p.get("state") else {continue}
@@ -228,7 +228,8 @@ fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<S
     let id=field(s,"id")
     let live=if !rows.is_empty() && rows[rows.len()-1u64].rolling is .Some(t) {t.dev.len()==10}else{false}
     let online=live && !opt.snapshots
-    let proposal=if online {"Latest answer per item · rotating coverage · mixed snapshot weights"}else{sub.clone()}
+    let owner=if id!="" {"${text(s,"recipe")} · ${short_id(id)} · "}else{""}
+    let proposal=if online {"$owner Latest answer per item · mixed snapshots"}else{"$owner$sub"}
     page.body.push("<div class='section evalhead'><h2>Development evaluations</h2><span class='caption'>${esc(proposal)}</span>")
     if live {
         page.body.push("<div class='seg push'>${button("stage-live","Live window",online)}${button("stage-checks","Checkpoints",!online)}</div>")
@@ -238,7 +239,7 @@ fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<S
     for i in 0..10u64 {
         let plot=Plot {id:WATCH_NAMES[i].clone(),axis:"check",link:"checks:$id",height:125.0,points:true,
             checks:h.end,stages:Vec.filled(h.end+1u64,"")}
-        let line=Line {id:id.clone(),label:stage_identity(state),rgb:PINK}
+        let line=Line {id:id.clone(),label:if field(state,"protocol")=="post-v1" {stage_identity(state)}else{field(s,"recipe")},rgb:PINK}
         if online {
             plot.axis=opt.stage_axis.clone()
             plot.link="stream:$id:${plot.axis}"
@@ -402,7 +403,7 @@ fn stage_metrics(mut page:Page,state:std.json.DocNode,p:std.json.DocNode,s:std.j
     let title=if rl {"Training loss · policy"}else{"Training loss"}
     let unit=if base {"nats / position"}else{"nats / target"}
     let sub=if rl {"Signed policy objective · mixed-reward groups"}else if base {"Next token · full vocabulary · raw observations"}else{"Response tokens only · raw observations"}
-    page.body.push("<div class='section watchtitle'><h2>${stage_name(key)}</h2><span>${text(s,"recipe")} · ${short_id(field(s,"id"))}</span>${stage_controls(past,state,opt)}</div>")
+    page.body.push("<div class='section watchtitle'><h2>${if flag(p,"paused") {"Paused experiment"}else{stage_name(key)}}</h2><span>${text(s,"recipe")} · ${short_id(field(s,"id"))}</span>${stage_controls(past,state,opt)}</div>")
     if opt.compare_error {page.body.push("<p class='caution'>Saved comparison unavailable. Retry using Compare.</p>")}
     else if opt.comparison!="" {
         page.body.push("<p class='compare-note'>Saved runs have different data and training budgets. Training objectives can differ. Only full holdout scores use the same BPB definition.</p>")
