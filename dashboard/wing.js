@@ -1,3 +1,4 @@
+const sceneSize=102,ringLimit=16
 const logo="/logo.svg",pad=44,W=660+pad*2,H=473+pad*2,glyphs=" ·:~≈+*#·:+*≈#%@"
 async function silhouette(e){
   const image=new Image();image.src=logo;await image.decode()
@@ -19,7 +20,10 @@ precision highp float;
 uniform vec2 cell,center;
 uniform float width,t,light;
 uniform sampler2D sdf;
-uniform vec3 pointer,ripple;
+uniform vec3 pointer;
+uniform int waveCount;
+uniform vec4 waves[16];
+uniform float inverseLength[16];
 out vec4 result;
 float random(vec2 p){
   vec3 u=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973));
@@ -31,20 +35,33 @@ float noise(vec2 p){
   return mix(mix(random(i),random(i+vec2(1,0)),f.x),mix(random(i+vec2(0,1)),random(i+1.),f.x),f.y);
 }
 void main(){
-  vec2 p=gl_FragCoord.xy*cell,delta=p-ripple.xy;
+  vec2 p=gl_FragCoord.xy*cell;
   vec4 ink;
   vec2 hoverOffset=p-pointer.xy;
   float hover=pointer.z*exp(-dot(hoverOffset,hoverOffset)/3600.);
-  float r=length(delta),age=ripple.z,xwave=(r-265.*(1.-exp(-age)))/50.;
-  float wave=sin(xwave*6.283)*exp(-xwave*xwave)*smoothstep(0.,.25,age)*(1.-smoothstep(.5,3.,age));
-  vec2 q=p-center-4.*wave*delta/max(12.,r);
+  // Analytic surface gradient refracts both the butterfly and the surrounding glyphs.
+  vec2 slope=vec2(0.);
+  float wave=0.;
+  for(int i=0;i<waveCount;i++){
+    vec4 ring=waves[i];
+    vec2 delta=p-ring.xy;
+    float r=length(delta),u=(r-ring.z)*inverseLength[i],v=u+.6;
+    if(abs(v)>3.)continue;
+    float envelope=ring.w*exp(-.9*v*v),z=cos(6.2832*u);
+    slope+=delta/max(r,4.)*envelope*(-6.2832*sin(6.2832*u)-1.8*v*z)*inverseLength[i];
+    wave+=envelope*z;
+  }
+  wave=clamp(wave,-1.,1.);
+  vec2 bend=30.*slope*inversesqrt(1.+12.*dot(slope,slope));
+  vec2 q=p-center-bend;
   q.x/=1.+.018*sin(.9*t);
   vec2 tex=q*660./(width*vec2(${W}.,${H}.))+.5;
   float d=any(lessThan(tex,vec2(0)))||any(greaterThan(tex,vec2(1)))?-64.:(texture(sdf,tex).r*255.-128.)*.5;
   float glow=exp(-pow(max(0.,-d)/29.,2.));
   float shine=exp(-pow(abs(tex.x+.35*tex.y-1.7*fract(t*.11)),2.)*82.);
-  float n=noise(p*.005+vec2(.06*t,.03*t));
-  vec2 flow=p*vec2(.004,.010)+vec2(n*2.,-.12*t);
+  vec2 water=p-3.*bend;
+  float n=noise(water*.005+vec2(.06*t,.03*t));
+  vec2 flow=water*vec2(.004,.010)+vec2(n*2.,-.12*t);
   float sea=pow(max(0.,1.-abs(2.*noise(flow)-1.)),3.);
   float x=.7*sea+.3*noise(flow*2.+n)+.14*wave+.24*hover;
   int glyph=0;
@@ -93,6 +110,8 @@ function shader(gl,code){
 function renderer(gl,d){
   const field=shader(gl,fieldShader),inkProgram=shader(gl,fragment);
   const loc=(name)=>gl.getUniformLocation(field,name);
+  const rings=new Float32Array(4*ringLimit),freq=new Float32Array(ringLimit);
+  const waveCount=loc("waveCount"),waves=loc("waves[0]"),inverseLength=loc("inverseLength[0]");
   gl.useProgram(field);gl.uniform1i(loc("sdf"),1);
   gl.useProgram(inkProgram);
   gl.uniform1i(gl.getUniformLocation(inkProgram,"atlas"),0);
@@ -130,7 +149,11 @@ function renderer(gl,d){
     gl.uniform2f(loc("center"),s.x,s.y);gl.uniform1f(loc("width"),s.wing);
     gl.uniform1f(loc("t"),s.time);gl.uniform1f(loc("light"),+s.light);
     gl.uniform3f(loc("pointer"),s.px,s.py,s.hover);
-    gl.uniform3f(loc("ripple"),s.cx,s.cy,s.age);
+    gl.uniform1i(waveCount,s.count);
+    if(s.count){
+      rings.set(s.values.subarray(22,86));freq.set(s.values.subarray(86));
+      gl.uniform4fv(waves,rings);gl.uniform1fv(inverseLength,freq);
+    }
     gl.drawArrays(gl.TRIANGLES,0,3);
     gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.useProgram(inkProgram);
     gl.viewport(0,0,gl.drawingBufferWidth,gl.drawingBufferHeight);
@@ -152,7 +175,7 @@ function fallback(canvas,d,e,scene){
       if(ptr)e.blood_free(ptr,cap*4)
       cap=want;ptr=e.blood_alloc(cap*4,16)
     }
-    const n=e.dash_cells(scene,25,+light,mask,d.length,ptr,cap)
+    const n=e.dash_cells(scene,sceneSize,+light,mask,d.length,ptr,cap)
     const cells=new Float32Array(e.memory.buffer,ptr,n)
     ctx.setTransform(canvas.width/w,0,0,canvas.height/h,0,0);ctx.clearRect(0,0,w,h)
     ctx.textAlign="center";ctx.textBaseline="middle";ctx.font="bold "+dy+"px ui-monospace, monospace"
@@ -165,21 +188,29 @@ function fallback(canvas,d,e,scene){
 }
 
 export async function mount(e,handle){
-  const layer=document.querySelector(".ocean"),d=await silhouette(e),scene=e.blood_alloc(25*8,16)
+  const layer=document.querySelector(".ocean"),d=await silhouette(e),scene=e.blood_alloc(sceneSize*8,16)
+  new Float64Array(e.memory.buffer,scene,sceneSize).fill(0)
   const motion=matchMedia("(prefers-reduced-motion: reduce)")
   let canvas=document.createElement("canvas"),gl=canvas.getContext("webgl2",{antialias:false,alpha:true,depth:false}),render
   try{render=gl?renderer(gl,d):fallback(canvas,d,e,scene)}
   catch{canvas=document.createElement("canvas");gl=null;render=fallback(canvas,d,e,scene)}
   layer.replaceChildren(canvas)
   canvas.dataset.renderer=gl?"WebGL2":"Canvas"
-  let mx=0,my=0,inside=false,cx=0,cy=0,at=-1e5,dirty=true,frame=0
+  let mx=0,my=0,inside=false,drag=null,dirty=true,frame=0
   const request=()=>{if(!frame&&!document.hidden)frame=requestAnimationFrame(draw)}
   const resize=()=>{dirty=true;request()}
   const pointer=event=>{
     if(motion.matches)return
     mx=event.clientX;my=event.clientY;inside=event.pointerType!=="touch"
-    if(event.target.closest?.(".flight")&&(event.type==="pointerdown"||event.buttons===1&&performance.now()-at>480)){
-      cx=mx;cy=my;at=performance.now()
+    const water=event.target.closest?.(".flight")
+    if(event.type==="pointerdown"&&event.isPrimary&&event.button===0&&water){
+      drag=event.pointerId
+      water.setPointerCapture(drag)
+      e.dash_splash(handle,mx,my,performance.now(),1)
+      resize()
+    }else if(drag===event.pointerId&&event.type==="pointermove"){
+      if(event.buttons&1)e.dash_splash(handle,mx,my,performance.now(),0)
+      else drag=null
     }
     const card=event.target.closest?.(".panel")
     if(card){
@@ -189,11 +220,17 @@ export async function mount(e,handle){
     }
   }
   for(const type of ["pointermove","pointerdown"])window.addEventListener(type,pointer,{passive:true})
-  window.addEventListener("blur",()=>{inside=false})
+  for(const type of ["pointerup","pointercancel","lostpointercapture"])window.addEventListener(type,event=>{
+    if(drag!==event.pointerId)return
+    if(type==="pointerup"&&!motion.matches)e.dash_splash(handle,event.clientX,event.clientY,performance.now(),0)
+    drag=null
+  })
+  window.addEventListener("blur",()=>{inside=false;drag=null})
   document.documentElement.addEventListener("pointerleave",()=>{inside=false})
   window.addEventListener("resize",resize,{passive:true})
-  document.addEventListener("visibilitychange",resize)
-  motion.addEventListener("change",resize)
+  const reset=()=>{inside=false;drag=null;resize()}
+  document.addEventListener("visibilitychange",reset)
+  motion.addEventListener("change",reset)
   const change=new MutationObserver(resize)
   change.observe(document.documentElement,{attributes:true,attributeFilter:["data-theme"]})
   new ResizeObserver(resize).observe(document.querySelector("header"))
@@ -202,20 +239,22 @@ export async function mount(e,handle){
   function draw(ms){
     frame=0
     if(document.hidden)return
-    if(!motion.matches)request()
+    if(motion.matches)dirty=true
+    else request()
     const r=document.querySelector(".flight")?.getBoundingClientRect()
     if(!r?.width||!r.height)return
     const w=layer.clientWidth,h=layer.clientHeight
-    const p=new Float64Array(e.memory.buffer,scene,25)
-    p.set([w,h,r.left,r.top+scrollY,r.width,r.height,ms,mx,my,+inside,at,cx,cy,+motion.matches,+!!gl,+dirty])
-    if(!e.dash_scene(handle,scene,25))return
+    const p=new Float64Array(e.memory.buffer,scene,sceneSize)
+    p.set([w,h,r.left,r.top+scrollY,r.width,r.height,ms,mx,my,+inside,+motion.matches,+!!gl,+dirty])
+    if(!e.dash_scene(handle,scene,sceneSize))return
     dirty=false
     const ratio=Math.min(devicePixelRatio||1,2,Math.sqrt(4e6/(w*h)))
     if(canvas.width!==Math.round(w*ratio)||canvas.height!==Math.round(h*ratio)){
       canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio)
     }
-    const [wing,x,y,time,px,py,hover,age,dx]=new Float64Array(e.memory.buffer,scene+16*8,9)
-    render({width:w,height:h,x,y,wing,time,px,py,cx,cy,hover,age,dx,light:document.documentElement.dataset.theme==="light"})
+    const values=new Float64Array(e.memory.buffer,scene,sceneSize)
+    const [wing,x,y,time,px,py,hover,dx,count]=values.subarray(13,22)
+    render({width:w,height:h,x,y,wing,time,px,py,hover,dx,count,values,light:document.documentElement.dataset.theme==="light"})
   }
   request()
 }

@@ -65,3 +65,36 @@ test "new tokens are escaped and sampling presets come from the model service" {
     let _=play_command(mut p,"cancel","",0)
     assert !editing(p) && p.outs[0].finish=="stopped"
 }
+
+test "a click survives overlapping drag waves and both settle" {
+    let w=Wing {}
+    let p=[0.0f64;102]
+    stroke(mut w,0.0,20.0,0.0,true)
+    stroke(mut w,0.0,20.0,500.0,false)
+    waves(mut w,650.0,false,mut p)
+    assert p[21]==1.0
+    stroke(mut w,102.0,20.0,700.0,false)
+    waves(mut w,850.0,false,mut p)
+    assert p[21]==4.0 && p[22]==0.0 && p[26]==34.0 && p[30]==68.0 && p[34]==102.0
+    assert p[25]>p[29] && p[29]>0.0
+    stroke(mut w,1500.0,20.0,990.0,false)
+    waves(mut w,1200.0,false,mut p)
+    assert p[21]==16.0 && p[22]==0.0
+    waves(mut w,3000.0,false,mut p)
+    assert p[21]==1.0
+    waves(mut w,5100.0,false,mut p)
+    assert p[21]==0.0
+}
+
+test "short drag segments carry distance around corners and reduced motion clears waves" {
+    let w=Wing {}
+    let p=[0.0f64;102]
+    stroke(mut w,50.0,50.0,0.0,true)
+    stroke(mut w,70.0,50.0,40.0,false)
+    stroke(mut w,70.0,64.0,80.0,false)
+    waves(mut w,210.0,false,mut p)
+    assert p[21]==2.0 && p[26]==70.0 && p[27]==64.0
+    waves(mut w,211.0,true,mut p)
+    waves(mut w,212.0,false,mut p)
+    assert p[21]==0.0
+}

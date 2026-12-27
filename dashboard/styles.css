@@ -235,4 +235,4 @@ html{scrollbar-gutter:stable}
 .seam{top:12px;width:1px;background:repeating-linear-gradient(var(--muted) 0 3px,transparent 3px 7px);opacity:.6}
 .pip{width:6px;height:6px;border-radius:50%;transform:translate(-50%,-50%)}
 .selection{top:12px;bottom:27px;background:color-mix(in srgb,var(--ink) 12%,transparent)}
-.hero .flight{pointer-events:auto}
+.hero .flight{pointer-events:auto;touch-action:none;user-select:none;-webkit-user-select:none}

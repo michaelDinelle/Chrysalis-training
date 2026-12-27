@@ -33,36 +33,94 @@ pub fn sdf(mut field: [u32], stride: u32) -> bool {
     true
 }
 
+// Emit one large ring for a press and a smaller wake every 34 CSS pixels.
+// Use distance so a fast sweep and a slow stroke follow the same path.
+const RINGS:u64=16
+const GAP:f64=34.0
+@derive(Copy)
+struct Ring { x:f64=0.0, y:f64=0.0, born:f64= -10000.0, life:f64=0.0 }
 struct Wing {
     last:f64= -1000.0,x:f64=0.0,y:f64=0.0,hover:f64=0.0
+    trail:[Ring;16]=[Ring {};16]
+    tip_x:f64=0.0,tip_y:f64=0.0,tip_ms:f64=0.0,carry:f64=0.0
 }
-// The first sixteen doubles are browser measurements. The rest are
-// normalized shader uniforms shared by both drawing backends.
+fn drop_ring(mut w:Wing,x:f64,y:f64,ms:f64,life:f64) {
+    let slot:u64=0
+    for i in 1..RINGS {
+        if w.trail[i].born+w.trail[i].life < w.trail[slot].born+w.trail[slot].life {slot=i}
+    }
+    w.trail[slot]=Ring {x,y,born:ms,life}
+}
+fn stroke(mut w:Wing,x:f64,y:f64,ms:f64,down:bool) {
+    if down {
+        w.carry=0.0
+        drop_ring(mut w,x,y,ms,5000.0)
+    } else {
+        let dx=x-w.tip_x;let dy=y-w.tip_y
+        let distance=(dx*dx+dy*dy).sqrt()
+        let next=GAP-w.carry
+        while next<=distance && distance>0.0 {
+            let f=next/distance
+            drop_ring(mut w,w.tip_x+dx*f,w.tip_y+dy*f,w.tip_ms+(ms-w.tip_ms)*f,2000.0)
+            next+=GAP
+        }
+        w.carry=clip(distance+GAP-next,0.0,GAP-1e-8)
+    }
+    w.tip_x=x;w.tip_y=y;w.tip_ms=ms
+}
+@export("dash_splash")
+pub fn splash(handle:u64,x:f64,y:f64,ms:f64,down:bool) -> bool {
+    if !ok(x) || !ok(y) || !ok(ms) || x.abs()>100000.0 || y.abs()>100000.0 {return false}
+    let .Some(s)=std.hot.try_box_take<State>(handle) else {return false}
+    defer {std.hot.box_put<State>(handle,move s)}
+    stroke(mut s.model.wing,x,y,ms,down)
+    true
+}
+
+// Pack the live rings once per frame for the shader and Canvas fallback.
+// 0..13 inputs, 13..21 scene, 21 count, 22..86 xy/radius/height, 86..102 inverse wavelength.
+fn waves(mut w:Wing,ms:f64,still:bool,mut p:[f64]) {
+    let n:u64=0
+    for i in 0..RINGS {
+        if still {w.trail[i]=Ring {};continue}
+        let ring=w.trail[i]
+        let age=high(0.0,ms-ring.born)
+        if age>=ring.life {continue}
+        let wake=ring.life==2000.0
+        let front=8.0+(if wake {90.0}else{320.0})*(1.0-(-0.0008*age).exp())
+        let rise=low(1.0,age/(if wake {135.0}else{200.0}))
+        let k=22u64+4u64*n
+        p[k]=ring.x;p[k+1]=ring.y;p[k+2]=front
+        p[k+3]=(if wake {0.5}else{1.0})*(1.0-age/ring.life).pow(1.6)*rise*rise*(3.0-2.0*rise)
+        p[86+n]=1.0/(if wake {30.0}else{44.0+0.06*front})
+        n+=1
+    }
+    p[21]=n.to_f64()
+}
 @export("dash_scene")
 pub fn scene(handle:u64,mut p:[f64]) -> bool {
-    if p.len()!=25 || p[0]<=0.0 || p[1]<=0.0 || p[4]<=0.0 || p[5]<=0.0 {return false}
+    if p.len()!=102 || p[0]<=0.0 || p[1]<=0.0 || p[4]<=0.0 || p[5]<=0.0 {return false}
     let .Some(s)=std.hot.try_box_take<State>(handle) else {return false}
     defer {std.hot.box_put<State>(handle,move s)}
     let dt=p[6]-s.model.wing.last
-    let age=high(0.0,p[6]-p[10])
-    let active=p[9]!=0.0
-    let reduced=p[13]!=0.0
-    let delay:f64=if p[14]==0.0 {120.0}else if active || age<3000.0 {32.0}else{55.0}
-    if p[15]==0.0 && (reduced || dt<delay) {return false}
+    let reduced=p[10]!=0.0
+    let delay:f64=if p[11]==0.0 {120.0}else if p[9]!=0.0 || p[21]>0.0 {32.0}else{55.0}
+    if p[12]==0.0 && (reduced || dt<delay) {return false}
+    let ms=p[6]
+    waves(mut s.model.wing,ms,reduced,mut p)
     if s.model.wing.hover<0.01 {s.model.wing.x=p[7];s.model.wing.y=p[8]}
     let f=1.0-(-clip(dt,0.0,100.0)/65.0).exp()
     s.model.wing.x+=(p[7]-s.model.wing.x)*f
     s.model.wing.y+=(p[8]-s.model.wing.y)*f
     s.model.wing.hover+=(p[9]-s.model.wing.hover)*f
-    s.model.wing.last=p[6]
-    p[16]=low(p[4]*1.07,p[5]*1.42)
-    p[17]=(p[2]+p[4]*0.5).round()
-    p[18]=(p[3]+p[5]*0.5).round()
-    p[19]=if reduced {4.0}else{p[6]/1000.0}
-    p[20]=s.model.wing.x;p[21]=s.model.wing.y
-    p[22]=if reduced {0.0}else{s.model.wing.hover}
-    p[23]=if reduced {100.0}else{age/1000.0}
-    p[24]=if p[16]<330.0 {3.6}else{4.45}
+    s.model.wing.last=ms
+    p[13]=low(p[4]*1.07,p[5]*1.42)
+    p[14]=(p[2]+p[4]*0.5).round()
+    p[15]=(p[3]+p[5]*0.5).round()
+    p[16]=if reduced {4.0}else{ms/1000.0}
+    p[17]=s.model.wing.x;p[18]=s.model.wing.y
+    p[19]=if reduced {0.0}else{s.model.wing.hover}
+    p[20]=if p[13]<330.0 {3.6}else{4.45}
     true
 }
 fn square(x:f64) -> f64 { x*x }
@@ -71,9 +129,9 @@ fn square(x:f64) -> f64 { x*x }
 // visible glyphs. The host translates the tuples into fillText calls.
 @export("dash_cells")
 pub fn cells(p:[f64],light:bool,map:[u8],mut out:[f32]) -> u32 {
-    if p.len()!=25 || p[16]<=0.0 || p[24]<3.0 || map.len()!=748*561 {return 0}
-    let dx=p[24];let dy=dx*1.65;let k=p[16]/660.0
-    let t=p[19];let age=p[23];let mid=265.0*(1.0-(-age).exp())
+    if p.len()!=102 || p[13]<=0.0 || p[20]<3.0 || !(p[21]>=0.0 && p[21]<=16.0) || map.len()!=748*561 {return 0}
+    let dx=p[20];let dy=dx*1.65;let k=p[13]/660.0
+    let t=p[16];let count=p[21].to_u64()
     let scale=k*(1.0+0.018*(0.9*t).sin())
     let glow_at=1.7*(t*0.11-(t*0.11).floor())
     let n:u64=0
@@ -82,16 +140,23 @@ pub fn cells(p:[f64],light:bool,map:[u8],mut out:[f32]) -> u32 {
         let x= -dx*0.5
         while x+dx<p[0] {
             x+=dx
-            let hover=if p[22]<=0.0 {0.0}else{p[22]*((square(x-p[20])+square(y-p[21]))/(-3600.0)).exp()}
-            let wave:f64=0.0;let offset:f64=0.0
-            if age<3.0 {
-                let radius=(square(x-p[11])+square(y-p[12])).sqrt()
-                let u=(radius-mid)/50.0
-                wave=(6.283*u).sin()*(-u*u).exp()*low(1.0,4.0*age)*(1.0-age/3.0)
-                offset=4.0*wave/high(12.0,radius)
+            let hover=if p[19]<=0.0 {0.0}else{p[19]*((square(x-p[17])+square(y-p[18]))/(-3600.0)).exp()}
+            let wave:f64=0.0;let gx:f64=0.0;let gy:f64=0.0
+            for m in 0..count {
+                let off=22u64+4u64*m
+                let ax=x-p[off];let ay=y-p[off+1]
+                let r=(ax*ax+ay*ay).sqrt()
+                let u=(r-p[off+2])*p[86+m]
+                if (u+0.6).abs()>3.0 {continue}
+                let env=p[off+3]*(-0.9*square(u+0.6)).exp()
+                let z=(6.2832*u).cos()
+                let grad=env*(-6.2832*(6.2832*u).sin()-1.8*(u+0.6)*z)*p[86+m]/high(r,4.0)
+                gx+=grad*ax;gy+=grad*ay;wave+=env*z
             }
-            let i=((x-p[17]-offset*(x-p[11]))/scale+374.0).floor()
-            let j=((y-p[18]-offset*(y-p[12]))/k+280.5).floor()
+            let bend=30.0/(1.0+12.0*(gx*gx+gy*gy)).sqrt()
+            wave=clip(wave,-1.0,1.0)
+            let i=((x-p[14]-gx*bend)/scale+374.0).floor()
+            let j=((y-p[15]-gy*bend)/k+280.5).floor()
             let edge=if i>=0.0 && j>=0.0 && i<748.0 && j<561.0 { (map[j.to_u64()*748u64+i.to_u64()].to_f64()-128.0)*0.5 }else{ -64.0 }
             let tone:f64=0.0;let alpha:f64=0.0;let index:f64=0.0
             if edge>= -1.5 {
@@ -102,7 +167,8 @@ pub fn cells(p:[f64],light:bool,map:[u8],mut out:[f32]) -> u32 {
                 alpha=(0.72+0.28*brightness)*low(1.0,depth*4.0)
                 index=(9.0+brightness*6.0).round()
             } else {
-                let v=0.5+0.25*(y*0.053+t*0.6+(0.01*x).sin()*2.2).sin()+0.25*(0.023*x+0.035*y-0.24*t).cos()
+                let sx=x-3.0*gx*bend;let sy=y-3.0*gy*bend
+                let v=0.5+0.25*(sy*0.053+t*0.6+(0.01*sx).sin()*2.2).sin()+0.25*(0.023*sx+0.035*sy-0.24*t).cos()
                 let flow=1.0-(2.0*v-1.0).abs()
                 let glow=(-square(edge/29.0)).exp()
                 index=(4.7*flow*flow*flow+glow*1.5+hover).floor()
