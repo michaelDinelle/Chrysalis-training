@@ -103,3 +103,5 @@ copy (
        where task!='winogrande' and len(string_split(body,' '))<9
     union all select 'math-dev',regexp_replace(q,'\s+',' ','g') from 'dev.jsonl'
 ) to 'prompts.tsv' (format csv,header false,delimiter '\t',quote '');
+-- Monitoring only, never a source of examples or gradients.
+copy (select text from 'raw/wiki-dev.parquet') to 'wiki-dev.jsonl' (format json);

@@ -16,7 +16,7 @@ fn problems(t:Lexicon,file:str,exam:bool) -> Vec<ProblemSet> needs {std.sys.Fs} 
     check(!data.is_empty(),"No reasoning questions")?
     data
 }
-struct Draw {ids:Vec<u16>,offset:u64,done:bool=false}
+struct Draw {ids:Vec<u16>,offset:u64,done:bool=false,entropy:f64=0.0}
 fn sequence(t:Lexicon,r:Draw) -> str {decoded(t,r.ids.slice(r.offset,r.ids.len()),true)}
 fn generate_batch(q:Vec<ProblemSet>,lo:u64,hi:u64,copies:u64,temp:f32,limit:u64,salt:u64) -> Vec<Draw>
     needs {Post} fails {Problem} {
@@ -47,11 +47,16 @@ fn generate_batch(q:Vec<ProblemSet>,lo:u64,hi:u64,copies:u64,temp:f32,limit:u64,
             let n=refs.len()
             if n==0 {continue}
             let out=Vec.filled(n,0i32)
-            check(Post.sample(x.view_of(),cu.view_of(),keys.view_of(),temp,mut out.slice_mut(0,n))==0,"Sampling failed")?
+            let h=Vec.filled(n,0.0f32)
+            let rc=if temp==1.0f32 {Post.rollout(x.view_of(),cu.view_of(),keys.view_of(),mut out.slice_mut(0,n),mut h.slice_mut(0,n))}
+                else {Post.sample(x.view_of(),cu.view_of(),keys.view_of(),temp,mut out.slice_mut(0,n))}
+            check(rc==0,"Sampling failed")?
             for k in 0..n {
                 let id=out[k]
                 check(id>=0 && id<65536,"Invalid sample")?
                 let index=refs[k]
+                check(h[k].is_finite(),"Nonfinite entropy")?
+                paths[index].entropy+=h[k].to_f64()
                 paths[index].ids.push(id.to_u16())
                 paths[index].done=id==0 || id==1
                 if !paths[index].done {active+=1}
@@ -61,15 +66,14 @@ fn generate_batch(q:Vec<ProblemSet>,lo:u64,hi:u64,copies:u64,temp:f32,limit:u64,
     }
     paths
 }
-fn measure_math(t:Lexicon,data:Vec<ProblemSet>,exam:bool,out:str,mut st:TuneState,mut results:Vec<Result>,f:std.os.Fd)
+fn measure_math(t:Lexicon,data:Vec<ProblemSet>,exam:bool,out:str,mut st:TuneState,mut probe:Probe,f:std.os.Fd)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
-    st.total=data.len()
-    let scores=[Result {task:"gsm8k"},Result {task:"math500"}]
+    probe.scores=[Result {task:"gsm8k"},Result {task:"math500"}]
     for count in [1u64,8u64] {
         if count==8 && !exam {break}
         let lo:u64=0
-        while lo<st.total {
-            let hi=minn(st.total,lo+128u64/count)
+        while lo<data.len() {
+            let hi=minn(data.len(),lo+(if count==1 {48u64}else{16u64}))
             let draws=generate_batch(data,lo,hi,count,if count==1 {0.0f32}else{0.85f32},512,1701)?
             for i in lo..hi {
                 let task=data[i].task
@@ -80,44 +84,27 @@ fn measure_math(t:Lexicon,data:Vec<ProblemSet>,exam:bool,out:str,mut st:TuneStat
                     let text=sequence(t,r)
                     let key=canonical(final_text(text))
                     guesses.push(key.clone())
-                    st.samples+=1;st.targets+=r.ids.len()-r.offset
+                    if probe.ordinal==0 {st.samples+=1;st.targets+=r.ids.len()-r.offset}
                     evidence_line(f,"{\"task\":\"$task\",\"i\":$i,\"draws\":$count,\"index\":$b,\"response\":${json(text)},\"answer\":${json(key)}}")?
                 }
                 let key=data[i].key
                 if count==1 {
-                    scores[j].n+=1;st.seen+=1
-                    if guesses[0]==key {scores[j].hits+=1;st.correct+=1}
+                    probe.scores[j].n+=1;if probe.ordinal==0 {st.seen+=1}
+                    if guesses[0]==key {probe.scores[j].hits+=1;if probe.ordinal==0 {st.correct+=1}}
                 } else {
-                    scores[j].draws+=8
-                    if majority(guesses,4)==key {scores[j].vote4+=1}
-                    if majority(guesses,8)==key {scores[j].vote8+=1}
-                    if guesses.contains(key) {scores[j].pass8+=1}
+                    probe.scores[j].draws+=8
+                    if majority(guesses,4)==key {probe.scores[j].vote4+=1}
+                    if majority(guesses,8)==key {probe.scores[j].vote8+=1}
+                    if guesses.contains(key) {probe.scores[j].pass8+=1}
                 }
             }
-            lo=hi;st.step+=1
-            tune_log(out,mut st)?
+            lo=hi;if probe.ordinal==0 {st.step+=1}
+            probe_tick(out,mut st,mut probe,if count==1 {"Greedy math"}else{"Eight samples"},lo,data.len())?
         }
     }
     for j in 0..2u64 {
-        check(scores[j].n>0 && (!exam || (scores[j].n==EXAM_N[j] && scores[j].draws==scores[j].n*8u64)),"Incomplete generation suite")?
-        results.push(scores[j].clone())
+        check(probe.scores[j].n>0 && (if exam {probe.scores[j].n==EXAM_N[j] && probe.scores[j].draws==probe.scores[j].n*8u64}else{probe.scores[j].n==DEV_MATH[j]}),"Incomplete generation suite")?
     }
-}
-fn examine(root:str,dir:str,out:str,exam:bool,mut st:TuneState) needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
-    let t=lexicon(root)?
-    let f=std.sys.Fs.open("$out/answers.jsonl",.CreateNew)?
-    defer {std.sys.Fs.close(move f) ?? ()}
-    let result:Vec<Result> = []
-    let rows=if exam {"$dir/exam.jsonl"}else{"$dir/dev.clean"}
-    let labels=if exam {"$dir/exam.jsonl"}else{"$dir/choice-dev.jsonl"}
-    let data=problems(t,rows,exam)?
-    tune_log(out,mut st)?
-    measure_math(t,data,exam,out,mut st,mut result,f)?
-    choices(t,labels,!exam,mut result,f)?
-    check(result.len()==8,"Incomplete comparison")?
-    std.sys.Fs.sync(f,.Stable)?
-    std.sys.Fs.write_atomic("$out/measurements",json(result))?
-    log_line(json(result))?
 }
 // One on-policy REINFORCE update per packed group of prompts. This is
 // leave-one-out credit, without clipping, reward models or test feedback.
@@ -134,6 +121,7 @@ fn reinforce(root:str,dir:str,out:str,mut st:TuneState)
     defer {std.sys.Fs.close(move f) ?? ()}
     st.total=q.len()
     let k:u64=8
+    let next=1u64
     let limit:u64=256
     tune_log(out,mut st)?
     while st.seen<q.len() {
@@ -146,21 +134,31 @@ fn reinforce(root:str,dir:str,out:str,mut st:TuneState)
             space-=need;end+=1
         }
         check(end>begin,"RL prompt too long")?
+        let began=now()
         let paths=generate_batch(q,begin,end,k,1.0f32,limit,22175037)?
+        st.signal.gen_s+=now()-began
         let batch=TuneBatch {}
         for i in begin..end {
+            let bucket=if q[i].task=="gsm8k" {0u64}else{1u64}
             let hit:Vec<bool> = []
             let wins:u64=0
             let start=(i-begin)*k
             for j in 0..k {
                 let p:view Draw=paths[start+j]
                 let answer=canonical(final_text(sequence(t,p)))
+                st.signal.gen+=p.ids.len()-p.offset
+                st.signal.context+=p.ids.len()
+                st.signal.entropy+=p.entropy
+                if !p.done {st.signal.cut+=1}
+                if p.done && answer!="" {st.signal.parsed+=1}
                 let valid=p.done && answer!="" && answer==q[i].key
                 if valid {wins+=1}
                 hit.push(valid)
             }
             evidence_line(f,"{\"prompt\":$i,\"wins\":$wins,\"n\":$k,\"update\":${st.step}}")?
             st.samples+=k;st.correct+=wins;st.seen+=1
+            st.signal.wins[wins]+=1;st.signal.sources[bucket]+=1
+            st.signal.by_task[bucket]+=k;st.signal.passed[bucket]+=wins
             if wins==0 || wins==k {continue}
             st.groups+=1
             for j in 0..k {
@@ -170,8 +168,11 @@ fn reinforce(root:str,dir:str,out:str,mut st:TuneState)
         }
         if batch.targets>0 {
             let p=st.seen.to_f64()/st.total.to_f64()
+            let before=now()
             learn(batch,mut st,0.000003*minf(1.0,(st.step+1u64).to_f64()/12.0)*(1.0-0.85*p))?
+            st.signal.train_s+=now()-before
         }
+        checkpoint_eval(t,dir,out,mut st,mut next)?
         tune_log(out,mut st)?
     }
     std.sys.Fs.sync(f,.Stable)?

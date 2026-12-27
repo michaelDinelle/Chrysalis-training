@@ -6,7 +6,10 @@ const RELEASE:str="post-v1"
 const POST_COLS:str="targets\texamples\trollouts\trewarded\tmixed_groups\tgsm8k_acc\tgsm8k_maj8\tmath500_acc\tmath500_maj4\tmath500_maj8\tmath500_pass8\tarc_challenge_acc\tarc_challenge_norm\tsciq_acc\tsciq_norm\tarc_easy_acc\tarc_easy_norm\twinogrande_acc\thellaswag_acc\thellaswag_norm\tpiqa_acc\tpiqa_norm"
 const POST_FIELDS:u64=22
 @derive(std.Json)
-struct PostRecord {state:TuneState,rate:f64,scores:Vec<Result> = []}
+struct PostRecord {
+    state:TuneState,rate:f64,scores:Vec<Result> = []
+    checks:Vec<Probe> = [],wiki:Language=Language {},frozen:Vec<str> = []
+}
 fn tune_index(b:Book,id:str) -> u64 {
     for i in 0..b.post.len() {if b.post[i].state.id==id {return i}}
     NONE
@@ -35,11 +38,36 @@ fn post_line(p:PostRecord) -> str {
         description:if status=="bench" {"Chrysalis 1"}else if status=="dev" {"Development only"}else{"Post-training"}
         recipe:s.recipe.clone(),protocol:RELEASE.clone(),engine:"native",diag_state:"complete"
     }
+    if p.frozen.len()==6 {
+        r.val_bpb=p.frozen[0].clone();r.core=p.frozen[1].clone();r.mmlu_bpb=p.frozen[2].clone()
+        r.gsm8k_bpb=p.frozen[3].clone();r.math_bpb=p.frozen[4].clone();r.humaneval_bpb=p.frozen[5].clone()
+    }
     let values=post_counts(p.scores)
     "${encode(r,true)}\t${s.targets}\t${s.seen}\t${s.samples}\t${s.correct}\t${s.groups}\t${std.text.join(values,"\t")}"
 }
 fn natural(s:str) -> u64 fails {Problem} {
     std.num.parse_u64(s) ?? fail .Invalid {msg:"Invalid post-training count"}
+}
+fn read_counts(v:Vec<str>,exam:bool) -> Vec<Result> fails {Problem} {
+    let xs:Vec<Result> = []
+    let k:u64=38
+    for i in 0..8u64 {
+        let pair=std.text.split(v[k],"/")
+        check(pair.len()==2,"Expected a correct/total pair")?
+        let x=Result {task:SUITE[i].clone(),hits:natural(pair[0])?,n:natural(pair[1])?}
+        k+=1
+        if i<2 {
+            if exam {
+                x.draws=8u64*x.n
+                if i==1 {x.vote4=integer(std.text.split(v[k],"/")[0]);k+=1}
+                x.vote8=integer(std.text.split(v[k],"/")[0]);k+=1
+                if i==1 {x.pass8=integer(std.text.split(v[k],"/")[0]);k+=1}
+            } else {k+=if i==1 {3u64}else{1u64}}
+        } else if i!=5 {x.norm=integer(std.text.split(v[k],"/")[0]);k+=1}
+        else {x.norm=x.hits}
+        xs.push(move x)
+    }
+    xs
 }
 fn load_post(row:Row,v:Vec<str>) -> PostRecord fails {Problem} {
     let stage=row.status.clone()
@@ -50,25 +78,16 @@ fn load_post(row:Row,v:Vec<str>) -> PostRecord fails {Problem} {
         samples:natural(v[35])?,correct:natural(v[36])?,groups:natural(v[37])?,finished:true }
     let record=PostRecord {state:move state,rate:decimal(row.usd_h)}
     if exam || stage=="dev" {
-        let k:u64=38
-        for i in 0..8u64 {
-            let pair=std.text.split(v[k],"/")
-            check(pair.len()==2,"Expected a correct/total pair")?
-            let x=Result {task:SUITE[i].clone(),hits:natural(pair[0])?,n:natural(pair[1])?}
-            k+=1
-            if i<2 {
-                if exam {
-                    x.draws=8u64*x.n
-                    if i==1 {x.vote4=integer(std.text.split(v[k],"/")[0]);k+=1}
-                    x.vote8=integer(std.text.split(v[k],"/")[0]);k+=1
-                    if i==1 {x.pass8=integer(std.text.split(v[k],"/")[0]);k+=1}
-                } else {k+=if i==1 {3u64}else{1u64}}
-            } else if i!=5 {x.norm=integer(std.text.split(v[k],"/")[0]);k+=1}
-            else {x.norm=x.hits}
-            record.scores.push(move x)
+        record.scores=read_counts(v,exam)?
+        if exam && row.val_bpb!="" {
+            check(complete(row),"Incomplete frozen diagnostics")?
+            record.frozen=v.slice(3,9)
         }
     }
-    check(post_line(record)==std.text.join(v,"\t"),"Invalid post-training fields or denominators")?
+    record.wiki=language_read(v)?
+    let actual=post_line(record)
+    if v.len()==57 {actual.push(language_line(record.wiki))}
+    check(actual==std.text.join(v,"\t"),"Invalid post-training fields or denominators")?
     record
 }
 fn valid_post(book:Book,r:PostRecord) fails {Problem} {
@@ -108,6 +127,7 @@ fn collect_post(root:str,id:str) needs {std.sys.Fs,std.sys.Process} fails {Probl
         let _=plain_file("$dir/answers.jsonl")?
         p.scores=std.json.decode<Vec<Result>>(plain_text("$dir/measurements")?) ?? fail .Invalid {msg:"Invalid measurements"}
     }
+    attach_results(dir,mut p)?
     let writer=write_lock(root)?
     defer {std.sys.Fs.close(move writer) ?? ()}
     let book=ledger(root)?
@@ -133,9 +153,81 @@ fn live_post(root:str) -> str needs {std.sys.Fs} {
     if run_id(id) {id}else{""}
 }
 @derive(std.Json)
-struct StagePoint {minute:f64,value:f64}
+struct RolloutPoint {
+    entropy:f64,length:f64,context:f64,truncated:f64,parsed:f64,mixed:f64,zero:f64,perfect:f64,
+    generation:f64,update:f64,policy:f64,graded:u64,correct:u64
+}
 @derive(std.Json)
-struct PostView {params:u64=0,blocks:f64=0.0,trace:Vec<StagePoint> = [],state:TuneState, scores:Vec<Result> = [], rate:f64=0.0, deletionKey:str="", name:str, title:str}
+struct StagePoint {
+    minute:f64,step:u64,positions:u64,value:f64,lr:f64,grad:f64,updated:bool
+    speed:f64=0.0,step_ms:f64=0.0,rollout:Option<RolloutPoint> = .None
+}
+@derive(std.Json)
+struct PostView {
+    params:u64=0,blocks:f64=0.0,trace:Vec<StagePoint> = [],state:TuneState,
+    scores:Vec<Result> = [],rate:f64=0.0,deletionKey:str="",name:str,title:str,
+    checks:Vec<Probe> = [],wiki:Language=Language {},frozen:Vec<str> = []
+    start:Option<Probe> = .None,reference:Vec<f64> = [],backup:u64=0
+}
+fn ratio(v:f64,n:f64) -> f64 {if n>0.0 {v/n}else{0.0}}
+fn post_sample(s:TuneState,old:TuneState) -> StagePoint {
+    let a:view Signals=s.signal;let b:view Signals=old.signal
+    let time=s.elapsed-old.elapsed-(a.eval_s-b.eval_s)
+    let rl=s.stage=="rl"
+    let y=if rl {100.0*ratio(s.correct.to_f64(),s.samples.to_f64())}else{s.loss}
+    let p=StagePoint {minute:s.elapsed/60.0,step:s.step,positions:s.slots,value:y,lr:s.lr,grad:s.grad,updated:s.step>old.step}
+    let delta=s.slots.to_f64()-old.slots.to_f64()
+    if !rl {
+        p.speed=ratio(delta,time)
+        p.step_ms=ratio(1000.0*time,s.step.to_f64()-old.step.to_f64())
+    } else if s.samples>old.samples {
+        let samples=s.samples-old.samples;let groups=s.seen-old.seen
+        let tokens=a.gen-b.gen
+        let dt=a.gen_s-b.gen_s;let train=a.train_s-b.train_s
+        p.speed=ratio(tokens.to_f64(),dt)
+        p.step_ms=1000.0*time
+        p.rollout=.Some(RolloutPoint {
+            entropy:ratio(a.entropy-b.entropy,tokens.to_f64()),length:ratio(tokens.to_f64(),samples.to_f64()),
+            context:ratio((a.context-b.context).to_f64(),samples.to_f64()),
+            truncated:100.0*ratio((a.cut-b.cut).to_f64(),samples.to_f64()),
+            parsed:100.0*ratio((a.parsed-b.parsed).to_f64(),samples.to_f64()),
+            mixed:100.0*ratio((s.groups-old.groups).to_f64(),groups.to_f64()),
+            zero:100.0*ratio((a.wins[0]-b.wins[0]).to_f64(),groups.to_f64()),
+            perfect:100.0*ratio((a.wins[8]-b.wins[8]).to_f64(),groups.to_f64()),
+            generation:dt,update:train,policy:s.loss,graded:samples,correct:s.correct-old.correct
+        })
+    }
+    p
+}
+fn reference_point(b:Book,parent:str) -> Option<Probe> {
+    if parent=="" {return .None}
+    for i in 0..b.post.len() {
+        let p:view PostRecord=b.post[b.post.len()-1u64-i]
+        if p.state.id==parent && !p.checks.is_empty() {return .Some(p.checks[p.checks.len()-1u64].clone())}
+        if p.state.parent==parent && p.state.stage=="dev" && p.scores.len()==8 {
+            return .Some(Probe {ordinal:0,step:0,examples:0,slots:0,at:0.0,finished:true,
+                wiki:p.wiki.clone(),scores:p.scores.clone()})
+        }
+    }
+    .None
+}
+fn recovery_step(root:str,id:str) -> u64 needs {std.sys.Fs} {
+    let file="$root/runs/$id/resume/sampler"
+    let f=try {std.sys.Fs.open(file,.ReadNonBlockNoFollow)?} catch {_=>return 0}
+    defer {std.sys.Fs.close(move f) ?? ()}
+    let b=std.bytes.Bytes.with_capacity(4)
+    if (std.sys.Fs.read_at(f,656,4,mut b) ?? 0u64)!=4 {return 0}
+    std.bytes.load_u32_le(b.view_of(),0).to_u64()
+}
+@derive(std.Json)
+struct TaskPlan {task:str,dev:u64,official:u64}
+fn task_plan() -> Vec<TaskPlan> {
+    let tasks:Vec<TaskPlan> = []
+    for i in 0..8u64 {
+        tasks.push(TaskPlan {task:SUITE[i].clone(),dev:if i<2 {DEV_MATH[i]}else{DEV_N[i-2u64]},official:EXAM_N[i]})
+    }
+    tasks
+}
 fn post_view(root:str,b:Book) -> Vec<PostView> needs {std.sys.Fs} {
     let list:Vec<PostView> = []
     let live=live_post(root)
@@ -150,28 +242,54 @@ fn post_view(root:str,b:Book) -> Vec<PostView> needs {std.sys.Fs} {
         let p:view PostRecord=b.post[b.post.len()-1u64-i]
         let id=p.state.id.clone()
         let key=identity("$root/runs/$id")
-        list.push(PostView {state:p.state.clone(),scores:p.scores.clone(),name:id.clone(),title:"Chrysalis · ${p.state.stage}",
+        list.push(PostView {state:p.state.clone(),scores:p.scores.clone(),checks:p.checks.clone(),wiki:p.wiki.clone(),frozen:p.frozen.clone(),name:id.clone(),title:"Chrysalis · ${p.state.stage}",
             rate:p.rate,deletionKey:if key!="" {key.clone()}else{b.key.clone()}})
     }
     for i in 0..list.len() {
         let s=list[i].state.clone()
+        let live_run=!s.finished
+        if s.stage=="bench" {
+            for k in 0..8u64 {list[i].reference.push(published_number(k))}
+        }
         if !fitted(s.stage) {continue}
         if s.stage=="base" && s.step>0 && s.recipe=="iris16" {
-            // The GPU checks the exact count on every update. Resolve the
-            // block split from the archived recipe, as for the timed runs.
             list[i].params=RELEASE_PARAMS
             let recipe=optional_text("$root/runs/${s.id}/source/recipe.env")
             let v=object(recipe_map(recipe))
-            if block_use(v.root(),RELEASE_PARAMS.to_f64(),Inspect {}) is .Some(b) {list[i].blocks=b.base+b.extra}
-        }
-        let items=object(log_array(last_lines("$root/runs/${s.id}/log.jsonl",4194304)))
-        let rows=items.root()
-        let it=rows.elems()
-        while it.next(rows) is .Some(v) {
-            if field(v,"id")!=s.id || uint(v,"step")==0 || flag(v,"finished") {continue}
-            let y=if s.stage=="rl" {100.0*num(v,"correct")/num(v,"samples")}else{num(v,"loss")}
-            let x=num(v,"elapsed")/60.0
-            if finite(y) && finite(x) && x>0.0 {list[i].trace.push(StagePoint {minute:x,value:y})}
+            if block_use(v.root(),RELEASE_PARAMS.to_f64(),Inspect {}) is .Some(block) {list[i].blocks=block.base+block.extra}
+            list[i].backup=recovery_step(root,s.id)
+        } else {list[i].start=reference_point(b,s.parent)}
+        // Stage endpoints are canonical. Logs only supply the observed path
+        // and in-flight measurements for a single lock owner.
+        let old=TuneState {id:s.id.clone(),parent:s.parent.clone(),stage:s.stage.clone(),recipe:s.recipe.clone(),started:s.started}
+        let raw=last_lines("$root/runs/${s.id}/log.jsonl",16777216)
+        for line in std.text.split(raw,"\n") {
+            if line=="" {continue}
+            let read=std.json.decode<TuneState>(line) ?? continue
+            if read.id!=s.id || read.stage!=s.stage || read.elapsed<0.0 {continue}
+            if read.evaluation is .Some(q) {
+                if live_run && q.finished && q.ordinal==list[i].checks.len()+1u64 {
+                    list[i].checks.push(q.clone())
+                }
+                continue
+            }
+            if read.finished {
+                if !live_run {list[i].state.signal=read.signal.clone()}
+                continue
+            }
+            // On recovery, cut the abandoned tail at the actual saved step.
+            if read.elapsed<old.elapsed || read.seen<old.seen {
+                while !list[i].trace.is_empty() && list[i].trace[list[i].trace.len()-1u64].step>read.step {
+                    let n=list[i].trace.len()-1u64
+                    list[i].trace.truncate(n)
+                }
+                old=move read
+                continue
+            }
+            if read.seen>old.seen && read.elapsed>old.elapsed && read.signal.wins.len()==9 && old.signal.wins.len()==9 {
+                list[i].trace.push(post_sample(read,old))
+            }
+            old=move read
         }
     }
     list
@@ -199,7 +317,7 @@ fn post_parent(root:str,st:TuneState) needs {std.sys.Fs,std.sys.Env} fails {Prob
     }
     if st.stage=="bench" {
         check(k!=NONE && b.post[k].state.stage!="base","Choose supervised or RL weights")?
-        let checked=false
+        let checked=b.post[k].checks.len()==4 && b.post[k].checks[3].step==b.post[k].state.step
         for x in b.post {
             if x.state.parent!=st.parent {continue}
             if x.state.stage=="dev" {checked=true}
@@ -227,10 +345,99 @@ fn audit_post(root:str) needs {std.sys.Fs} fails {Problem} {
     let b=ledger(root)?
     for p in b.post {
         check_post_files(root,p)?
+        if !p.checks.is_empty() || p.wiki.tokens>0 {
+            let check_copy=PostRecord {state:p.state.clone(),rate:p.rate,scores:p.scores.clone()}
+            attach_results("$root/runs/${p.state.id}",mut check_copy)?
+            check(post_lines(check_copy,true)==post_lines(p,true),"Changed post-training checkpoint evidence")?
+        }
         let .Some(last)=stage_tail("$root/runs/${p.state.id}") else { fail .Invalid {msg:"Missing stage trace"} }
         check(last.finished && last.id==p.state.id && last.stage==p.state.stage && last.recipe==p.state.recipe &&
             last.step==p.state.step && last.elapsed==p.state.elapsed && last.slots==p.state.slots && last.targets==p.state.targets &&
             last.samples==p.state.samples && last.seen==p.state.seen && last.correct==p.state.correct && last.groups==p.state.groups,
             "Different post-training trace for ${p.state.id}")?
+    }
+}
+
+
+const WATCH:str="wiki103_nats\twiki103_accuracy"
+fn monitors(b:Book) -> bool {
+    for p in b.post {if p.wiki.tokens>0 || !p.checks.is_empty() {return true}}
+    false
+}
+fn language_line(w:Language) -> str {
+    if w.tokens==0 {"\t-\t-"}else{"\t${compact_number(w.nll)}\t${w.hits}/${w.tokens}"}
+}
+fn language_read(v:Vec<str>) -> Language fails {Problem} {
+    if v.len()==55 || v[55]=="-" {return Language {}}
+    let parts=std.text.split(v[56],"/")
+    check(parts.len()==2 && positive(v[55]),"Invalid WikiText measurement")?
+    let w=Language {nll:decimal(v[55]),hits:natural(parts[0])?,tokens:natural(parts[1])?}
+    check(w.tokens>0 && w.tokens<=WIKI_SLOTS && w.hits<=w.tokens,"Invalid WikiText coverage")?
+    w
+}
+fn report_line(owner:TuneState,q:Probe) -> str {
+    let row=Row {
+        run:owner.id.clone(),parent:owner.parent.clone(),status:"dev-point",steps:"${q.step}",tokens:"${q.slots}",
+        seconds:compact_number(q.at),diag_s:compact_number(q.elapsed),diag_state:"complete",gpu:GPU,
+        description:"Development · ${q.ordinal*25u64}%",recipe:owner.recipe.clone(),engine:"native",protocol:RELEASE
+    }
+    "${encode(row,true)}\t-\t${q.examples}\t-\t-\t-\t${std.text.join(post_counts(q.scores),"\t")}${language_line(q.wiki)}"
+}
+fn post_lines(p:PostRecord,observe:bool) -> str {
+    let s=post_line(p)
+    if observe {s.push(language_line(p.wiki))}
+    s.push("\n")
+    for q in p.checks {s.push(report_line(p.state,q));s.push("\n")}
+    s
+}
+fn validate_point(p:PostRecord,q:Probe) fails {Problem} {
+    let s:view TuneState=p.state
+    check((s.stage=="sft" || s.stage=="rl") && q.finished && q.ordinal==p.checks.len()+1u64 && q.ordinal<=4 &&
+        q.step>0 && q.step<=s.step && q.examples*4u64>=s.total*q.ordinal && q.examples<=s.total &&
+        q.slots<=s.slots && q.at>0.0 && q.elapsed>0.0 && q.at+q.elapsed<=s.elapsed+0.001 &&
+        q.scores.len()==8 && q.wiki.tokens>0 && q.wiki.tokens<=WIKI_SLOTS && q.wiki.hits<=q.wiki.tokens &&
+        finite(q.wiki.nll) && q.wiki.nll>0.0,"Invalid development checkpoint")?
+    if !p.checks.is_empty() {
+        let last:view Probe=p.checks[p.checks.len()-1u64]
+        check(q.examples>last.examples && q.at>=last.at+last.elapsed && q.step>=last.step,"Bad evaluation ordering")?
+    }
+    for i in 0..8u64 {
+        let r:view Result=q.scores[i]
+        check(r.task==SUITE[i] && r.n>0 && r.hits<=r.n && r.norm<=r.n && r.draws==0 &&
+            (if i<2 {r.n==DEV_MATH[i]}else{r.n==DEV_N[i-2u64]}),"Incomplete development task")?
+    }
+}
+fn read_point(mut b:Book,r:Row,v:Vec<str>) fails {Problem} {
+    check(!b.post.is_empty() && v.len()==57,"Orphan development point")?
+    let i=b.post.len()-1u64
+    let q=Probe {ordinal:b.post[i].checks.len()+1u64,step:natural(r.steps)?,examples:natural(v[34])?,slots:natural(r.tokens)?,
+        at:decimal(r.seconds),elapsed:decimal(r.diag_s),task:"Complete",done:8,total:8,finished:true,
+        wiki:language_read(v)?,scores:read_counts(v,false)?}
+    validate_point(b.post[i],q)?
+    check(std.text.join(v,"\t")==report_line(b.post[i].state,q),"Wrong owner or coverage of development point")?
+    b.post[i].checks.push(move q)
+}
+fn eval_events(dir:str) -> Vec<Probe> needs {std.sys.Fs} fails {Problem} {
+    let values:Vec<Probe> = []
+    for line in json_lines("$dir/log.jsonl")? {
+        if !std.text.contains(line,"\"evaluation\":{") {continue}
+        let row=std.json.decode<TuneState>(line) ?? fail .Invalid {msg:"Unreadable evaluation telemetry"}
+        if row.evaluation is .Some(q) && q.finished {values.push(q.clone())}
+    }
+    values
+}
+fn attach_results(dir:str,mut p:PostRecord) needs {std.sys.Fs} fails {Problem} {
+    let kind=p.state.stage
+    if kind=="base" {return}
+    let events=eval_events(dir)?
+    if kind=="sft" || kind=="rl" {
+        check(events.len()==4,"Missing a development checkpoint")?
+        for q in events {validate_point(p,q)?;p.checks.push(q.clone())}
+        check(p.checks[3].step==p.state.step && p.checks[3].examples==p.state.total,"Missing final development point")?
+    } else {
+        check(events.len()==1 && events[0].ordinal==0 &&
+            post_counts(events[0].scores)==post_counts(p.scores),"Score record differs from evaluation")?
+        p.wiki=events[0].wiki.clone()
+        if kind=="bench" {p.frozen=score_fields(dir)?}
     }
 }

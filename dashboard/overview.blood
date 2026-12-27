@@ -60,6 +60,7 @@ fn overview(mut page: Page,state: std.json.DocNode,runs: std.json.DocNode,sel: S
     let cohort=field(state,"protocol")
     let pick=dataset(cohort)
     let brief=cohort=="standalone"
+    if count(state,"post")>0 {post_page(mut page,state,opt)}
     if sel.live==NONE {
         let rises: u64=0
         let total: u64=0
@@ -70,7 +71,7 @@ fn overview(mut page: Page,state: std.json.DocNode,runs: std.json.DocNode,sel: S
         }
         if total!=0 { page.body.push("<p class='insight'>Validation BPB rose between minutes 15 and 30 in <b>$rises of $total</b> runs · $pick</p>") }
     }
-    page.body.push("<div class='section'><h2>Measurements</h2><select aria-label='Saved comparison' data-option='cohort'>")
+    page.body.push("<div class='section'><h2>Pretraining comparisons</h2><select aria-label='Saved comparison' data-option='cohort'>")
     if state.get("choices") is .Some(values) {
         let it=values.elems()
         while it.next(values) is .Some(choice) {
@@ -97,7 +98,6 @@ fn overview(mut page: Page,state: std.json.DocNode,runs: std.json.DocNode,sel: S
     let note=if warnings(state,cohort) { "overlap warning (see Data)" } else { "lower is better" }
     scores(mut page,runs,sel,opt,brief,"Validation loss","$pick · held-out BPB · $note")
     page.body.push("</div>")
-    if cohort=="fresh-60-v4" { post_page(mut page,state,opt) }
     if sel.measured.len()>0 { results(mut page,runs,state,sel) }
     page.body.push("<div class='section'><h2>Diagnostics</h2><span>$pick · reported separately from selection</span></div><section class='grid diagnostics'>")
     if cohort=="fresh-60-v4" {page.body.push("<p class='caution exposure'>Public question overlap was found in this cohort. Treat its diagnostics as exploratory. The release uses a separately screened copy.</p>")}

@@ -107,6 +107,18 @@ Each step below is an independent operation on the rental. Setup and the web app
 
 Use the emitted run ID at each handoff. Allow space for both a pristine and a screened set of training files and for recovery checkpoints. Only the final public evaluation populates the comparison above. A development result cannot fill an official score. Post-training rows in `results.tsv` never enter the four pretraining series or select their champion.
 
+## Live evaluations
+
+In Overview, the release card follows one stage at a time. Its plots use actual reports from the worker. Switch between elapsed minutes, optimizer updates and positions, or drag to zoom. The recovery checkpoint indicator comes from the saved sampler. No dashboard request schedules evaluation or loads a model.
+
+During supervised learning and reinforcement learning, the worker evaluates the current weights after the first whole batch crossing 25%, 50%, 75% and 100% of the stage's examples. These are in-memory checks at fixed weights. The optimizer waits, and the displayed cost includes grading. The latest partial counts have their own progress indicator. Only complete checks become points. The charts show the parent at zero when its full development result is available on the same split.
+
+* The fixed development set has 224 GSM8K and 181 MATH training-split questions held out before augmentation. The six multiple-choice splits contain 4,941 examples. Development checks use greedy generation, and never majority voting.
+* [WikiText-103](https://huggingface.co/datasets/Salesforce/wikitext) tracks full-vocabulary token loss and top-1 accuracy on its raw validation split with a 131,072-position budget. This follows the [reference's evaluation budget](https://github.com/CyberTofue/Superintelligence-1/blob/078be52ccd99e4c573dd8d702293bd53bb841727/data.py#L467-L487) with boundary masking and the Chrysalis tokenizer. Treat this as a language diagnostic. It was added after pretraining started, and token losses from different tokenizers cannot be ranked directly.
+* The public tasks and the existing six-metric suite run against frozen weights. Their scores never feed the optimizer. A repeated training ID in `results.tsv` with status `dev-point` names a measurement of that stage, with the exact sample count and evaluation time. It never creates a second architecture.
+
+The [MiMo RL portal](https://mimo.xiaomi.com/rl/) informed the split between training traces, the rollout feed and measured outcomes. A relative reward update needs both successes and failures within a prompt. Overview shows that fraction along with generation time, response length, clipping at the token limit, parse rate and entropy of the full policy distribution.
+
 ## Live interfaces
 
 `make app` builds a single native Blood server, a WebAssembly client and the isolated GPU workers. [Blood’s browser host](https://github.com/anomalyco/blood/tree/f3fc22cb0beab5bef698feaf274a7d472deb61af/pkg/ui/web) draws the charts. Browser bindings handle input, accessibility, networking and graphics. Both services bind to loopback. Overview combines the pretraining and post-training cards. The dashboard reads measured scores from the same [results reader](control/results.blood) as the graph and playground. The live clock is an estimate between trainer samples.

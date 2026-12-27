@@ -32,8 +32,12 @@ else
         tail -1 "$base/log.jsonl" | grep -Fq '"finished":true'
     fi
     [[ -f "$checkpoint/model" && ! -L "$checkpoint" && ! -L "$checkpoint/model" ]]
-    if [[ -s $base/source/native/post.cuh ]];then engine=$base/source;fi
-    env_args+=(CH_SECONDS=3600 CH_ROWS=8 CH_FP4=0 CH_CLIP=1 CH_GRAPH=1)
+    # New monitoring entry points wrap the published forward pass. Refuse
+    # to use the current ABI with different parent model kernels.
+    if [[ -s $base/source/native/post.cuh ]];then
+        diff -qr --exclude=post.cuh "$base/source/native" "$engine/native"
+    fi
+    env_args+=("CH_EVAL=$PWD/data/eval.bin" CH_SECONDS=3600 CH_ROWS=8 CH_FP4=0 CH_CLIP=1 CH_GRAPH=1)
     if [[ $stage == rl || $stage == sft ]];then
         env_args+=("CH_RESUME=$checkpoint")
     else

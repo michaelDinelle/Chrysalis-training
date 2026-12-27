@@ -1,0 +1,255 @@
+namespace board
+
+// Time and update views move every related plot together. Development
+// measurements remain discrete and always show the true measured value.
+const PINK:u32=0xe96399u32
+fn watch_x(r:std.json.DocNode,axis:str) -> f64 {
+    if axis=="step" {num(r,"step")}else if axis=="slots" {num(r,"positions")}else{num(r,"minute")}
+}
+fn stage_controls(o:Options) -> str {
+    let v="<div class='options'><div class='seg' aria-label='Stage horizontal axis'>"
+    for (key,name) in [("min","Minutes"),("step","Updates"),("slots","Positions")] {v.push(button("stage-$key",name,o.stage_axis==key))}
+    v.push("</div><label><input type='checkbox' data-option='stage-log'${checked(o.stage_log)}> Log scale</label></div>")
+    v
+}
+fn watch_chart(mut page:Page,p:std.json.DocNode,o:Options,key:str,title:str,unit:str,detail:str) {
+    let .Some(v)=p.get("state") else {return}
+    let .Some(rows)=p.get("trace") else {return}
+    let id=field(v,"id")
+    let log=o.stage_log && key!="policy" && unit!="%"
+    let series=Plot {id:title.clone(),axis:o.stage_axis.clone(),link:"stage:$id:${o.stage_axis}",log,
+        height:if key=="value" {197.0}else{128.0}}
+    let line=Line {id:id.clone(),label:"${field(v,"recipe")} · ${short_id(id)}",rgb:PINK}
+    let it=rows.elems()
+    while it.next(rows) is .Some(x) {
+        let pos=watch_x(x,o.stage_axis)
+        let y=num(x,key)
+        if !ok(y) && x.get("rollout") is .Some(roll) && roll.is_object() {y=num(roll,key)}
+        if (key=="grad" || key=="policy" || key=="lr") && !flag(x,"updated") {continue}
+        if !ok(y) || !ok(pos) || (log && y<=0.0) {continue}
+        // RL can process uniform-reward prompts without changing weights.
+        // At a repeated X only the last report for that X belongs in view.
+        let k=line.data.len()
+        if k>0 && line.data[k-1u64].x==pos {line.data[k-1u64].y=y}
+        else {line.data.push(Pt {x:pos,y})}
+    }
+    add(mut series,move line)
+    if key!="value" && series.lines.is_empty() {return}
+    card(mut page,move series,unit,detail,"","Waiting for a logged update.",false)
+}
+fn check_value(q:std.json.DocNode,i:u64) -> f64 {
+    if i>=8 {
+        let .Some(w)=q.get("wiki") else {return NULL}
+        if !(num(w,"tokens")>0.0) {return NULL}
+        return if i==8 {num(w,"nll")}else{100.0*num(w,"hits")/num(w,"tokens")}
+    }
+    let .Some(rows)=q.get("scores") else {return NULL}
+    let .Some(x)=rows.at(i) else {return NULL}
+    let n=num(x,"n")
+    if n<=0.0 {return NULL}
+    100.0*num(x,if i==2 || i==6 {"norm"}else{"hits"})/n
+}
+const WATCH_NAMES:[str;10]=["GSM8K","MATH","ARC-Challenge","SciQ","ARC-Easy","WinoGrande","HellaSwag","PIQA","WikiText-103 loss","WikiText-103 token accuracy"]
+fn dev_charts(mut page:Page,p:std.json.DocNode,s:std.json.DocNode,o:Options) {
+    let .Some(checks)=p.get("checks") else {return}
+    let measured=checks.len()
+    let base=p.get("start")
+    let has_start=if base is .Some(first) {count(first,"scores")==8}else{false}
+    let label=if has_start {"Including the parent at zero"}else{"Fixed development split"}
+    page.body.push("<div class='section'><h2>Development checks</h2><span>$measured / 4 · $label · unsmoothed</span></div>")
+    if measured==0 && !has_start {
+        page.body.push("<div class='panel evalwait'>The first results will appear after the 25% evaluation.</div>")
+        return
+    }
+    let id=field(s,"id")
+    page.body.push("<section class='grid watch-grid eval-grid'>")
+    for i in 0..10u64 {
+        let plot=Plot {id:WATCH_NAMES[i].clone(),axis:o.stage_axis.clone(),link:"points:$id:${o.stage_axis}",height:126.0,points:true}
+        let line=Line {id:id.clone(),label:"${field(s,"recipe")} · ${short_id(id)}",rgb:PINK}
+        if base is .Some(parent) && has_start {
+            let y=check_value(parent,i)
+            if ok(y) {line.data.push(Pt{x:0.0,y})}
+        }
+        let it=checks.elems()
+        while it.next(checks) is .Some(q) {
+            let x=if o.stage_axis=="step" {num(q,"step")}else if o.stage_axis=="slots" {num(q,"slots")}else{(num(q,"at")+num(q,"elapsed"))/60.0}
+            let y=check_value(q,i)
+            if ok(x) && ok(y) && flag(q,"finished") {line.data.push(Pt{x,y})}
+        }
+        let note=if i<2 {"Greedy accuracy"}else if i==2 || i==6 {"Length-normalized accuracy"}else if i==8 {"Lower is better"}else{"Accuracy"}
+        let n=line.data.len()
+        if n>=2 {
+            let d=line.data[n-1u64].y-line.data[n-2u64].y
+            note.push(" · ${if d>=0.0 {"+"}else{""}}${fixed(d,if i==8 {3u64}else{2u64})}${if i!=8 {" pp"}else{""}}")
+        }
+        add(mut plot,move line)
+        card(mut page,move plot,if i==8 {"nats / token"}else{"%"},note,"","No measurement yet.",false)
+    }
+    page.body.push("</section>")
+}
+fn evaluation_feed(mut page:Page,s:std.json.DocNode) {
+    let .Some(q)=s.get("evaluation") else {return}
+    if !q.is_object() || flag(q,"finished") {return}
+    let total=num(q,"total");let done=num(q,"done")
+    let mode=if field(s,"stage")=="bench" {"Frozen comparison"}else{"Development check"}
+    let task=field(q,"task")
+    let point=num(q,"ordinal")
+    let title=if point>0.0 {"$mode ${fixed(point,0)} of 4"}else{mode.clone()}
+    let intro=if point>0.0 {" · update ${group(num(q,"step"))}"}else{""}
+    page.body.push("<section class='panel grading' aria-label='Evaluation progress'><div class='heading'><span class='signal'><i class='dot'></i>$title</span><span class='caption'>$intro</span><code class='push'>${esc(task)} · ${group(done)} / ${group(total)}</code></div>")
+    if total>0.0 {page.body.push("<div class='track'><i style='width:${percentage(done,total)}'></i></div>")}
+    let names=["GSM8K","MATH","ARC-C","SciQ","ARC-E","WinoGrande","HellaSwag","PIQA"]
+    page.body.push("<div class='taskrail'>")
+    for i in 0..8u64 {
+        let n=0.0
+        if q.get("scores") is .Some(xs) && xs.at(i) is .Some(r) {n=num(r,"n")}
+        let y=check_value(q,i)
+        let text=if ok(y) && n>0.0 {"${fixed(y,1)}%"}else{"—"}
+        let status=if n>0.0 {"${group(n)} graded"}else{"Pending"}
+        page.body.push("<div><small>${names[i]}</small><b>$text</b><small>$status</small></div>")
+    }
+    page.body.push("</div><p class='foot'>Partial counts · points appear only after the complete check.</p></section>")
+}
+
+fn sample_details(s:std.json.DocNode) -> str {
+    let .Some(a)=s.get("signal") else {return ""}
+    let rl=field(s,"stage")=="rl"
+    let .Some(weights)=a.get("sources") else {return ""}
+    let seen=num(s,"seen")
+    if !(seen>0.0) || weights.len()!=4 {return ""}
+    let names=if rl {["GSM8K training","MATH training","",""]}else{["Original solutions","Variants","Conversation & QA","Explanations"]}
+    let colors=["#ec6799","#5da4f9","#4bcbad","#b098fd"]
+    let parts=""
+    let stats=""
+    let n=if rl {2u64}else{4u64}
+    let sum=0.0
+    for i in 0..n {
+        let .Some(x)=weights.at(i) else {continue}
+        let value=x.as_f64() ?? 0.0
+        sum+=value
+        let pct=percentage(value,seen)
+        parts.push("<span style='width:$pct;background:${colors[i]}'></span>")
+        stats.push("<div class='mixentry'><i class='source-dot' style='background:${colors[i]}'></i><span>${esc(names[i])}</span><b>${group(value)}</b><code>$pct</code></div>")
+    }
+    if sum!=seen {return ""}
+    let title=if rl {"Sampled prompts"}else{"Supervised examples"}
+    let out="<section class='panel'><div class='heading'><h3>$title</h3><span class='caption push'>${group(seen)} total</span></div><div class='streammix'>$parts</div>$stats"
+    if rl {
+        out.push("<p class='foot'>${group(num(s,"groups"))} prompts produced mixed rewards and supplied gradients.</p>")
+    }
+    out.push("</section>")
+    out
+}
+fn reward_hist(s:std.json.DocNode) -> str {
+    let .Some(a)=s.get("signal") else {return ""}
+    let .Some(w)=a.get("wins") else {return ""}
+    let n=num(s,"seen")
+    if !(n>0.0) || w.len()!=9 {return ""}
+    let out="<section class='panel'><div class='heading'><h3>Successes per prompt</h3><span class='caption push'>8 attempts each</span></div><div class='rewardbins'>"
+    for j in 0..9u64 {
+        let .Some(x)=w.at(j) else {continue}
+        let value=x.as_f64() ?? 0.0
+        let cls=if j==0 || j==8 {"flat"}else{"mixed"}
+        let pct=percentage(value,n)
+        out.push("<div class='$cls' title='${group(value)} prompts · $pct'><code>${group(value)}</code><div><i style='height:$pct'></i></div><small>$j</small></div>")
+    }
+    out.push("</div><p class='foot'>Only groups with 1–7 successes give a relative learning signal.</p></section>")
+    out
+}
+fn recent(p:std.json.DocNode,s:std.json.DocNode) -> str {
+    let .Some(ts)=p.get("trace") else {return ""}
+    let a=ts.len()
+    if a==0 {return ""}
+    let rl=field(s,"stage")=="rl"
+    let out="<section class='panel feed'><div class='heading'><h3>Recent activity</h3><span class='caption push'>Stage time</span></div>"
+    for j in 0..std.num.min<u64>(a,5) {
+        let .Some(r)=ts.at(a-j-1u64) else {continue}
+        let value=num(r,"value")
+        let when=dur(60.0*num(r,"minute"))
+        let payload=if rl {
+            if r.get("rollout") is .Some(u) && u.is_object() {"${group(num(u,"correct"))} / ${group(num(u,"graded"))} rewarded"}else{"—"}
+        }else{"loss ${fmt(value,4)}"}
+        let key=if rl && !flag(r,"updated") {"No update"}else{"Update ${group(num(r,"step"))}"}
+        out.push("<div class='mixentry'><code>$when</code><span>$key</span><b>$payload</b></div>")
+    }
+    out.push("</section>")
+    out
+}
+fn stage_metrics(mut page:Page,p:std.json.DocNode,s:std.json.DocNode,opt:Options) {
+    let key=field(s,"stage")
+    let rl=key=="rl"
+    let base=key=="base"
+    let time=if opt.stage_axis=="slots" {"positions"}else if opt.stage_axis=="step" {"updates"}else{"minutes"}
+    let title=if rl {"Rewarded samples"}else if base {"Next-token loss"}else{"Response loss"}
+    let unit=if rl {"%"}else if base {"nats / position"}else{"nats / target"}
+    let sub=if rl {"Cumulative pass rate across sampled training answers"}else if base {"Full vocabulary · individual positions"}else{"Assistant tokens only"}
+    page.body.push("<div class='section watchtitle'><h2>${stage_name(key)}</h2><span>${text(s,"recipe")} · ${short_id(field(s,"id"))}</span>${stage_controls(opt)}</div>")
+    page.body.push("<div class='grid fit-grid'>")
+    watch_chart(mut page,p,opt,"value",title,unit,sub)
+    page.body.push(stage_stats(s,num(p,"rate")))
+    page.body.push("</div>")
+    if !base {dev_charts(mut page,p,s,opt)}
+    let more=if rl {"Rollout & optimizer metrics"}else{"Training metrics"}
+    let toggle=if rl {button("stage-more",if opt.expand_rl {"Fewer metrics"}else{"All rollout metrics"},opt.expand_rl)}else{""}
+    page.body.push("<div class='section'><h2>$more</h2><span>By $time · raw observations</span><div class='push'>$toggle</div></div><div class='grid watch-grid'>")
+    watch_chart(mut page,p,opt,"speed",if rl {"Generation speed"}else{"Throughput"},if rl {"tokens / s"}else{"positions / s"},"")
+    watch_chart(mut page,p,opt,"grad","Gradient norm","L2","Before clipping")
+    watch_chart(mut page,p,opt,"lr","Learning rate","","")
+    if rl {
+        for (name,label,u) in [("entropy","Policy entropy","nats / token"),("policy","Signed policy loss","nats"),("mixed","Mixed groups","%"),
+            ("length","Response length","tokens"),("context","Total context","tokens"),("parsed","Answers parsed","%"),
+            ("truncated","Reached token limit","%"),("zero","None correct","%"),("perfect","All correct","%"),
+            ("generation","Rollout time","s"),("update","Optimizer time","s"),("step_ms","Iteration time","ms")] {
+            if opt.expand_rl || name=="entropy" || name=="policy" || name=="mixed" {watch_chart(mut page,p,opt,name,label,u,"")}
+        }
+    }
+    page.body.push("</div>")
+    let mix=if base {""}else{sample_details(s)}
+    let feed=recent(p,s)
+    if mix!="" || feed!="" {
+        if rl {page.body.push("<section class='panel watchmore'><h3>Activity & data sources</h3>")}
+        else {page.body.push("<details class='panel notices watchmore'><summary>${if base {"Activity & checkpoints"}else{"Activity & data sources"}}</summary>")}
+        let saved=num(p,"backup")
+        if base && saved>0.0 {page.body.push("<p class='foot'>Latest recovery checkpoint · update ${group(saved)}</p>")}
+        page.body.push("<div class='grid watchlog'>$feed$mix</div>")
+        if rl {page.body.push(reward_hist(s));page.body.push("</section>")}else{page.body.push("</details>")}
+    }
+}
+fn language_row(p:std.json.DocNode) -> str {
+    let .Some(w)=p.get("wiki") else {return ""}
+    let n=num(w,"tokens")
+    if !(n>0.0) {return ""}
+    let v=stage_detail("WikiText-103 validation","${fmt(num(w,"nll"),5)} nats / token")
+    v.push(stage_detail("Token accuracy",percentage(num(w,"hits"),n)))
+    v.push(stage_detail("Scored tokens",group(n)))
+    "<section class='panel wiki'><div class='stagefacts'>$v</div></section>"
+}
+fn extra_results(p:std.json.DocNode) -> str {
+    let .Some(values)=p.get("frozen") else {return ""}
+    if values.len()!=6 {return ""}
+    let out="<div class='section'><h2>Frozen diagnostics</h2><span>Separate from the matched hour</span></div><div class='metrics'>"
+    let names=["Validation BPB","CORE","MMLU BPB","GSM8K BPB","MATH BPB","HumanEval BPB"]
+    for j in 0..6u64 {
+        let .Some(row)=values.at(j) else {continue}
+        out.push(vital(names[j],fmt(std.num.parse_f64(row.as_str() ?? "") ?? NULL,5)))
+    }
+    out.push("</div>")
+    out
+}
+
+fn eval_schedule(state:std.json.DocNode,s:std.json.DocNode) -> str {
+    let .Some(list)=state.get("taskPlan") else {return ""}
+    if list.len()!=8 {return ""}
+    let stage=field(s,"stage")
+    let title=if stage=="base" {"Development evaluation follows release pretraining"}
+              else if stage=="bench" {"Frozen evaluation protocol"}
+              else {"Evaluation protocol"}
+    let out="<details class='panel portalplan'><summary>$title · 8 tasks and WikiText-103</summary>"
+    out.push("<p>Checks run at 25%, 50%, 75% and 100% of supervised and RL examples. Only development data is used until a model is frozen.</p><ul>")
+    for i in 0..8u64 {
+        let .Some(row)=list.at(i) else {continue}
+        out.push("<li><b>${WATCH_NAMES[i]}</b>${group(num(row,"dev"))} dev · ${group(num(row,"official"))} public</li>")
+    }
+    out.push("</ul><p>The math development set uses training-split problems. The public tasks use GSM8K and MATH-500. WikiText-103 tracks next-token loss and accuracy on its validation split. The one-hour ranking is unchanged.</p></details>")
+    out
+}

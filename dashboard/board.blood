@@ -36,7 +36,7 @@ impl ui.App<Msg> for Model {
             .Refresh=>{s.opt.online=true;project_page(mut s)}
             .Control {cmd,value}=>{
                 update(mut s.opt,cmd,value)
-                if cmd=="trace" || cmd=="log" || cmd=="cohort" || cmd=="min" || cmd=="slots" || cmd=="step" {s.page.plots.clear()}
+                if cmd=="post" || std.text.starts_with(cmd,"stage-") || cmd=="trace" || cmd=="log" || cmd=="cohort" || cmd=="min" || cmd=="slots" || cmd=="step" {s.page.plots.clear()}
                 project_page(mut s)
             }
         }
@@ -47,6 +47,9 @@ fn update(mut o: Options, cmd: str, x: str) {
     if cmd=="Overview" || cmd=="Playground" || cmd=="Hardware" || cmd=="Data" || cmd=="Setup" {
         if o.tab!=cmd { o.tab=cmd.clone();o.trace="";o.selected_run="";o.log=false;o.axis="min";o.smooth=0.6;o.source=false;o.cumulative=false }
     }
+    if cmd=="stage-min" || cmd=="stage-step" || cmd=="stage-slots" {o.stage_axis=cmd[6..cmd.len()].clone()}
+    if cmd=="stage-more" {o.expand_rl=!o.expand_rl}
+    if cmd=="stage-log" {o.stage_log=x=="true"}
     if cmd=="min" || cmd=="step" || cmd=="slots" { o.axis=cmd.clone() }
     if cmd=="trace" { o.trace=x.clone() }
     if cmd=="post" {o.post_id=x.clone()}
@@ -72,7 +75,7 @@ fn render(mut s: Model) -> bool {
         page.body.push("<div data-key='workspace' data-preserve data-console><div class='studio'><div class='flight'></div></div></div>")
     } else if runs.at(sel.hero) is .Some(r) {
         s.timer=clock(r,num(state,"now"))
-        let post=if s.opt.tab=="Overview" && field(state,"protocol")=="fresh-60-v4" {post_card(state,s.opt)}else{""}
+        let post=if s.opt.tab=="Overview" && (field(state,"protocol")=="fresh-60-v4" || count(state,"post")>0) {post_card(state,s.opt)}else{""}
         page.body.push(monitor(r,flag(state,"verifying"),s.timer,s.opt.online,post))
     } else {
         s.timer=Clock {}

@@ -53,23 +53,45 @@ __device__ inline void choose(float p,int j,float& v,int& id){
     if(p>v||(p==v&&j<id)){v=p;id=j;}
 }
 __global__ void next_token(const B* head,const int* keys,const float* probs,const float* gates,
-                           const int* seeds,float temp,int* ids){
+                           const int* seeds,float temp,int* ids,float* entropy){
     int r=blockIdx.x,t=threadIdx.x;
     const B* row=head+size_t(r)*VOC;
     const int* key=keys+r*localcp::W;
-    __shared__ float sums[256],best[256];
+    __shared__ float sums[256],best[256],moment[256];
     __shared__ int out[256];
     const unsigned seed=unsigned(seeds[r]);
-    float z=0.f,b=-CUDART_INF_F;int k=VOC;
+    float z=0.f,weighted=0.f,b=-CUDART_INF_F;int k=VOC;
     for(int j=t;j<VOC;j+=256){
         float p=cap_logit(row[j]);
-        z+=__expf(p);
+        float mass=__expf(p);
+        z+=mass;if(entropy)weighted+=p*mass;
         choose(draw(p,j,seed,temp),j,b,k);
     }
-    sums[t]=z;__syncthreads();
+    sums[t]=z;moment[t]=weighted;__syncthreads();
     for(int s=128;s>0;s>>=1){
-        if(t<s)sums[t]+=sums[t+s];
+        if(t<s){sums[t]+=sums[t+s];moment[t]+=moment[t+s];}
         __syncthreads();
+    }
+    if(entropy){
+        // H over the complete next-token mixture, including repeated
+        // copied IDs. Unique pointer keys ensure one correction per token.
+        float neural=key[0]<0?1.f:1.f/(1.f+expf(gates[r]));
+        float value=0.f;
+        if(!t && neural>0)value=neural*(logf(sums[0])-logf(neural)-moment[0]/sums[0]);
+        if(t<localcp::W&&key[t]>=0){
+            float old=neural*__expf(cap_logit(row[key[t]]))/sums[0];
+            float full=old+(1.f-neural)*probs[r*localcp::W+t];
+            if(old>0)value+=old*logf(old);
+            if(full>0)value-=full*logf(full);
+        }
+        __syncthreads();
+        moment[t]=value;
+        __syncthreads();
+        for(int stride=128;stride>0;stride>>=1){
+            if(t<stride)moment[t]+=moment[t+stride];
+            __syncthreads();
+        }
+        if(!t)entropy[r]=moment[0];
     }
     if(t<localcp::W&&key[t]>=0){
         int j=key[t];
@@ -87,7 +109,7 @@ __global__ void next_token(const B* head,const int* keys,const float* probs,cons
     if(!t)ids[r]=(isfinite(best[0])&&isfinite(sums[0])&&isfinite(gates[r]))?out[0]:-1;
 }
 
-void sample(Model& m,const int* x,int n,const int* cu,int k,const int* seeds,float temperature,int* result){
+void sample(Model& m,const int* x,int n,const int* cu,int k,const int* seeds,float temperature,int* result,float* entropy=nullptr){
     fail_if(k<1||k>MaxRows||!seeds||!result||!(temperature>=0.f&&temperature<=2.f),"invalid sample request");
     Packed data(m,x,n,cu,k,512);
     CU(cudaMemcpyAsync(m.which,data.last.data(),4*k,cudaMemcpyHostToDevice,m.s));
@@ -102,7 +124,8 @@ void sample(Model& m,const int* x,int n,const int* cu,int k,const int* seeds,flo
     gate_fwd<<<blocks(k,8),256,0,m.s>>>(m.selected,m.gate.master,m.prior,m.gates,k,d,m.c.bias);
     auto* logits=reinterpret_cast<B*>(m.hw);
     m.blas.lin(k,m.decoder,m.selected,logits);
-    next_token<<<k,256,0,m.s>>>(logits,m.mem_id,m.mem_p,m.gates,m.cand,temperature,m.top);
+    next_token<<<k,256,0,m.s>>>(logits,m.mem_id,m.mem_p,m.gates,m.cand,temperature,m.top,entropy?m.loss:nullptr);
+    if(entropy)CU(cudaMemcpyAsync(entropy,m.loss,k*sizeof(float),cudaMemcpyDeviceToHost,m.s));
     CU(cudaMemcpyAsync(result,m.top,k*4,cudaMemcpyDeviceToHost,m.s));
     CU(cudaStreamSynchronize(m.s));
     for(int i=0;i<k;i++)fail_if((unsigned)result[i]>=VOC,"non-finite sampling distribution");
@@ -148,7 +171,24 @@ int ch_update(const int* x,int n,const int* cu,int k,const float* w,int step,flo
 int ch_sample(const int* x,int n,const int* cu,int k,const int* seeds,float temp,int* token){
     return guarded([=]{post::sample(*active,x,n,cu,k,seeds,temp,token);});
 }
+int ch_rollout(const int* x,int n,const int* cu,int k,const int* seeds,float temp,int* token,float* entropy){
+    return guarded([=]{post::sample(*active,x,n,cu,k,seeds,temp,token,entropy);});
+}
+// Read-only between optimizer updates. Use the evaluator's normal
+// forward graph and reset its temporary mode even on a CUDA error.
+int ch_measure(const uint16_t* x,int n,const int* cu,int k,const int* rows,const uint16_t* y,int nr,int exact,float* output){
+    return guarded([=]{
+        auto& m=*active;
+        fail_if(m.training&&!m.tuning,"cannot probe a running pretraining step");
+        struct Mode {
+            Model& m; bool training,tuning;
+            ~Mode(){m.training=training;m.tuning=tuning;}
+        } mode{m,m.training,m.tuning};
+        m.training=m.tuning=false;
+        m.evaluate_block(x,n,cu,k,rows,y,nr,exact!=0,output);
+    });
+}
 int ch_score(const uint16_t* x,int n,const int* cu,int k,const int* rows,const uint16_t* y,int nr,float* losses){
-    return guarded([=]{active->evaluate_block(x,n,cu,k,rows,y,nr,false,losses);});
+    return ch_measure(x,n,cu,k,rows,y,nr,0,losses);
 }
 }

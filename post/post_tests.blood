@@ -136,7 +136,20 @@ test "a local SFT receipt round trips and deletion clears the model and files" {
         make_path("$p/source/lib")?
         let s=TuneState {id:id.clone(),parent:rid(1),stage:"sft",recipe:"broad",started:1.0,step:10,
             slots:12345,elapsed:3.5,seen:58,total:58,targets:1000,finished:true}
-        fresh_text("$p/log.jsonl","${json(s)}\n")?
+        let log=""
+        for i in 1..5u64 {
+            let sample=s.clone()
+            let point=Probe {ordinal:i,step:(10u64*i+3u64)/4u64,examples:(58u64*i+3u64)/4u64,
+                slots:(12345u64*i+3u64)/4u64,at:i.to_f64()*0.5,elapsed:0.2,finished:true,
+                wiki:Language {tokens:130000,hits:47000,nll:4.789}}
+            for j in 0..8u64 {
+                point.scores.push(Result {task:SUITE[j].clone(),n:if j==0 {224u64}else if j==1 {181u64}else{DEV_N[j-2u64]},hits:11,norm:11})
+            }
+            sample.evaluation=.Some(move point)
+            sample.finished=false
+            log.push("${json(sample)}\n")
+        }
+        fresh_text("$p/log.jsonl","$log${json(s)}\n")?
         fresh_text("$p/usd_h","0.75\n")?
         let header=std.bytes.Bytes.new()
         header.resize(8,0)
@@ -148,7 +161,10 @@ test "a local SFT receipt round trips and deletion clears the model and files" {
         collect_post(root,id)?
         audit_post(root)?
         let table=ledger(root)?
-        assert table.post.len()==1 && inference_rows(table).len()==2
+        assert table.post.len()==1 && inference_rows(table).len()==2 && table.post[0].checks.len()==4
+        let raw=dump(table)
+        assert std.text.contains(raw,"wiki103_nats")
+        assert try {let _=parse_table(std.text.replace(raw,"11/224","11/0"))?;false} catch {_=>true}
         assert selected(table).unwrap_or(Row {}).run==rid(1)
         assert graph(table)==graph(b)
         delete_run(root,id,identity(p))?
@@ -180,6 +196,74 @@ test "token anchors survive a word joined to the case-normalized question" {
             let rollout=problems(t,"$dir/rl.clean",false)?
             assert held.len()>0 && rollout.len()>0
             for item in rollout {assert !prompt_overlap(t,idx,item.prompt.view_of())}
+        }
+    }
+}
+
+test "the external text diagnostic uses complete packed batches and masks cross-document edges" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) {
+            let words=wiki_tokens(lexicon(root)?,"$root/.cache/post")?
+            assert words.len()==131073
+            let count=0u64
+            for k in 0..8u64 {
+                let b=wiki_packet(words.slice(k*TUNE_BATCH,(k+1u64)*TUNE_BATCH+1u64))?
+                assert b.ids.len()==TUNE_BATCH && b.rows.len()==b.labels.len()
+                assert b.cu[b.cu.len()-1u64]==16384
+                for i in b.rows {assert b.ids[i.to_u64()]!=0}
+                count+=b.labels.len()
+            }
+            assert count>100000 && count<131072
+        }
+    }
+}
+test "historical release telemetry can still be read before any probe" {
+    let raw=r#"{"id":"20301225T000000Z-100011","parent":"","stage":"base","recipe":"iris16","started":1.0,"step":1,"seen":100,"total":200,"elapsed":1.0,"finished":false}"#
+    let s=std.json.decode<TuneState>(raw)?
+    assert s.step==1 && s.signal.gen==0 && !s.evaluation.is_some()
+}
+
+// A CPU-only provider exercises the real batching, scoring and storage code.
+// Every model-changing operation and the official suite are unavailable.
+layer ReadOnlyFixture:Post {
+    fn base_open(resumed:bool) -> i32 {-1}
+    fn pretrain(step:i32,ph:i32,window:i32,p:f64,mult:f64,mut info:[f64]) -> i32 {-1}
+    fn backup(meta:[u64]) -> i32 {-1}
+    fn diagnostics() -> i32 {-1}
+    fn hits(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32 {for i in 0..loss.len() {loss[i]=0.0f32};0}
+    fn rollout(ids:[i32],cu:[i32],seeds:[i32],mut out:[i32],mut entropy:[f32]) -> i32 {-1}
+    fn terminal() -> bool {true}
+    fn open(train:bool) -> i32 {-1}
+    fn restore(mut state:[u64]) -> i32 {-1}
+    fn step(ids:[i32],cu:[i32],w:[f32],tick:i32,rate:f32,mut info:[f64]) -> i32 {-1}
+    fn sample(ids:[i32],cu:[i32],seeds:[i32],temp:f32,mut out:[i32]) -> i32 {for i in 0..out.len() {out[i]=0};0}
+    fn score(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32 {for i in 0..loss.len() {loss[i]=3.0f32};0}
+    fn logits(ids:[i32],mut scores:[f32]) -> i32 {-1}
+    fn save(meta:[u64]) -> i32 {-1}
+    fn close() -> i32 {-1}
+}
+test "all development checks complete without a weight update or an official answer" {
+    provide {std.sys.Host,ReadOnlyFixture} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) {
+            let td=std.r#test.TempDir.with_prefix("dev-only")?
+            defer {std.r#test.TempDir.close_quiet(move td)}
+            let path=std.r#test.TempDir.path(td)
+            let t=lexicon(root)?
+            let s=TuneState {id:rid(1),parent:rid(0),stage:"sft",recipe:"broad",started:now()-1.0,
+                step:200,slots:1200000,targets:810000,seen:499,total:2000}
+            let next=1u64
+            checkpoint_eval(t,"$root/.cache/post",path,mut s,mut next)?
+            assert next==1
+            s.seen=500
+            checkpoint_eval(t,"$root/.cache/post",path,mut s,mut next)?
+            let records=eval_events(path)?
+            assert records.len()==1 && next==2 && s.evaluation.is_none()
+            let p:view Probe=records[0]
+            assert p.scores.len()==8 && p.scores[0].n==224 && p.scores[1].n==181
+            assert p.wiki.nll==3.0 && p.wiki.hits==0 && p.wiki.tokens>100000
+            assert s.step==200 && s.seen==500 && s.targets==810000 && s.samples==0
+            assert !has("$path/measurements") && !has("$path/scores")
+            assert try {evaluation_pass(t,"$root/.cache/post",path,true,mut s,1)?;false} catch {_=>true}
         }
     }
 }

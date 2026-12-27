@@ -21,7 +21,7 @@ fn stage_panel(p:std.json.DocNode,s:std.json.DocNode,pick:str) -> str {
     let key=field(s,"stage")
     let id=field(s,"id")
     let done=flag(s,"finished")
-    let state=if done {"Complete"}else{"Live"}
+    let state=if done {"Complete"}else if s.get("evaluation") is .Some(ev) && ev.is_object() {"Evaluating"}else{"Live"}
     let fit=key=="sft" || key=="rl" || key=="base"
     let total=num(s,"total")
     let seen=num(s,"seen")
@@ -55,7 +55,7 @@ fn stage_detail(name:str,value:str) -> str {
 fn stage_stats(s:std.json.DocNode,r:f64) -> str {
     let key=field(s,"stage")
     let fit=key=="sft" || key=="rl" || key=="base"
-    let v="<section class='panel savedpoints'><div class='heading'><h3>${if fit {"Training details"}else{"Evaluation details"}}</h3></div><div class='stagefacts'>"
+    let v="<section class='panel savedpoints'><div class='heading'><h3>Stage details</h3></div><div class='stagefacts'>"
     if fit {
         v.push(stage_detail("Input positions",group(num(s,"slots"))))
         v.push(stage_detail(if key=="base" {"Text targets"}else if key=="sft" {"Response targets"}else{"Credited tokens"},group(num(s,"targets"))))
@@ -73,6 +73,7 @@ fn stage_stats(s:std.json.DocNode,r:f64) -> str {
         v.push(stage_detail("Decoding",if key=="bench" {"Greedy + 8 samples"}else{"Greedy"}))
         v.push(stage_detail("Multiple choice","Full vocabulary"))
     }
+    if s.get("signal") is .Some(info) && num(info,"eval_s")>0.0 {v.push(stage_detail("Evaluation time",dur(num(info,"eval_s"))))}
     if r>0.0 {
         let cost=fixed(num(s,"elapsed")*r/3600.0,3)
         v.push(stage_detail("Stage cost","USD $cost"))
@@ -80,9 +81,9 @@ fn stage_stats(s:std.json.DocNode,r:f64) -> str {
     v.push("</div><p class='foot'>Separate from the one-hour pretraining records.</p></section>")
     v
 }
-fn stage_scores(mut page:Page,list:std.json.DocNode,exam:bool) {
+fn stage_scores(mut page:Page,list:std.json.DocNode,exam:bool,p:std.json.DocNode) {
     if list.len()!=8 {return}
-    let names=["GSM8K","MATH-500","ARC-Challenge","SciQ","ARC-Easy","WinoGrande","HellaSwag","PIQA"]
+    let names=["GSM8K",if exam {"MATH-500"}else{"MATH"},"ARC-Challenge","SciQ","ARC-Easy","WinoGrande","HellaSwag","PIQA"]
     let label=if exam {"Official evaluation"}else{"Development split"}
     page.body.push("<div class='section'><h2>$label</h2><span>Higher is better</span></div><div class='scorecards'>")
     for i in 0..8u64 {
@@ -92,6 +93,9 @@ fn stage_scores(mut page:Page,list:std.json.DocNode,exam:bool) {
         let h=num(r,k);let n=num(r,"n")
         let unit=if i<2 {"greedy"}else if scaled {"normalized"}else{"accuracy"}
         page.body.push("<section class='panel'><div class='heading'><h3>${names[i]}</h3><span class='caption push'>$unit</span></div><strong>${percentage(h,n)}</strong><div class='track'><i style='width:${percentage(h,n)}'></i></div><small>${group(h)} / ${group(n)}</small>")
+        if exam && p.get("reference") is .Some(refs) && refs.at(i) is .Some(v) && v.as_f64() is .Some(score) {
+            page.body.push("<small class='refvalue'>Superintelligence 1 · ${fixed(score,2)}%</small>")
+        }
         if i<2 && exam {
             page.body.push("<small>Vote @ 8 · ${percentage(num(r,"vote8"),n)}</small>")
             if i==1 { page.body.push("<small>Vote @ 4 · ${percentage(num(r,"vote4"),n)}</small><small>Pass @ 8 · ${percentage(num(r,"pass8"),n)}</small>") }
@@ -134,24 +138,13 @@ fn post_page(mut page:Page,state:std.json.DocNode,opt:Options) {
     let .Some(p)=(if selected.is_some() {selected}else{rows.at(0)}) else {return}
     let .Some(s)=p.get("state") else {return}
     let key=field(s,"stage")
-    if key=="sft" || key=="rl" || key=="base" {page.body.push("<div class='section'><h2>${stage_name(key)}</h2><span>${text(s,"recipe")} · ${short_id(field(s,"id"))}</span></div>")}
+    evaluation_feed(mut page,s)
     if key=="sft" || key=="rl" || key=="base" {
-        let rl=key=="rl"
-        let id=field(s,"id")
-        let title=if rl {"Rewarded samples"}else if key=="base" {"Next-token loss"}else{"Response loss"}
-        let plot=Plot{id:title,axis:"min",link:id.clone()}
-        let line=Line{id:id.clone(),label:"${field(s,"recipe")} · ${short_id(id)}",rgb:0xed6094u32}
-        if p.get("trace") is .Some(ts) {
-            let points=ts.elems()
-            while points.next(ts) is .Some(v) {line.data.push(Pt{x:num(v,"minute"),y:num(v,"value")})}
-        }
-        add(mut plot,move line)
-        let unit=if rl {"%"}else if key=="base" {"nats / position"}else{"nats / target"}
-        page.body.push("<div class='grid fit-grid'>")
-        card(mut page,move plot,unit,if rl {"Cumulative share of verified training answers."}else if key=="base" {"Full vocabulary · individual positions"}else{"Assistant tokens only."},"","Waiting for a measured update.",false)
-        page.body.push(stage_stats(s,num(p,"rate")))
-        page.body.push("</div>")
+        stage_metrics(mut page,p,s,opt)
+        page.body.push(eval_schedule(state,s))
     } else if p.get("scores") is .Some(list) {
-        stage_scores(mut page,list,key=="bench")
+        stage_scores(mut page,list,key=="bench",p)
+        page.body.push(language_row(p))
+        page.body.push(extra_results(p))
     }
 }

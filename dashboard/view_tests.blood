@@ -135,3 +135,20 @@ test "Overview places post-training beside the pretraining card and keeps one bu
     assert std.text.contains(m.page.body,"class='horizons'")
     assert std.text.split(m.page.body,"class='flight'").len()==2
 }
+
+test "a live evaluation shows a denominator but cannot create a completed point" {
+    let j=std.json.Doc.parse(r#"{"post":[{"name":"t","state":{"id":"t","recipe":"trial","stage":"rl","seen":40,"total":100,"samples":320,"step":16,"finished":false,"evaluation":{"ordinal":2,"task":"sciq","done":32,"total":1000,"scores":[{"n":22,"hits":2}]}},"checks":[{"step":8,"at":125.0,"elapsed":2.0,"finished":true,"scores":[{"hits":9,"n":224}]}]}]}"#)?
+    let page=Page {}
+    post_page(mut page,j.root(),Options {stage_axis:"step"})
+    assert std.text.contains(page.body,"Development check 2 of 4")
+    assert std.text.contains(page.body,"22 graded")
+    assert page.plots.len()==1 && page.plots[0].lines[0].data.len()==1
+    assert page.plots[0].lines[0].data[0].x==8.0
+    assert std.f64.abs(page.plots[0].lines[0].data[0].y-900.0/224.0)<1e-10
+}
+test "long development plots never inherit the one-hour x-axis" {
+    let line=Line {id:"long",label:"label",rgb:1,data:[Pt{x:10.0,y:5.0},Pt{x:180.0,y:3.0}]}
+    let p=Plot {id:"WikiText",axis:"min",link:"points:long:min",points:true,lines:[line]}
+    autoscale(mut p)
+    assert p.range.x1>=180.0
+}

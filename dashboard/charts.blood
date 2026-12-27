@@ -162,7 +162,7 @@ fn autoscale(mut p: Plot) {
     }
     if a > b { p.zoom = false; autoscale(mut p); return }
     if !p.zoom {
-        if p.points && p.axis == "min" { a = 0.0; b = 60.0 }
+        if p.points && p.axis == "min" && std.text.starts_with(p.link,"eval:") { a = 0.0; b = 60.0 }
         if a == b { a -= 1.0; b += 1.0 }
         p.range.x0 = a; p.range.x1 = b
     }
@@ -188,7 +188,7 @@ fn labels(p: Plot) -> str {
     let h = bottom(p)-12.0
     let dx = ticksize(w,r.x1-r.x0,60.0)
     let xmin = (r.x0/dx-1e-10).ceil()*dx
-    let fixed_x = p.points && p.axis == "min" && !p.zoom
+    let fixed_x = p.points && p.axis == "min" && std.text.starts_with(p.link,"eval:") && !p.zoom
     for i in 0..128u64 {
         if fixed_x && i >= 4u64 { break }
         let x = if fixed_x { BUDGETS[i].to_f64()/60.0 } else { xmin+i.to_f64()*dx }

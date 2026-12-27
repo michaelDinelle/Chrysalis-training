@@ -6,6 +6,9 @@ pub service Post {
     fn base_open(resumed:bool) -> i32
     fn pretrain(step:i32,ph:i32,window:i32,p:f64,mult:f64,mut info:[f64]) -> i32
     fn backup(meta:[u64]) -> i32
+    fn diagnostics() -> i32
+    fn hits(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32
+    fn rollout(ids:[i32],cu:[i32],seeds:[i32],mut out:[i32],mut entropy:[f32]) -> i32
     fn terminal() -> bool
     fn open(train:bool) -> i32
     fn restore(mut state:[u64]) -> i32
@@ -18,9 +21,9 @@ pub service Post {
 }
 
 const TUNE_BATCH:u64=16384
-struct TuneSample { start:u64, response:u64, n:u64 }
+struct TuneSample { source:u64, start:u64, response:u64, n:u64 }
 struct Collection { words:Vec<u16> = [], order:Vec<TuneSample> = [] }
-fn read_pack(mut d:Collection,path:str,repeats:u64) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+fn read_pack(mut d:Collection,path:str,source:u64,repeats:u64) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     if repeats==0 {return}
     let ids=words_le(std.sys.Fs.read(path)?.view_of())?
     let pos=d.words.len()
@@ -32,7 +35,7 @@ fn read_pack(mut d:Collection,path:str,repeats:u64) needs {std.sys.Fs} fails {Pr
         let n=ids[i+1u64].to_u64()
         i+=2
         check(prompt>0 && prompt+1u64<n && n<=2048 && i+n<=ids.len() && ids[i]==0 && ids[i+n-1u64]==0,"Broken post-training record")?
-        for _ in 0..repeats {d.order.push(TuneSample {start:pos+i,response:prompt,n})}
+        for _ in 0..repeats {d.order.push(TuneSample {source,start:pos+i,response:prompt,n})}
         i+=n
     }
 }
@@ -45,7 +48,7 @@ fn training_data(dir:str,variant:str) -> Collection needs {std.sys.Fs} fails {Pr
         _=>fail .Invalid {msg:"Unknown SFT mixture"}
     }
     let names=["source","variants","conversation","explain"]
-    for i in 0..4u64 {read_pack(mut d,"$dir/${names[i]}.pack",counts[i])?}
+    for i in 0..4u64 {read_pack(mut d,"$dir/${names[i]}.pack",i,counts[i])?}
     check(!d.order.is_empty(),"Empty post-training mix")?
     let seed=std.hash.mix64(d.words.len())
     let n=d.order.len()
@@ -71,6 +74,7 @@ struct TuneState {
     step:u64=0, elapsed:f64=0.0, seen:u64=0, total:u64=0
     slots:u64=0,targets:u64=0,grad:f64=0.0,loss:f64=0.0,lr:f64=0.0
     samples:u64=0,correct:u64=0,groups:u64=0,finished:bool=false
+    signal:Signals=Signals {}, evaluation:Option<Probe> = .None
 }
 fn tune_log(out:str,mut st:TuneState) needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
     st.elapsed=now()-st.started
@@ -89,8 +93,10 @@ fn learn(b:TuneBatch,mut st:TuneState,rate:f64) needs {Post} fails {Problem} {
     st.slots+=b.x.len();st.targets+=b.targets
     st.loss=metrics[0];st.grad=metrics[1];st.lr=rate
 }
-fn supervised(dir:str,out:str,mut st:TuneState) needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+fn supervised(root:str,dir:str,out:str,mut st:TuneState) needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let d=training_data(dir,st.recipe)?
+    let t=lexicon(root)?
+    let next=1u64
     st.total=d.order.len()
     let peak=if st.recipe=="broad" {0.00018}else if st.recipe=="practice" {0.000055}else{0.00010}
     tune_log(out,mut st)?
@@ -100,11 +106,15 @@ fn supervised(dir:str,out:str,mut st:TuneState) needs {Post,std.sys.Clock,std.sy
             let r:view TuneSample=d.order[st.seen]
             if b.x.len()+r.n>TUNE_BATCH {break}
             train_doc(mut b,d.words.slice(r.start,r.start+r.n),r.response,1.0f32)?
+            st.signal.sources[r.source]+=1
             st.seen+=1
         }
         let p=st.seen.to_f64()/st.total.to_f64()
         let lr=peak*minf(1.0,0.02+p/0.035)*(1.0-0.9*maxf(0.0,(p-0.35)/0.65))
+        let started=now()
         learn(b,mut st,lr)?
+        st.signal.train_s+=now()-started
+        checkpoint_eval(t,dir,out,mut st,mut next)?
         if st.step==1 || st.step%40==0 || st.seen==st.total {tune_log(out,mut st)?}
     }
 }
@@ -169,9 +179,9 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     defer { let _=Post.close() }
     if stage!="base" || resumed {check(Post.restore(mut counters)==0 && counters[0]>0,"Invalid parent weights")?}
     if stage=="base" {pretrain_release(out,counters,mut st)?}
-    else if stage=="sft" {supervised(data,out,mut st)?}
+    else if stage=="sft" {supervised(root,data,out,mut st)?}
     else if stage=="rl" {reinforce(root,data,out,mut st)?}
-    else if stage=="dev" || stage=="bench" {examine(root,data,out,stage=="bench",mut st)?}
+    else if stage=="dev" || stage=="bench" {evaluation_pass(lexicon(root)?,data,out,stage=="bench",mut st,0)?}
     else if stage=="check" {post_parity(lexicon(root)?)?}
     else {fail .Invalid {msg:"Unknown post-training action"}}
     if train {

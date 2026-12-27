@@ -4,6 +4,7 @@ namespace lab
 // validation BPB and the matched pretraining trajectories.
 const SUITE:[str;8]=["gsm8k","math500","arc_challenge","sciq","arc_easy","winogrande","hellaswag","piqa"]
 const EXAM_N:[u64;8]=[1319u64,500,1172,1000,2376,1267,10042,1838]
+const DEV_MATH:[u64;2]=[224u64,181u64]
 const DEV_N:[u64;6]=[299u64,1000,570,1024,1024,1024]
 @derive(std.Json)
 struct Result {
@@ -81,11 +82,14 @@ fn choice_results(b:ChoiceBatch,mut r:Result,f:std.os.Fd) needs {Post,std.sys.Fs
         r.n+=1;begin=b.options[j]
     }
 }
-fn choices(t:Lexicon,path:str,dev:bool,mut results:Vec<Result>,f:std.os.Fd) needs {Post,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+fn choices(t:Lexicon,path:str,dev:bool,mut q:Probe,f:std.os.Fd,out:str,mut st:TuneState) needs {Post,std.sys.Fs,std.sys.Stdio,std.sys.Clock} fails {Problem,std.sys.IoError} {
     let lines=json_lines(path)?
     for task in 2..8u64 {
         let b=ChoiceBatch {}
         let r=Result {task:SUITE[task].clone()}
+        let expected=if dev {DEV_N[task-2u64]}else{EXAM_N[task]}
+        let last:u64=0
+        q.scores.push(r.clone())
         for line in lines {
             let doc=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Invalid choice row"}
             let row=doc.root()
@@ -94,6 +98,7 @@ fn choices(t:Lexicon,path:str,dev:bool,mut results:Vec<Result>,f:std.os.Fd) need
             let count=opts.len()
             if b.ids.len()+2048u64*count>TUNE_BATCH {
                 choice_results(b,mut r,f)?
+                if r.n-last>=256 {last=r.n;q.scores[task]=r.clone();probe_tick(out,mut st,mut q,SUITE[task],last,expected)?}
                 b=ChoiceBatch {}
             }
             pack_choice(t,row,mut b)?
@@ -101,6 +106,7 @@ fn choices(t:Lexicon,path:str,dev:bool,mut results:Vec<Result>,f:std.os.Fd) need
         choice_results(b,mut r,f)?
         check(r.n==(if dev {DEV_N[task-2u64]}else{EXAM_N[task]}),"Wrong sample count on ${r.task}")?
         log_line(json(r))?
-        results.push(move r)
+        q.scores[task]=move r
+        probe_tick(out,mut st,mut q,SUITE[task],expected,expected)?
     }
 }

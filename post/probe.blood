@@ -1,0 +1,152 @@
+namespace lab
+
+// Cumulative counters let readers derive rates between two actual reports.
+// The four input classes are originals, variants, conversation and explanation.
+@derive(std.Json)
+struct Signals {
+    sources:Vec<u64> = [0u64,0u64,0u64,0u64],wins:Vec<u64> = [0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64],by_task:Vec<u64> = [0u64,0u64],passed:Vec<u64> = [0u64,0u64]
+    gen:u64=0,context:u64=0,cut:u64=0,parsed:u64=0,entropy:f64=0.0
+    gen_s:f64=0.0,train_s:f64=0.0,eval_s:f64=0.0
+}
+@derive(std.Json)
+struct Language {tokens:u64=0,hits:u64=0,nll:f64=0.0}
+@derive(std.Json)
+struct Probe {
+    ordinal:u64,step:u64,examples:u64,slots:u64,at:f64
+    elapsed:f64=0.0,task:str="",done:u64=0,total:u64=0,finished:bool=false
+    wiki:Language=Language {},scores:Vec<Result> = []
+}
+
+// The public WikiText-103 validation stream is an external diagnostic.
+// PCG64 seeded at 1337. Shuffle 1,000 buffered lines, emit half and refill.
+fn wiki_rand(mut state:[u64]) -> u64 {
+    if state[3]!=0 {state[3]=0;return state[2]}
+    let lo=state[0];let hi=state[1]
+    let product=std.u64.mul_wide(lo,0x4385df649fccf645u64)
+    let next=product.lo.wrapping_add(0x116e11267199a7a7u64)
+    let upper=product.hi.wrapping_add(lo.wrapping_mul(0x2360ed051fc65da4u64))
+        .wrapping_add(hi.wrapping_mul(0x4385df649fccf645u64))
+        .wrapping_add(0x2b3752d1e62c7e00u64).wrapping_add(if next<product.lo {1u64}else{0u64})
+    state[0]=next;state[1]=upper
+    let x=(upper^next).rotate_right(upper>>58u64)
+    state[2]=x>>32u64;state[3]=1
+    x&0xffffffffu64
+}
+fn wiki_order(n:u64) -> Vec<u64> {
+    let rng=[0x5153d7385a230cf3u64,0x5803c055a0ea2797u64,0u64,0u64]
+    let out:Vec<u64> = []
+    let buffer:Vec<u64> = []
+    let at:u64=0
+    while at<n {
+        while at<n && buffer.len()<1000 {buffer.push(at);at+=1}
+        let j=buffer.len()
+        while j>1 {
+            j-=1
+            let mask=0xffffffffffffffffu64>>j.leading_zeros()
+            let r=wiki_rand(mut rng)&mask
+            while r>j {r=wiki_rand(mut rng)&mask}
+            buffer.swap(j,r)
+        }
+        let take=if buffer.len()<1000 {buffer.len()}else{500u64}
+        for i in 0..take {out.push(buffer[i])}
+        buffer=buffer.slice(take,buffer.len())
+    }
+    for i in buffer {out.push(i)}
+    out
+}
+const WIKI_SLOTS:u64=131072
+fn wiki_tokens(t:Lexicon,dir:str) -> Vec<u16> needs {std.sys.Fs} fails {Problem} {
+    let lines=json_lines("$dir/wiki-dev.jsonl")?
+    check(lines.len()==3760,"Wrong WikiText-103 validation split")?
+    let words:Vec<u16> = []
+    for i in wiki_order(lines.len()) {
+        let doc=std.json.Doc.parse(lines[i]) ?? fail .Invalid {msg:"Malformed WikiText row"}
+        let s=std.text.trim(field(doc.root(),"text"))
+        if s=="" {continue}
+        let part=encode_text(t,s)
+        for j in 1..part.len() {words.push(part[j])}
+        words.push(0)
+        if words.len()>WIKI_SLOTS {break}
+    }
+    check(words.len()>WIKI_SLOTS,"Incomplete WikiText budget")?
+    words.truncate(WIKI_SLOTS+1u64)
+    words
+}
+fn wiki_packet(words:[u16]) -> ChoiceBatch fails {Problem} {
+    check(words.len()==TUNE_BATCH+1u64,"Wrong language batch")?
+    let b=ChoiceBatch {}
+    for i in 0..TUNE_BATCH {
+        let x=words[i]
+        b.ids.push(x)
+        if x!=0 {
+            b.rows.push(i.to_i32());b.labels.push(words[i+1u64])
+        }
+        if x==0 || (i+1u64)%2048u64==0 { b.cu.push((i+1u64).to_i32()) }
+    }
+    b
+}
+fn language_check(t:Lexicon,dir:str) -> Language needs {Post,std.sys.Fs} fails {Problem} {
+    let tokens=wiki_tokens(t,dir)?
+    let value=Language {}
+    for k in 0..8u64 {
+        let b=wiki_packet(tokens.slice(k*TUNE_BATCH,(k+1u64)*TUNE_BATCH+1u64))?
+        let n=b.rows.len()
+        let x=Vec.filled(n,0.0f32)
+        check(Post.score(b.ids.view_of(),b.cu.view_of(),b.rows.view_of(),b.labels.view_of(),mut x.slice_mut(0,n))==0,"Language loss failed")?
+        for y in x {check(y.is_finite() && y>=0.0f32,"Invalid language loss")?;value.nll+=y.to_f64()}
+        check(Post.hits(b.ids.view_of(),b.cu.view_of(),b.rows.view_of(),b.labels.view_of(),mut x.slice_mut(0,n))==0,"Language accuracy failed")?
+        for y in x {check(y==0.0f32 || y==1.0f32,"Invalid token hit")?;value.hits+=y.to_u64()}
+        value.tokens+=n
+    }
+    check(value.tokens>0,"No unmasked targets")?
+    value.nll/=value.tokens.to_f64()
+    value
+}
+
+// Live batches are observations. Only a verified, completed slice may
+// become a point. Evaluation time is included in spend, never in throughput.
+fn probe_tick(out:str,mut st:TuneState,mut q:Probe,task:str,n:u64,total:u64)
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock} fails {std.sys.IoError} {
+    q.elapsed=now()-st.started-q.at
+    q.task=task.clone();q.done=n;q.total=total
+    st.evaluation=.Some(q.clone())
+    tune_log(out,mut st)?
+    st.evaluation=.None
+}
+fn evaluation_pass(t:Lexicon,dir:str,out:str,exam:bool,mut st:TuneState,ordinal:u64)
+    needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    check(!exam || (st.stage=="bench" && ordinal==0),"Official split is reserved for frozen weights")?
+    let name=if ordinal==0 {"answers"}else{"dev-$ordinal"}
+    let f=std.sys.Fs.open("$out/$name.jsonl",.CreateNew)?
+    defer {std.sys.Fs.close(move f) ?? ()}
+    let questions=if exam {"$dir/exam.jsonl"}else{"$dir/dev.clean"}
+    let labels=if exam {"$dir/exam.jsonl"}else{"$dir/choice-dev.jsonl"}
+    let data=problems(t,questions,exam)?
+    let q=Probe {ordinal,step:st.step,examples:st.seen,slots:st.slots,at:now()-st.started}
+    if ordinal==0 {st.total=data.len()}
+    probe_tick(out,mut st,mut q,"WikiText-103",0,WIKI_SLOTS)?
+    q.wiki=language_check(t,dir)?
+    measure_math(t,data,exam,out,mut st,mut q,f)?
+    choices(t,labels,!exam,mut q,f,out,mut st)?
+    check(q.scores.len()==8,"Incomplete comparison")?
+    std.sys.Fs.sync(f,.Stable)?
+    if ordinal==0 {
+        std.sys.Fs.write_atomic("$out/measurements",json(q.scores))?
+        if exam {
+            probe_tick(out,mut st,mut q,"Frozen diagnostics",0,6)?
+            check(Post.diagnostics()==0,"Incomplete final six-metric suite")?
+        }
+    }
+    q.finished=true
+    probe_tick(out,mut st,mut q,"Complete",8,8)?
+    st.signal.eval_s+=q.elapsed
+    log_line(json(q.scores))?
+}
+fn checkpoint_eval(t:Lexicon,dir:str,out:str,mut st:TuneState,mut next:u64)
+    needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    if next>4 || st.step==0 || st.seen*4u64<next*st.total {return}
+    // A synchronous barrier at the first whole minibatch crossing each
+    // quarter. No held-out gradient, sampling change, update or cooldown.
+    evaluation_pass(t,dir,out,false,mut st,next)?
+    next+=1
+}

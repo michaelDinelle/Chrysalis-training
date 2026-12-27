@@ -40,6 +40,8 @@ fetch challenge.parquet allenai/ai2_arc/resolve/210d026faf9955653af8916fad021475
 fetch easy.parquet allenai/ai2_arc/resolve/210d026faf9955653af8916fad021475a3f00453/ARC-Easy/train-00000-of-00001.parquet
 fetch cs.parquet tau/commonsense_qa/resolve/94630fe30dad47192a8546eb75f094926d47e155/data/train-00000-of-00001.parquet
 
+fetch wiki-dev.parquet Salesforce/wikitext/resolve/b08601e04326c79dfdd32d625aee71d232d685c3/wikitext-103-raw-v1/validation-00000-of-00001.parquet
+
 # Dedicated development questions. These rows never train a model.
 fetch sciq-dev.parquet allenai/sciq/resolve/2c94ad3e1aafab77146f384e23536f97a4849815/data/validation-00000-of-00001.parquet
 fetch easy-dev.parquet allenai/ai2_arc/resolve/210d026faf9955653af8916fad021475a3f00453/ARC-Easy/validation-00000-of-00001.parquet

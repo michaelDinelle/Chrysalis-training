@@ -95,14 +95,16 @@ fn encode(r:Row,matched:bool) -> str {
 fn dump(book:Book) -> str {
     let output=headed(book.matched)
     let end=""
+    let watching=monitors(book)
     if !book.post.is_empty() {
         output.push("\t$POST_COLS")
+        if watching {output.push("\t$WATCH");end.push("\t-\t-")}
         for _ in 0..POST_FIELDS {end.push("\t-")}
     }
     end.push("\n");output.push("\n")
     for r in book.legacy {output.push(encode(r,book.matched));output.push(end)}
     for series in book.series { for r in series.rows { output.push(encode(r,true));output.push(end) } }
-    for p in book.post {output.push(post_line(p));output.push("\n")}
+    for p in book.post {output.push(post_lines(p,watching))}
     output
 }
 fn timestamp(id:str) -> f64 {
@@ -261,7 +263,8 @@ fn validate(book:Book) fails { Problem } {
 fn parse_table(raw:str) -> Book fails { Problem } {
     let lines=std.text.split(std.text.replace(raw,"\r\n","\n"),"\n")
     check(lines.len()>0,"Missing header")?
-    let extended=lines[0]=="${headed(true)}\t$POST_COLS"
+    let watching=lines[0]=="${headed(true)}\t$POST_COLS\t$WATCH"
+    let extended=watching || lines[0]=="${headed(true)}\t$POST_COLS"
     let book=Book { matched:extended || lines[0]==headed(true) }
     check(book.matched || lines[0]==BASE,"Invalid results header")?
     for i in 1..lines.len() {
@@ -269,10 +272,12 @@ fn parse_table(raw:str) -> Book fails { Problem } {
         let entry=lines[i].clone()
         if extended {
             let v=std.text.split(entry,"\t")
-            check(v.len()==33u64+POST_FIELDS,"Wrong number of post-training fields")?
+            check(v.len()==33u64+POST_FIELDS+(if watching {2u64}else{0u64}),"Wrong number of post-training fields")?
             entry=std.text.join(v.slice(0,33),"\t")
             if v[25]==RELEASE {
-                let post=load_post(row_from(entry,true)?,v)?
+                let data=row_from(entry,true)?
+                if data.status=="dev-point" {read_point(mut book,data,v)?;continue}
+                let post=load_post(data,v)?
                 valid_post(book,post)?
                 book.post.push(move post)
                 continue
@@ -293,6 +298,9 @@ fn parse_table(raw:str) -> Book fails { Problem } {
         }
     }
     validate(book)?
+    for p in book.post {
+        if !p.checks.is_empty() {check(p.checks.len()==4 && p.checks[3].step==p.state.step,"Partial development trajectory")?}
+    }
     book
 }
 fn exact_text(path:str) -> str needs { std.sys.Fs } fails { Problem } {
