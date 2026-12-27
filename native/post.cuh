@@ -169,29 +169,36 @@ void update(Model& m,const int* x,int n,const int* cu,int k,const float* w,int t
 extern "C" {
 int ch_observe(int begin){
     return guarded([=]{
-        if(!begin){observing=false;return;}
+        if(!begin){observing=nullptr;return;}
+        fail_if(begin<1||begin>3,"bad measurement mode");
         auto& src=*active;
         fail_if(observing||!src.training||src.world!=1,"invalid evaluation boundary");
-        TRY(dist_sync(src.s));
-        if(!observer){
-            observer=std::make_unique<Model>();
-            observer->init(2,&src);
+        if(begin==3) {
+            fail_if(!decoder_snapshot,"no pinned decoder");
+            observing=decoder_snapshot.get();
+            return;
         }
-        auto& dst=*observer;
+        TRY(dist_sync(src.s));
+        auto& slot=begin==2?decoder_snapshot:observer;
+        if(!slot){
+            slot=std::make_unique<Model>();
+            slot->init(2,&src);
+        }
+        auto& dst=*slot;
         fail_if(src.total!=dst.total,"changed model layout");
         CU(cudaMemcpyAsync(dst.master,src.master,src.total*sizeof(float),cudaMemcpyDeviceToDevice,dst.s));
         cast_w<<<blocks(dst.total),256,0,dst.s>>>(dst.wt,dst.master,dst.total);
         TRY(lex_snapshot(dst.lex,src.lex));
         TRY(lex_snapshot(dst.sense,src.sense));
         TRY(dist_sync(dst.s));
-        observing=true;
+        observing=&dst;
     });
 }
 int ch_update(const int* x,int n,const int* cu,int k,const float* w,int step,float rate,double* info){
     return guarded([=]{post::update(*active,x,n,cu,k,w,step,rate,info);});
 }
 int ch_sample(const int* x,int n,const int* cu,int k,const int* seeds,float temp,int* token){
-    return guarded([=]{post::sample(observing?*observer:*active,x,n,cu,k,seeds,temp,token);});
+    return guarded([=]{post::sample(observing?*observing:*active,x,n,cu,k,seeds,temp,token);});
 }
 int ch_rollout(const int* x,int n,const int* cu,int k,const int* seeds,float temp,int* token,float* entropy){
     return guarded([=]{post::sample(*active,x,n,cu,k,seeds,temp,token,entropy);});
@@ -200,7 +207,7 @@ int ch_rollout(const int* x,int n,const int* cu,int k,const int* seeds,float tem
 // forward graph and reset its temporary mode even on a CUDA error.
 int ch_measure(const uint16_t* x,int n,const int* cu,int k,const int* rows,const uint16_t* y,int nr,int exact,float* output){
     return guarded([=]{
-        auto& m=observing?*observer:*active;
+        auto& m=observing?*observing:*active;
         fail_if(m.training&&!m.tuning,"cannot probe a running pretraining step");
         struct Mode {
             Model& m; bool training,tuning;

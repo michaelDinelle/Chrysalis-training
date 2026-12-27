@@ -35,7 +35,16 @@ function clock(){
   if(!document.querySelector(".clock"))return
   const utc=new Date().toISOString().slice(11,19)+" UTC"
   if($(".clock").textContent!==utc)$(".clock").textContent=utc
-  const data=read(e.dash_tick(h,(performance.now()-started)/1000))
+  const delta=(performance.now()-started)/1000
+  for(const el of all(".signal[data-age]")){
+    const age=Number(el.dataset.age)+delta
+    const seconds=Math.floor(age)
+    if(el.dataset.seconds===String(seconds))continue
+    el.dataset.seconds=String(seconds)
+    el.title="Last worker observation "+seconds+" s ago"
+    el.classList.toggle("late",age>10)
+  }
+  const data=read(e.dash_tick(h,delta))
   if(!data)return
   const [time,left,pct,note,stale,status,price,title]=data.split("\n")
   $(".meter b").textContent=time;$(".meter").title=title
@@ -119,6 +128,19 @@ for(const ev of ["pointerover","pointerout"])root.addEventListener(ev,event=>{
     draw(el)
   }
 })
+let compared="",comparisonRequest,book=""
+async function comparison(id){
+  comparisonRequest?.abort()
+  compared=id
+  if(!id){show("compare-data","");return}
+  const ctl=comparisonRequest=new AbortController()
+  try{
+    const resp=await fetch("/api/state?cohort="+encodeURIComponent(id),{signal:AbortSignal.any([ctl.signal,AbortSignal.timeout(12000)])})
+    if(!resp.ok)throw Error("comparison unavailable")
+    const data=new Uint8Array(await resp.arrayBuffer())
+    if(!ctl.signal.aborted)show("compare-data",data)
+  }catch(err){if(!ctl.signal.aborted){compared="";show("compare-error")}}
+}
 let cohort="",abort,timer,etag="",cursor="",interval=1000
 async function poll(){
   const ctl=abort=new AbortController()
@@ -130,6 +152,9 @@ async function poll(){
       const data=new Uint8Array(await r.arrayBuffer())
       if(ctl.signal.aborted)return
       show("data",data)
+      const key=r.headers.get("X-Chrysalis-Book")||""
+      if(key!==book&&compared)comparison(compared)
+      book=key
       cursor=r.headers.get("X-Chrysalis-After")||""
       interval=cursor?250:1000
       etag=r.headers.get("etag")||""
@@ -148,6 +173,7 @@ async function poll(){
 root.addEventListener("input",ev=>{
   const x=ev.target,k=x.dataset.option
   if(!k)return
+  if(k==="compare"){comparison(x.value);return}
   if(k==="cohort"){
     cohort=x.value;abort?.abort();clearTimeout(timer);etag="";cursor="";mouse=null;drag=null;poll()
   }else show(k,x.type==="checkbox"?String(x.checked):x.value)

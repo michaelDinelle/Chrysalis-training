@@ -3,6 +3,7 @@ namespace lab
 // Only the explicit GPU worker implements this service. The API and the data
 // preparation command have no capability to update a model.
 pub service Post {
+    fn decode_snapshot(fresh:bool) -> i32
     fn observe(begin:bool) -> i32
     fn base_open(resumed:bool) -> i32
     fn pretrain(step:i32,ph:i32,window:i32,p:f64,mult:f64,mut info:[f64]) -> i32
@@ -80,7 +81,7 @@ struct TuneState {
     slots:u64=0,targets:u64=0,grad:f64=0.0,loss:f64=0.0,lr:f64=0.0
     samples:u64=0,correct:u64=0,groups:u64=0,finished:bool=false
     signal:Signals=Signals {}, evaluation:Option<Probe> = .None
-    validation:Option<Validation> = .None, memory_gb:f64=0.0
+    validation:Option<Validation> = .None,rolling:Option<Rolling> = .None, memory_gb:f64=0.0
 }
 fn tune_log(out:str,mut st:TuneState) needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
     st.elapsed=now()-st.started
@@ -99,10 +100,11 @@ fn learn(b:TuneBatch,mut st:TuneState,rate:f64) needs {Post} fails {Problem} {
     st.slots+=b.x.len();st.targets+=b.targets
     st.loss=metrics[0];st.grad=metrics[1];st.lr=rate
 }
-fn supervised(root:str,dir:str,out:str,mut st:TuneState) needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+fn supervised(root:str,dir:str,out:str,mut st:TuneState,mode:u64) needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let d=training_data(dir,st.recipe)?
     let validation=validation_prefix(root)?
     let t=lexicon(root)?
+    let panels=live_panels(t,dir,validation.view_of())?
     let next=1u64
     st.total=d.order.len()
     let peak=if st.recipe=="broad" {0.00018}else if st.recipe=="practice" {0.000055}else{0.00010}
@@ -121,6 +123,7 @@ fn supervised(root:str,dir:str,out:str,mut st:TuneState) needs {Post,std.sys.Clo
         let started=now()
         learn(b,mut st,lr)?
         st.signal.train_s+=now()-started
+        if mode>0 {monitor_update(mut panels,t,mut st,mode==2)?}
         tune_log(out,mut st)?
         checkpoint_eval(t,dir,out,mut st,mut next,validation.view_of())?
     }
@@ -189,9 +192,11 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     check(ok==0,"Worker could not initialize weights")?
     defer { let _=Post.close() }
     if stage!="base" || resumed {check(Post.restore(mut counters)==0 && counters[0]>0,"Invalid parent weights")?}
-    if stage=="base" {pretrain_release(root,out,counters,mut st)?}
-    else if stage=="sft" {supervised(root,data,out,mut st)?}
-    else if stage=="rl" {reinforce(root,data,out,mut st)?}
+    let mode=natural(std.sys.Env.var("CH_OBSERVATIONS") ?? "0")?
+    check(mode<=2,"Unknown observation profile")?
+    if stage=="base" {pretrain_release(root,out,counters,mut st,mode)?}
+    else if stage=="sft" {supervised(root,data,out,mut st,mode)?}
+    else if stage=="rl" {reinforce(root,data,out,mut st,mode)?}
     else if stage=="dev" || stage=="bench" {
         let held=validation_prefix(root)?
         loss_point(held.view_of(),out,mut st)?

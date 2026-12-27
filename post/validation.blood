@@ -36,13 +36,19 @@ fn validation_prefix(root:str) -> Vec<u8> needs {std.sys.Fs} fails {Problem,std.
     for x in buf.view_of() {v.push(x)}
     v
 }
-fn heldout(data:[u8],mut v:Validation) needs {Post} fails {Problem} {
+// A whole packet is always remeasured together so a refreshed row never
+// changes its context, denominator, or share of its source.
+struct ValidationBatch {
+    x:Vec<u16>,y:Vec<u16>,cu:Vec<i32>,rows:Vec<i32>,ends:Vec<u64>
+    source:u64,bytes:u64,nats:f64=0.0
+}
+fn validation_batches(data:[u8]) -> Vec<ValidationBatch> fails {Problem} {
+    let parts:Vec<ValidationBatch> = []
     let at=0u64
-    for _ in 0..20u64 {
+    for source in 0..20u64 {
         let batches=array_u32(data,at+8u64)
         let bytes=array_u32(data,at+12u64)
         let count=0u64
-        let nats=0.0
         at+=24
         for _ in 0..batches {
             let n=array_u32(data,at);let nd=array_u32(data,at+4u64)
@@ -51,32 +57,62 @@ fn heldout(data:[u8],mut v:Validation) needs {Post} fails {Problem} {
             let x=words_le(data[at..at+2u64*n])?
             let y=words_le(data[at+2u64*n..at+2u64*(n+nt)])?
             at+=2u64*((n+nt+1u64)&0xfffffffffffffffeu64)
-            let cu:Vec<i32> = [];let rows:Vec<i32> = []
+            let cu:Vec<i32> = [];let rows:Vec<i32> = [];let ends:Vec<u64> = []
             for _ in 0..nd+1u64 {cu.push(array_u32(data,at).to_i32());at+=4}
             for _ in 0..nt {rows.push(array_u32(data,at).to_i32());at+=4}
-            let loss=Vec.filled(nt,0.0f32)
-            check(Post.score(x.view_of(),cu.view_of(),rows.view_of(),y.view_of(),mut loss.slice_mut(0,nt))==0,"Validation forward pass failed")?
             let k=0u64
             for _ in 0..segs {
                 let len=array_u32(data,at)
                 check(len>0 && k+len<=nt && array_u32(data,at+4u64)==1 && array_u32(data,at+8u64)==0,"Invalid validation row")?
-                let sum=0.0
-                for j in k..k+len {sum+=loss[j].to_f64()}
-                check(finite(sum) && sum>0.0,"Invalid validation loss")?
-                // Match the protected scorer's per-row f32 reduction.
-                nats+=(sum/len.to_f64()).to_f32().to_f64()*len.to_f64()
                 k+=len;at+=12;count+=1
+                ends.push(k)
             }
             check(k==nt,"Incomplete validation packet")?
-            v.tokens+=nt
+            parts.push(ValidationBatch {x:move x,y:move y,cu:move cu,rows:move rows,ends:move ends,source,bytes})
         }
         check(count==32 && bytes>0,"Incomplete holdout")?
-        let y=nats/0.6931471805599453/bytes.to_f64()
-        v.bpb+=y;v.nats+=nats;v.bytes+=bytes
-        v.per_source.push(y)
     }
-    check(at==data.len() && v.tokens>0,"Holdout has trailing bytes")?
+    check(at==data.len() && parts.len()==80,"Wrong holdout packet count")?
+    parts
+}
+fn refresh_validation(mut part:ValidationBatch) needs {Post} fails {Problem} {
+    let nt=part.rows.len()
+    let loss=Vec.filled(nt,0.0f32)
+    check(Post.score(part.x.view_of(),part.cu.view_of(),part.rows.view_of(),part.y.view_of(),mut loss.slice_mut(0,nt))==0,"Validation forward pass failed")?
+    let k=0u64
+    part.nats=0.0
+    for end in part.ends {
+        let sum=0.0
+        for j in k..end {sum+=loss[j].to_f64()}
+        check(finite(sum) && sum>0.0,"Invalid validation loss")?
+        let n=(end-k).to_f64()
+        part.nats+=(sum/n).to_f32().to_f64()*n
+        k=end
+    }
+}
+fn reduce_holdout(parts:Vec<ValidationBatch>,mut v:Validation) fails {Problem} {
+    let previous=NONE
+    let sums=[0.0f64;20]
+    let sizes=[0u64;20]
+    for p in parts {
+        check(p.nats>0.0 && p.source<20 && p.bytes>0,"Unmeasured validation panel")?
+        if p.source!=previous {previous=p.source;v.bytes+=p.bytes}
+        sizes[p.source]=p.bytes
+        sums[p.source]+=p.nats
+        v.tokens+=p.y.len();v.nats+=p.nats
+    }
+    for i in 0..20u64 {
+        check(sizes[i]>0,"Missing holdout source")?
+        let y=sums[i]/0.6931471805599453/sizes[i].to_f64()
+        v.bpb+=y;v.per_source.push(y)
+    }
+    check(v.tokens>0,"No scored positions")?
     v.bpb/=20.0;v.nats/=v.tokens.to_f64()
+}
+fn heldout(data:[u8],mut v:Validation) needs {Post} fails {Problem} {
+    let parts=validation_batches(data)?
+    for i in 0..parts.len() {refresh_validation(mut parts[i])?}
+    reduce_holdout(parts,mut v)?
 }
 fn loss_point(data:[u8],out:str,mut st:TuneState)
     needs {Post,std.sys.Clock,std.sys.Stdio,std.sys.Fs} fails {Problem,std.sys.IoError} {

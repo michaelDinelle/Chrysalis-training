@@ -12,16 +12,22 @@ fn stage_name(key:str) -> str {
 }
 fn active_stage(state:std.json.DocNode) -> str {
     if state.get("post") is .Some(entries) && entries.at(0) is .Some(top) &&
-        top.get("state") is .Some(st) && !flag(st,"finished") {return stage_name(field(st,"stage"))}
+        top.get("state") is .Some(st) && !flag(st,"finished") {return if flag(top,"paused") {"Checkpoint saved"}else{stage_name(field(st,"stage"))}}
     "idle"
 }
 fn short_id(x:str) -> str {if x.len()>6 {esc(x[x.len()-6u64..x.len()].clone())}else{"—"}}
 fn percentage(h:f64,n:f64) -> str {if n>0.0 && ok(h) { "${fixed(100.0*h/n,2)}%" }else{"—"}}
-fn stage_panel(p:std.json.DocNode,s:std.json.DocNode) -> str {
+fn stage_clock(seconds:f64) -> str {
+    if !ok(seconds) {return "—"}
+    if seconds<3600.0 {return stamp(seconds)}
+    let t=seconds.to_u64()
+    "${t/3600}:${two(t/60u64%60u64)}:${two(t%60u64)}"
+}
+fn stage_panel(p:std.json.DocNode,s:std.json.DocNode,server:f64) -> str {
     let key=field(s,"stage")
     let id=field(s,"id")
     let done=flag(s,"finished")
-    let state=if done {"Complete"}else if s.get("evaluation") is .Some(ev) && ev.is_object() {"Evaluating"}else{"Live"}
+    let state=if done {"Complete"}else if flag(p,"paused") {"Paused"}else if s.get("evaluation") is .Some(ev) && ev.is_object() {"Evaluating"}else{"Live"}
     let fit=key=="sft" || key=="rl" || key=="base"
     let total=num(s,"total")
     let seen=num(s,"seen")
@@ -35,15 +41,17 @@ fn stage_panel(p:std.json.DocNode,s:std.json.DocNode) -> str {
     let pct=if goal>0.0 {fixed(clip(100.0*actual/goal,0.0,100.0),1)}else{"0"}
     let heading=if key=="base" {"Chrysalis 1"}else{"Post-training"}
     let side=if key=="base" {"summary"}else{"savedpoints"}
-    let result="<section class='panel $side after'><div class='heading'><h3>$heading</h3><span class='signal push'><i class='dot'></i>$state</span>${trash(p,false)}</div>"
+    let lag=server-num(s,"started")-elapsed
+    let stamp=if !done && !flag(p,"paused") && ok(lag) {" data-age='${fixed(high(0.0,lag),3)}'"}else{""}
+    let result="<section class='panel $side after'><div class='heading'><h3>$heading</h3><span class='signal push'$stamp><i class='dot'></i>$state</span>${trash(p,false)}</div>"
     let note=if key=="base" && num(p,"blocks")>0.0 {"${params(num(p,"params"))} stored · ${params(num(p,"blocks"))} active in blocks"}else if key=="base" {"${text(s,"recipe")} · single tokens"}else{"Chrysalis 1 · parent ${short_id(field(s,"parent"))}"}
     result.push("<h1>$title</h1><div class='runid' title='${esc(id)}'>$note · ${short_id(id)}</div>")
     let observed=if p.get("validation") is .Some(rows) && rows.len()>0 && rows.at(rows.len()-1u64) is .Some(last) {num(last,"bpb")}else{NULL}
     if observed>0.0 {
-        result.push("<div class='meter'><b>${fixed(observed,6)}</b><span>validation BPB</span></div><div class='runid'>$amount $label · $pct%</div>")
+        result.push("<div class='meter'><b>${fixed(observed,6)}</b><span>full validation BPB</span></div><div class='runid'>$amount $label · $pct%</div>")
     } else {result.push("<div class='meter'><b>$amount</b><span>$label</span></div>")}
     result.push("<div class='track'><i style='width:$pct%'></i></div><div class='vitals'>")
-    result.push(vital("Elapsed",if elapsed>=3600.0 {dur(elapsed)}else{stamp(elapsed)}))
+    result.push(vital("Elapsed",stage_clock(elapsed)))
     if fit {
         result.push(vital("Updates",group(num(s,"step"))))
         result.push(vital(if key=="rl" {"Rewarded"}else{"Targets"},if key=="rl" {percentage(num(s,"correct"),samples)}else{short(num(s,"targets"),3)}))
@@ -70,7 +78,7 @@ fn stage_stats(s:std.json.DocNode,r:f64) -> str {
             let used=num(s,"slots")
             if t>0.0 && used>0.0 {
                 v.push(stage_detail("Positions / s",short(used/t,3)))
-                if !flag(s,"finished") {v.push(stage_detail("Est. remaining",dur(t*(num(s,"total")/used-1.0))))}
+                if !flag(s,"finished") {v.push(stage_detail("Est. remaining",stage_clock(t*(num(s,"total")/used-1.0))))}
             }
         } else if key=="rl" {v.push(stage_detail("Mixed reward groups",group(num(s,"groups"))))}
         else {v.push(stage_detail("Objective","Response loss"))}
@@ -130,7 +138,7 @@ fn experiment_picker(state:std.json.DocNode) -> str {
         while it.next(rows) is .Some(entry) {
             let .Some(s)=entry.get("state") else {continue}
             let id=field(s,"id")
-            let live=if flag(s,"finished") {""}else{" · Live"}
+            let live=if flag(s,"finished") {""}else if flag(entry,"paused") {" · Paused"}else{" · Live"}
             v.push(option(id,"${stage_name(field(s,"stage"))} · ${field(s,"recipe")} · ${short_id(id)}$live",chosen==id))
         }
         v.push("</optgroup>")
@@ -168,17 +176,20 @@ fn release_hero(state:std.json.DocNode) -> str {
     let .Some(s)=p.get("state") else {return ""}
     let v="<section class='hero' aria-label='Chrysalis 1'>"
     if rows.at(stage_index(state,true)) is .Some(base) && base.get("state") is .Some(root) {
-        v.push(stage_panel(base,root))
+        v.push(stage_panel(base,root,num(state,"now")))
     } else {v.push("<section class='panel'><h3>Base checkpoint unavailable</h3></section>")}
     v.push("<div class='flight' aria-hidden='true'></div>")
     if field(s,"stage")=="base" {
         let next=if flag(s,"finished") {"Base complete"}else{"Awaiting base weights"}
         v.push("<section class='panel savedpoints after'><div class='heading'><h3>Post-training</h3><span class='caption push'>Release plan</span></div><div class='checkpointlist'>")
-        for name in ["Development evaluation","Supervised fine-tuning","Reinforcement learning","Frozen comparison"] {
+        let total=count(p,"checks")
+        let status=if total==0 {"Pending"}else if total==1 {"1 check"}else{"$total checks"}
+        v.push("<div><i></i><b>Development evaluations</b><code>$status</code></div>")
+        for name in ["Supervised fine-tuning","Reinforcement learning","Frozen comparison"] {
             v.push("<div><i></i><b>$name</b><code>—</code></div>")
         }
         v.push("</div><div class='ledgerline'><span>$next</span><span>8 tasks</span></div></section>")
-    } else {v.push(stage_panel(p,s))}
+    } else {v.push(stage_panel(p,s,num(state,"now")))}
     v.push("</section>")
     v
 }
@@ -196,6 +207,6 @@ fn post_page(mut page:Page,state:std.json.DocNode,opt:Options,samples:Vec<StageP
         stage_scores(mut page,list,key=="bench",p)
         page.body.push(language_row(p))
         page.body.push(extra_results(p))
-        dev_charts(mut page,state,s)
+        dev_charts(mut page,state,s,samples,opt)
     }
 }

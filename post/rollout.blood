@@ -24,7 +24,13 @@ fn generate_batch(q:Vec<ProblemSet>,lo:u64,hi:u64,copies:u64,temp:f32,limit:u64,
     for i in lo..hi {
         for _ in 0..copies {paths.push(Draw {ids:q[i].prompt.clone(),offset:q[i].prompt.len()})}
     }
-    for step in 0..limit {
+    advance_paths(mut paths,lo,copies,temp,0,limit,salt)?
+    paths
+}
+// A step slice continues the same sampled trajectories on a pinned model.
+fn advance_paths(mut paths:Vec<Draw>,lo:u64,copies:u64,temp:f32,begin:u64,end:u64,salt:u64)
+    needs {Post} fails {Problem} {
+    for step in begin..end {
         let j:u64=0
         let active:u64=0
         while j<paths.len() {
@@ -64,7 +70,6 @@ fn generate_batch(q:Vec<ProblemSet>,lo:u64,hi:u64,copies:u64,temp:f32,limit:u64,
         }
         if active==0 {break}
     }
-    paths
 }
 fn grade_math(mut r:Result,guesses:Vec<str>,key:str) -> bool fails {Problem} {
     check(key!="" && (guesses.len()==1 || guesses.len()==8),"Invalid answer group")?
@@ -117,12 +122,13 @@ fn credit(success:bool,wins:u64,k:u64) -> f32 {
     let r=if success {1.0f64}else{0.0f64}
     (r-(wins.to_f64()-r)/(k-1u64).to_f64()).to_f32()
 }
-fn reinforce(root:str,dir:str,out:str,mut st:TuneState)
+fn reinforce(root:str,dir:str,out:str,mut st:TuneState,mode:u64)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     check(st.recipe=="loo8","Expected loo8")?
     let t=lexicon(root)?
     let q=problems(t,"$dir/rl.clean",false)?
     let validation=validation_prefix(root)?
+    let panels=live_panels(t,dir,validation.view_of())?
     let f=std.sys.Fs.open("$out/rewards.jsonl",.CreateNew)?
     defer {std.sys.Fs.close(move f) ?? ()}
     st.total=q.len()
@@ -178,6 +184,7 @@ fn reinforce(root:str,dir:str,out:str,mut st:TuneState)
             learn(batch,mut st,0.000003*minf(1.0,(st.step+1u64).to_f64()/12.0)*(1.0-0.85*p))?
             st.signal.train_s+=now()-before
         }
+        if mode>0 {monitor_update(mut panels,t,mut st,mode==2)?}
         tune_log(out,mut st)?
         checkpoint_eval(t,dir,out,mut st,mut next,validation.view_of())?
     }

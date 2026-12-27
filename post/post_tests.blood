@@ -240,6 +240,7 @@ test "historical release telemetry can still be read before any probe" {
 // A CPU-only provider exercises the real batching, scoring and storage code.
 // Every model-changing operation and the official suite are unavailable.
 layer ReadOnlyFixture:Post {
+    fn decode_snapshot(fresh:bool) -> i32 {0}
     fn observe(begin:bool) -> i32 {0}
     fn base_open(resumed:bool) -> i32 {-1}
     fn pretrain(step:i32,ph:i32,window:i32,p:f64,mult:f64,mut info:[f64]) -> i32 {-1}
@@ -425,6 +426,27 @@ test "validation uses only the complete frozen validation prefix and all twenty 
             heldout(data.view_of(),mut v)?
             assert v.tokens>1000000 && v.bytes>v.tokens && v.nats==3.0
             assert v.per_source.len()==20 && v.bpb>0.0 && v.bpb<3.0
+        }
+    }
+}
+
+test "a rotating sweep preserves full denominators and counts a completed sequence once" {
+    provide {std.sys.Host,ReadOnlyFixture} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) {
+            let t=lexicon(root)?
+            let raw=validation_prefix(root)?
+            let w=live_panels(t,"$root/.cache/post",raw.view_of())?
+            let first=score_slice(mut w,t,10,true)?
+            let exact=Validation {step:10,slots:1,at:10.0}
+            heldout(raw.view_of(),mut exact)?
+            assert first.bpb>0.0 && first.nats==3.0 && first.dev.len()==10
+            assert first.dev[8]==3.0 && first.dev[9]==0.0 && first.generated==405
+            let next=score_slice(mut w,t,12,true)?
+            assert next.generated==437 && next.pinned==12 && next.oldest==10
+            assert next.bpb==first.bpb && next.dev==first.dev
+            assert w.hold.ids.len()==5120 && w.hold.stops.len()==20 && w.language.len()==64 && w.science.len()==256
+            let third=score_slice(mut w,t,15,true)?
+            assert third.generated==469 && third.dev==next.dev && third.tick==2
         }
     }
 }

@@ -26,6 +26,8 @@ fn append_samples(mut cache:Samples,state:std.json.DocNode) -> bool {
 fn chart_value(r:StagePoint,key:str) -> f64 {
     match key {
         "value"=>r.value
+        "probe"=>if r.rolling is .Some(v) {v.bpb}else{NULL}
+        "probe_ms"=>if r.rolling is .Some(v) {1000.0*v.cost}else{NULL}
         "grad"=>r.grad
         "speed"=>r.speed
         "lr"=>r.lr
@@ -53,18 +55,58 @@ fn chart_value(r:StagePoint,key:str) -> f64 {
         }
     }
 }
-fn stage_controls(o:Options) -> str {
-    let v="<div class='options'><div class='seg' aria-label='Stage horizontal axis'>"
+fn compare_picker(past:std.json.DocNode,state:std.json.DocNode,o:Options) -> str {
+    let against=if o.comparison=="" {""}else{field(past,"protocol")}
+    let s="<label class='against'>Compare<select class='trace' data-option='compare' aria-label='Compare with saved runs'>"
+    s.push(option("","Off",against==""))
+    if state.get("choices") is .Some(options) {
+        let it=options.elems()
+        while it.next(options) is .Some(x) {
+            let key=x.as_str() ?? ""
+            s.push(option(key,dataset(key),key==against))
+        }
+    }
+    s.push("</select></label>")
+    if against!="" && past.get("runs") is .Some(rows) {
+        s.push("<select class='trace' data-option='against' aria-label='Comparison models'>")
+        s.push(option("","All saved",o.against==""))
+        let it=rows.elems()
+        while it.next(rows) is .Some(r) {
+            if active(r) {continue}
+            let id=field(r,"name")
+            s.push(option(id,field(r,"title"),id==o.against))
+        }
+        s.push("</select>")
+    }
+    s
+}
+fn overlays(past:std.json.DocNode,mut p:Plot,o:Options,key:str) {
+    if o.comparison=="" {return}
+    let d=past
+    let .Some(rows)=d.get("runs") else {return}
+    let palette:Vec<Swatch> = []
+    let picked=select_runs(rows,d,o,mut palette)
+    for i in picked.saved {
+        let .Some(r)=rows.at(i) else {continue}
+        if o.against!="" && o.against!=field(r,"name") {continue}
+        if key=="validation" {score(mut p,r,picked.colors[i],PRIMARY)}
+        else if key!="lr" || !flag(r,"reference") {
+            trace(mut p,r,picked.colors[i],key,if key=="loss" {o.smooth}else{0.0},o.against!="" && key=="loss")
+        }
+    }
+}
+fn stage_controls(past:std.json.DocNode,state:std.json.DocNode,o:Options) -> str {
+    let v="<div class='options'>${compare_picker(past,state,o)}<div class='seg' aria-label='Stage horizontal axis'>"
     for (key,name) in [("min","Minutes"),("step","Updates"),("slots","Positions")] {v.push(button("stage-$key",name,o.stage_axis==key))}
     v.push("</div><label><input type='checkbox' data-option='stage-log'${checked(o.stage_log)}> Log scale</label></div>")
     v
 }
-fn watch_chart(mut page:Page,p:std.json.DocNode,rows:Vec<StagePoint>,o:Options,key:str,title:str,unit:str,detail:str) {
+fn watch_chart(past:std.json.DocNode,mut page:Page,p:std.json.DocNode,rows:Vec<StagePoint>,o:Options,key:str,title:str,unit:str,detail:str) {
     let .Some(v)=p.get("state") else {return}
     let id=field(v,"id")
     let log=o.stage_log && key!="policy" && unit!="%"
     let series=Plot {id:title.clone(),axis:o.stage_axis.clone(),link:"stage:$id:${o.stage_axis}",log,
-        height:if key=="value" || key=="policy" {197.0}else{128.0}}
+        height:if key=="value" || key=="policy" || key=="probe" {197.0}else{128.0}}
     let line=Line {id:id.clone(),label:"${field(v,"recipe")} · ${short_id(id)}",rgb:PINK}
     for x in rows {
         let pos=if o.stage_axis=="step" {x.step.to_f64()}else if o.stage_axis=="slots" {x.positions.to_f64()}else{x.minute}
@@ -78,9 +120,17 @@ fn watch_chart(mut page:Page,p:std.json.DocNode,rows:Vec<StagePoint>,o:Options,k
         if k>0 && line.data[k-1u64].x==pos {line.data[k-1u64].y=y}
         else {line.data.push(Pt {x:pos,y})}
     }
-    add(mut series,move line)
+    let train=title=="Training loss" || key=="policy"
+    training_line(mut series,move line,if train {o.smooth}else{0.0})
     if key!="value" && key!="policy" && series.lines.is_empty() {return}
-    card(mut page,move series,unit,detail,"","Waiting for a logged update.",false)
+    if field(v,"stage")=="base" {
+        if key=="value" {overlays(past,mut series,o,"loss")}
+        else if key=="grad" {overlays(past,mut series,o,"gnorm")}
+        else if key=="speed" {overlays(past,mut series,o,"tokS")}
+        else if key=="lr" {overlays(past,mut series,o,"lr")}
+    }
+    let desc=if train && o.smooth>0.0 {"Smoothed · raw trace underneath"}else{detail.clone()}
+    card(mut page,move series,unit,desc,if train {smoothing(o)}else{""},"Waiting for a logged update.",false)
 }
 fn check_value(q:std.json.DocNode,i:u64) -> f64 {
     if i>=8 {
@@ -169,37 +219,62 @@ fn dev_history(state:std.json.DocNode) -> DevHistory {
     }
     h
 }
-fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode) {
+fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<StagePoint>,opt:Options) {
     let h=dev_history(state)
     let n=h.marks.len()
     let sub=if n==0 && field(s,"stage")=="base" {"Full holdout checks · points appear as each evaluation finishes"}
             else if n==0 {"Waiting for the first complete measurement"}
             else {"Completed checks · raw measurements · ${h.marks[n-1u64].name}"}
     let id=field(s,"id")
-    page.body.push("<div class='section evalhead'><h2>Development evaluations</h2><span class='caption'>${esc(sub)}</span></div>")
+    let live=if !rows.is_empty() && rows[rows.len()-1u64].rolling is .Some(t) {t.dev.len()==10}else{false}
+    let online=live && !opt.snapshots
+    let proposal=if online {"Latest answer per item · rotating coverage · mixed snapshot weights"}else{sub.clone()}
+    page.body.push("<div class='section evalhead'><h2>Development evaluations</h2><span class='caption'>${esc(proposal)}</span>")
+    if live {
+        page.body.push("<div class='seg push'>${button("stage-live","Live window",online)}${button("stage-checks","Checkpoints",!online)}</div>")
+    }
+    page.body.push("</div>")
     page.body.push("<section class='grid watch-grid eval-grid' aria-label='Development results'>")
     for i in 0..10u64 {
         let plot=Plot {id:WATCH_NAMES[i].clone(),axis:"check",link:"checks:$id",height:125.0,points:true,
             checks:h.end,stages:Vec.filled(h.end+1u64,"")}
         let line=Line {id:id.clone(),label:"Chrysalis 1",rgb:PINK}
-        for q in h.marks {
-            plot.stages[q.x]=q.name.clone()
-            line.data.push(Pt{x:q.x.to_f64(),y:q.values[i]})
+        if online {
+            plot.axis=opt.stage_axis.clone()
+            plot.link="stream:$id:${plot.axis}"
+            plot.points=false;plot.checks=0
+            for r in rows {
+                if r.rolling is .Some(v) && v.dev.len()==10 {
+                    // A math point requires at least one newly completed answer.
+                    if i<2 && (v.changed & (1u64<<i))==0 {continue}
+                    let pos=if plot.axis=="step" {r.step.to_f64()}else if plot.axis=="slots" {r.positions.to_f64()}else{r.minute}
+                    line.data.push(Pt{x:pos,y:v.dev[i]})
+                }
+            }
+        } else {
+            for q in h.marks {
+                plot.stages[q.x]=q.name.clone()
+                line.data.push(Pt{x:q.x.to_f64(),y:q.values[i]})
+            }
         }
         let note=if i<2 {"Greedy accuracy"}else if i==2 || i==6 {"Length-normalized accuracy"}else if i==8 {"Lower is better"}else{"Accuracy"}
         if i<8 && state.get("taskPlan") is .Some(plan) && plan.at(i) is .Some(task) && num(task,"dev")>0.0 {
             note.push(" · ${group(num(task,"dev"))} questions")
         }
-        if n>=2 {
-            let d=h.marks[n-1u64].values[i]-h.marks[n-2u64].values[i]
+        let count=line.data.len()
+        if count>=2 {
+            let d=line.data[count-1u64].y-line.data[count-2u64].y
             note.push(" · ${if d>=0.0 {"+"}else{""}}${fixed(d,if i==8 {3u64}else{2u64})}${if i!=8 {" pp"}else{""}}")
         }
-        let top=if n==0 {"<span class='devmetric emptyvalue' aria-label='No result yet'>—</span>"}
-                else {"<span class='devmetric'>${fixed(h.marks[n-1u64].values[i],if i==8 {3u64}else{2u64})}${if i==8 {""}else{"%"}}</span>"}
+        let top=if count==0 {"<span class='devmetric emptyvalue' aria-label='No result yet'>—</span>"}
+                else {"<span class='devmetric'>${fixed(line.data[count-1u64].y,if i==8 {3u64}else{2u64})}${if i==8 {""}else{"%"}}</span>"}
         add(mut plot,move line)
         card(mut page,move plot,if i==8 {"nats / token"}else{"%"},note,top,"Awaiting evaluation",false)
     }
     page.body.push("</section>")
+    if online && rows[rows.len()-1u64].rolling is .Some(last) {
+        page.body.push("<p class='foot'>Each point replaces measured examples. Six choice tasks cycle over 256 observations, WikiText over 64. Math answers use one pinned model each, with the oldest from update ${group(last.oldest.to_f64())}. The table uses only complete evaluations on a single checkpoint.</p>")
+    }
     check_table(mut page,h)
 }
 fn evaluation_feed(mut page:Page,s:std.json.DocNode) {
@@ -288,7 +363,7 @@ fn recent(ts:Vec<StagePoint>,s:std.json.DocNode) -> str {
     out.push("</section>")
     out
 }
-fn validation_chart(mut page:Page,p:std.json.DocNode,s:std.json.DocNode,o:Options) {
+fn validation_chart(past:std.json.DocNode,mut page:Page,p:std.json.DocNode,s:std.json.DocNode,o:Options) {
     let id=field(s,"id")
     let plot=Plot {id:"Validation loss",axis:o.stage_axis.clone(),link:"stage:$id:${o.stage_axis}",points:true,height:197.0,log:o.stage_log}
     let line=Line {id:id.clone(),label:"${field(s,"recipe")} · ${short_id(id)}",rgb:PINK}
@@ -302,7 +377,8 @@ fn validation_chart(mut page:Page,p:std.json.DocNode,s:std.json.DocNode,o:Option
     }
     let value=if line.data.is_empty() {"—"}else{fixed(line.data[line.data.len()-1u64].y,6)}
     add(mut plot,move line)
-    card(mut page,move plot,"BPB","Held out · 640 rows · 20 sources · lower is better","<b class='devmetric push'>$value</b>","Awaiting the first complete holdout pass.",false)
+    overlays(past,mut plot,o,"validation")
+    card(mut page,move plot,"BPB","Full holdout · 640 rows · 20 sources","<b class='devmetric push'>$value</b>","Awaiting the first complete holdout pass.",false)
 }
 fn check_table(mut page:Page,h:DevHistory) {
     let t="<section class='panel results checktable'><div class='heading'><h3>Development results by checkpoint</h3><span class='caption push'>Accuracy in % · Wiki loss in nats</span></div><div class='scroll'><table><thead><tr><th>Checkpoint</th>"
@@ -320,36 +396,46 @@ fn stage_metrics(mut page:Page,state:std.json.DocNode,p:std.json.DocNode,s:std.j
     let key=field(s,"stage")
     let rl=key=="rl"
     let base=key=="base"
+    let doc=std.json.Doc.parse(if opt.comparison=="" {"{}"}else{opt.comparison.clone()}) ?? return
+    let past=doc.root()
     let time=if opt.stage_axis=="slots" {"positions"}else if opt.stage_axis=="step" {"updates"}else{"minutes"}
     let title=if rl {"Training loss · policy"}else{"Training loss"}
     let unit=if base {"nats / position"}else{"nats / target"}
     let sub=if rl {"Signed policy objective · mixed-reward groups"}else if base {"Next token · full vocabulary · raw observations"}else{"Response tokens only · raw observations"}
-    page.body.push("<div class='section watchtitle'><h2>${stage_name(key)}</h2><span>${text(s,"recipe")} · ${short_id(field(s,"id"))}</span>${stage_controls(opt)}</div>")
-    page.body.push("<div class='grid pairloss'>")
-    validation_chart(mut page,p,s,opt)
-    watch_chart(mut page,p,rows,opt,if rl {"policy"}else{"value"},title,unit,sub)
+    page.body.push("<div class='section watchtitle'><h2>${stage_name(key)}</h2><span>${text(s,"recipe")} · ${short_id(field(s,"id"))}</span>${stage_controls(past,state,opt)}</div>")
+    if opt.compare_error {page.body.push("<p class='caution'>Saved comparison unavailable. Retry using Compare.</p>")}
+    else if opt.comparison!="" {
+        page.body.push("<p class='compare-note'>Saved runs have different data and training budgets. Training objectives can differ. Only full holdout scores use the same BPB definition.</p>")
+    }
+    let observing=!rows.is_empty() && rows[rows.len()-1u64].rolling.is_some()
+    let more_loss=if observing {" with-probe"}else{""}
+    page.body.push("<div class='grid pairloss$more_loss'>")
+    validation_chart(past,mut page,p,s,opt)
+    if observing {watch_chart(past,mut page,p,rows,opt,"probe","Live validation","BPB","Fixed sample · 20 × 256 positions · current weights")}
+    watch_chart(past,mut page,p,rows,opt,if rl {"policy"}else{"value"},title,unit,sub)
     page.body.push("</div>")
     page.body.push(stage_stats(s,num(p,"rate")))
-    dev_charts(mut page,state,s)
+    dev_charts(mut page,state,s,rows,opt)
     let more=if rl {"Rollout & optimizer metrics"}else{"Training metrics"}
     let toggle=if rl {button("stage-more",if opt.expand_rl {"Fewer metrics"}else{"All rollout metrics"},opt.expand_rl)}else{""}
     page.body.push("<div class='section'><h2>$more</h2><span>By $time · raw observations</span><div class='push'>$toggle</div></div><div class='grid watch-grid'>")
-    watch_chart(mut page,p,rows,opt,"speed",if rl {"Generation speed"}else{"Throughput"},if rl {"tokens / s"}else{"positions / s"},"")
-    watch_chart(mut page,p,rows,opt,"grad","Gradient norm","L2","Before clipping")
-    watch_chart(mut page,p,rows,opt,"lr","Learning rate","","")
+    watch_chart(past,mut page,p,rows,opt,"speed",if rl {"Generation speed"}else{"Throughput"},if rl {"tokens / s"}else{"positions / s"},"")
+    watch_chart(past,mut page,p,rows,opt,"grad","Gradient norm","L2","Before clipping")
+    watch_chart(past,mut page,p,rows,opt,"lr","Learning rate","","")
+    if observing {watch_chart(past,mut page,p,rows,opt,"probe_ms","Monitoring time","ms","Measured per report · includes decoding")}
     if !rl {
-        watch_chart(mut page,p,rows,opt,"step_ms","Update time","ms","Evaluation time excluded")
-        watch_chart(mut page,p,rows,opt,"targets","Text targets","tokens","Cumulative")
-        watch_chart(mut page,p,rows,opt,"target_s","Trained targets","tokens / s","Excludes masked positions")
-        watch_chart(mut page,p,rows,opt,"used","Supervised share","%","Fraction of input positions scored")
-        if base {watch_chart(mut page,p,rows,opt,"memory","Device memory","GB","Sampled peak usage")}
+        watch_chart(past,mut page,p,rows,opt,"step_ms","Update time","ms","Evaluation time excluded")
+        watch_chart(past,mut page,p,rows,opt,"targets","Text targets","tokens","Cumulative")
+        watch_chart(past,mut page,p,rows,opt,"target_s","Trained targets","tokens / s","Excludes masked positions")
+        watch_chart(past,mut page,p,rows,opt,"used","Supervised share","%","Fraction of input positions scored")
+        if base {watch_chart(past,mut page,p,rows,opt,"memory","Device memory","GB","Sampled peak usage")}
     }
     if rl {
         for (name,label,u) in [("entropy","Policy entropy","nats / token"),("value","Rewarded samples","%"),("mixed","Mixed groups","%"),
             ("length","Response length","tokens"),("context","Total context","tokens"),("parsed","Answers parsed","%"),
             ("truncated","Reached token limit","%"),("zero","None correct","%"),("perfect","All correct","%"),
             ("generation","Rollout time","s"),("update","Optimizer time","s"),("step_ms","Iteration time","ms")] {
-            if opt.expand_rl || name=="entropy" || name=="value" || name=="mixed" {watch_chart(mut page,p,rows,opt,name,label,u,"")}
+            if opt.expand_rl || name=="entropy" || name=="value" || name=="mixed" {watch_chart(past,mut page,p,rows,opt,name,label,u,"")}
         }
     }
     page.body.push("</div>")
@@ -390,7 +476,7 @@ fn eval_schedule(state:std.json.DocNode,s:std.json.DocNode) -> str {
     let .Some(list)=state.get("taskPlan") else {return ""}
     if list.len()!=8 {return ""}
     let stage=field(s,"stage")
-    let title=if stage=="base" {"Development evaluation schedule"}
+    let title=if stage=="base" {"Evaluation schedule"}
               else if stage=="bench" {"Frozen evaluation protocol"}
               else {"Evaluation protocol"}
     let out="<details class='panel portalplan'><summary>$title · 8 tasks and WikiText-103</summary>"

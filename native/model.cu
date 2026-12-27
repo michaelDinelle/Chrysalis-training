@@ -1230,8 +1230,8 @@ struct Model {
     }
 };
 
-static std::unique_ptr<Model> active, observer;
-static bool observing=false;
+static std::unique_ptr<Model> active, observer, decoder_snapshot;
+static Model* observing=nullptr;
 template<class F> int guarded(F fn) {
     try{fn();return 0;}catch(const std::exception& e){
         fprintf(stderr,"CUDA backend: %s\n",e.what());dist_abort();return -1;
@@ -1262,6 +1262,6 @@ int ch_checkpoint(int final,const uint64_t* x,size_t n){return n!=5?-1:guarded([
 int ch_restore(uint64_t* x,size_t n){return n!=5?-1:guarded([=]{active->restore(x);});}
 int ch_logits(const int* tok,int n,float* scores){return guarded([=]{active->logits(tok,n,scores);});}
 int ch_evaluate(){return guarded([]{active->evaluate();});}
-int ch_close(){observing=false;observer.reset();active.reset();return dist_close();}
+int ch_close(){observing=nullptr;decoder_snapshot.reset();observer.reset();active.reset();return dist_close();}
 }
 #include "post.cuh"

@@ -22,6 +22,9 @@ fn question_notice(state:std.json.DocNode,scope:str) -> str {
     }
     "<p class='caution exposure' role='status'>$pool · Public-question check unverified.</p>"
 }
+fn smoothing(opt:Options) -> str {
+    "<label class='smooth'>Smooth<input data-option='smooth' aria-label='Smooth training traces' title='Display only. Zero shows raw values.' type='range' min='0' max='.98' step='.01' value='${opt.smooth}'>${fixed(opt.smooth,2)}</label>"
+}
 fn trace_controls(runs: std.json.DocNode,sel: Selection,opt: Options) -> str {
     let controls="<select class='trace' aria-label='Training traces' data-option='trace'>"
     let all=opt.trace=="all" || sel.live==NONE
@@ -34,7 +37,7 @@ fn trace_controls(runs: std.json.DocNode,sel: Selection,opt: Options) -> str {
         let .Some(r)=runs.at(i) else { continue }
         if count(r,"train")>0 { controls.push(option(field(r,"name"),field(r,"title"),!all && field(r,"name")==opt.trace)) }
     }
-    controls.push("</select><label class='smooth'>Smooth<input data-option='smooth' title='Smooth training traces' type='range' min='0' max='.98' step='.01' value='${opt.smooth}'>${fixed(opt.smooth,2)}</label>")
+    controls.push("</select>");controls.push(smoothing(opt))
     controls
 }
 fn graph(mut page: Page,runs: std.json.DocNode,sel: Selection,opt: Options,key: str,title: str,unit: str) {

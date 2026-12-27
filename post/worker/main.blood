@@ -20,6 +20,7 @@ priv extern service CUDA {
     fn close() -> i32 = "ch_close"
 }
 priv layer Device:lab.Post needs {CUDA} {
+    fn decode_snapshot(fresh:bool) -> i32 {CUDA.observe(if fresh {2i32}else{3i32})}
     fn observe(begin:bool) -> i32 {CUDA.observe(if begin {1i32}else{0i32})}
     fn base_open(resumed:bool) -> i32 {CUDA.init(if resumed {5i32}else{4i32})}
     fn pretrain(step:i32,ph:i32,window:i32,p:f64,mult:f64,mut info:[f64]) -> i32 {

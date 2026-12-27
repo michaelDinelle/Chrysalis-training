@@ -393,3 +393,20 @@ header .shell>.clock{white-space:nowrap}
 .checktable .scroll{overflow:auto}
 .checktable th,.checktable td{white-space:nowrap}
 .evalhead .caption{background:color-mix(in srgb,var(--bg) 85%,transparent);padding:3px 7px;border-radius:6px}
+
+.against{gap:6px}
+.watchtitle .options{flex-wrap:wrap;gap:7px 10px;justify-content:flex-end}
+.watchtitle .trace{margin:0}
+.compare-note{font-size:12px;line-height:1.5;color:var(--muted);margin:0 0 10px}
+.pairloss .heading{flex-wrap:wrap;gap:6px 9px}
+.pairloss .smooth{font:12px var(--mono); gap:6px}
+.pairloss .smooth input{width:86px}
+@media(max-width:1100px){.watchtitle{flex-wrap:wrap}.watchtitle .options{justify-content:flex-start;margin:0;flex-basis:100%}.pairloss .smooth{margin-left:0}}
+
+@media(min-width:1180px){.pairloss.with-probe{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:1179px){.pairloss.with-probe .plot:first-child{grid-column:1/-1}}
+@media(max-width:786px){.pairloss{grid-template-columns:100%}}
+
+.signal[data-age].late{color:var(--sub)}
+.signal[data-age].late .dot{background:var(--sub)}
+.signal[data-age].late:after{content:attr(data-seconds) 's since update';font-size:10px;font-family:var(--mono)}

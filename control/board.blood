@@ -133,7 +133,8 @@ fn state_tag(root:str,protocol:str,live:str,b:Book,checks:Screening) -> str need
     for p in ["results.tsv","runs/telemetry.jsonl",".cache/rental.json",".cache/v4/logs/independent-v4",".cache/v4/logs/independent-original"] {
         tag.push("-${snapshot_file("$root/$p")}")
     }
-    let job=live_post(root)
+    let job=visible_stage(root)
+    if job!="" && live_post(root)=="" {tag.push("-paused")}
     if job!="" {tag.push("-$job-${snapshot_file("$root/runs/$job/log.jsonl")}")}
     let ids:Vec<str> = []
     if run_id(live) { ids.push(live.clone()) }
@@ -154,7 +155,7 @@ fn state_reply(root:str,req:http.Request,queue:std.sync.Shared<std.sync.Mutex<Qu
     let key=std.text.strip_prefix(query,"cohort=") ?? ""
     let b=ledger(root)?
     let live=live_id(root)
-    let view=if key=="" && live=="" && (live_post(root)!="" || !b.post.is_empty()) {RELEASE.clone()}else{key.clone()}
+    let view=if key=="" && live=="" && (visible_stage(root)!="" || !b.post.is_empty()) {RELEASE.clone()}else{key.clone()}
     let protocol=selected_protocol(options(b),view,b)
     let checks=screening(root,protocol)
     let tag=state_tag(root,protocol,live,b,checks)
@@ -172,5 +173,5 @@ fn state_reply(root:str,req:http.Request,queue:std.sync.Shared<std.sync.Mutex<Qu
     let reply=if compressed {
         http.Response.bytes(200,std.compress.gzip.compress_level(body,1)).with_header("Content-Encoding","gzip")
     } else { http.Response.text(200,move body) }
-    reply.with_header("X-Chrysalis-After",cursor).with_header("Cache-Control","no-store").with_header("Vary","Accept-Encoding").with_header("ETag",response_tag).with_content_type("application/json")
+    reply.with_header("X-Chrysalis-Book",b.key).with_header("X-Chrysalis-After",cursor).with_header("Cache-Control","no-store").with_header("Vary","Accept-Encoding").with_header("ETag",response_tag).with_content_type("application/json")
 }

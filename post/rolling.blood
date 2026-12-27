@@ -1,0 +1,241 @@
+namespace lab
+
+// Replace scores of the same items, never an EMA or a linear interpolation.
+// One model observes likelihoods. A different read-only copy remains pinned
+// from the first generated token through the last token of a reasoning batch.
+// A fixed, label-blind slice from the same 640 rows. Every refresh
+// scores all its targets on ONE weights snapshot, with no temporal mixing.
+// Select the first nonempty 256-position prefix per source in pack order.
+fn fixed_panel(t:Lexicon,data:[u8]) -> ChoiceBatch fails {Problem} {
+    let b=ChoiceBatch {}
+    let parts=validation_batches(data)?
+    for part in parts {
+        if b.stops.len()!=part.source {continue}
+        for row in 0..part.ends.len() {
+            let start=row*2048u64
+            let stop=start+256u64
+            let left=if row==0 {0u64}else{part.ends[row-1u64]}
+            let size=0u64
+            for j in left..part.ends[row] {
+                let r=part.rows[j].to_u64()
+                if r>=stop {break}
+                check(r>=start,"Validation rows are out of order")?
+                if part.y[j]>=16 {size+=token_bytes(t,part.y[j]).len()}
+            }
+            if size==0 {continue}
+            let off=b.ids.len()
+            for j in start..stop {b.ids.push(part.x[j])}
+            for n in part.cu {
+                let i=n.to_u64()
+                if i>start && i<stop {b.cu.push((off+i-start).to_i32())}
+            }
+            b.cu.push(b.ids.len().to_i32())
+            for j in left..part.ends[row] {
+                let r=part.rows[j].to_u64()
+                if r>=stop {break}
+                b.labels.push(part.y[j]);b.rows.push((off+r-start).to_i32())
+            }
+            b.stops.push(b.rows.len());b.lengths.push(size)
+            break
+        }
+    }
+    check(b.stops.len()==20 && b.ids.len()==5120 && b.rows.len()>0,"Missing a fixed validation source")?
+    b
+}
+fn quick_loss(b:ChoiceBatch) -> (f64,f64) needs {Post} fails {Problem} {
+    let size=b.rows.len()
+    let loss=Vec.filled(size,0.0f32)
+    check(Post.score(b.ids.view_of(),b.cu.view_of(),b.rows.view_of(),b.labels.view_of(),mut loss.slice_mut(0,size))==0,"Fixed validation failed")?
+    let start=0u64
+    let nats=0.0;let sum=0.0
+    for i in 0..20u64 {
+        let group=0.0
+        for j in start..b.stops[i] {group+=loss[j].to_f64()}
+        check(group>0.0 && finite(group),"Invalid mini validation loss")?
+        sum+=group/0.6931471805599453/b.lengths[i].to_f64()
+        nats+=group
+        start=b.stops[i]
+    }
+    (sum/20.0,nats/size.to_f64())
+}
+struct ChoiceSlice {
+    packets:Vec<ChoiceBatch> = [],tasks:Vec<u64> = [],hits:[u64;6]=[0u64;6]
+}
+struct StreamEval {
+    hold:ChoiceBatch, language:Vec<ChoiceBatch>,science:Vec<ChoiceSlice>
+    math:Vec<ProblemSet>, outcomes:Vec<bool>, stamps:Vec<u64>
+    sample:Vec<Draw> = [],cursor:u64=0,generated:u64=0,pinned:u64=0
+    wiki:Vec<Language>, totals:Vec<Result>
+    ticks:u64=0,spent:f64=0.0
+    first:u64=0,reviewed:u64=0
+}
+fn live_panels(t:Lexicon,dir:str,data:[u8]) -> StreamEval needs {std.sys.Fs} fails {Problem} {
+    let q=problems(t,"$dir/dev.clean",false)?
+    let n=q.len()
+    let w=StreamEval {math:move q,hold:fixed_panel(t,data)?,outcomes:Vec.filled(n,false),stamps:Vec.filled(n,0u64),
+        language:[],science:[],totals:[],wiki:[]}
+    let doc=wiki_tokens(t,dir)?
+    for i in 0..64u64 {
+        w.language.push(wiki_packet(doc.slice(i*2048u64,(i+1u64)*2048u64+1u64))?)
+        w.wiki.push(Language {})
+    }
+    for i in 0..8u64 {w.totals.push(Result {task:SUITE[i].clone()})}
+    for item in w.math {w.totals[if item.task=="gsm8k" {0u64}else{1u64}].n+=1}
+    for _ in 0..256u64 {w.science.push(ChoiceSlice {})}
+    for line in json_lines("$dir/choice-dev.jsonl")? {
+        let row=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Bad development example"}
+        let task=suite_index(field(row.root(),"task"))?
+        check(task>=2,"Expected a choice")?
+        let j=w.totals[task].n%256u64
+        w.totals[task].n+=1
+        let k=w.science[j].packets.len()
+        let .Some(options)=row.root().get("choices") else {fail .Invalid {msg:"Missing choices"}}
+        if k==0 || w.science[j].packets[k-1u64].ids.len()+2048u64*options.len()>TUNE_BATCH {
+            w.science[j].packets.push(ChoiceBatch {})
+        }
+        let last=w.science[j].packets.len()-1u64
+        pack_choice(t,row.root(),mut w.science[j].packets[last])?
+        w.science[j].tasks.push(task-2u64)
+    }
+    validate_scores(w.totals,false)?
+    w
+}
+fn choices_now(p:ChoiceSlice) -> [u64;6] needs {Post} fails {Problem} {
+    let index=0u64
+    let hits=[0u64;6]
+    for b in p.packets {
+        let n=b.rows.len()
+        let loss=Vec.filled(n,0.0f32)
+        check(Post.score(b.ids.view_of(),b.cu.view_of(),b.rows.view_of(),b.labels.view_of(),mut loss.slice_mut(0,n))==0,"Rolling choice scoring failed")?
+        let i=0u64;let begin=0u64
+        for j in 0..b.options.len() {
+            let raw:Vec<f64> = []
+            for v in begin..b.options[j] {
+                let sum=0.0
+                while i<b.stops[v] {sum+=loss[i].to_f64();i+=1}
+                raw.push(sum)
+            }
+            let key=p.tasks[index]
+            let r=Result {task:SUITE[key+2u64].clone()}
+            let _=grade_options(mut r,raw.view_of(),b.lengths.slice(begin,b.options[j]),b.answers[j])?
+            hits[key]+=if key==0 || key==4 {r.norm}else{r.hits}
+            index+=1;begin=b.options[j]
+        }
+    }
+    check(index==p.tasks.len(),"Dropped a development example")?
+    hits
+}
+fn refresh_choices(mut w:StreamEval,j:u64) needs {Post} fails {Problem} {
+    let hits=choices_now(w.science[j])?
+    for k in 0..6u64 {
+        let before=w.science[j].hits[k]
+        check(before<=w.totals[k+2u64].hits,"Bad rolling count")?
+        w.totals[k+2u64].hits=w.totals[k+2u64].hits-before+hits[k]
+        w.science[j].hits[k]=hits[k]
+    }
+}
+fn refresh_math(mut w:StreamEval,t:Lexicon,d:Draw,i:u64,tick:u64) {
+    let y=canonical(final_text(sequence(t,d)))
+    let task=if w.math[i].task=="gsm8k" {0u64}else{1u64}
+    let won=y!="" && y==w.math[i].key
+    if w.outcomes[i]!=won {
+        if won {w.totals[task].hits+=1}else{w.totals[task].hits-=1}
+    }
+    w.stamps[i]=tick;w.outcomes[i]=won
+}
+fn advance_math(mut w:StreamEval,t:Lexicon,step:u64,amount:u64) -> u64 needs {Post} fails {Problem} {
+    let fresh=w.sample.is_empty()
+    if fresh {
+        let hi=minn(w.cursor+32u64,w.math.len())
+        for i in w.cursor..hi {w.sample.push(Draw {ids:w.math[i].prompt.clone(),offset:w.math[i].prompt.len()})}
+        w.generated=0;w.pinned=step
+    }
+    check(Post.decode_snapshot(fresh)==0,"Unable to pin decoder")?
+    defer {let _=Post.observe(false)}
+    let end=minn(512,w.generated+amount)
+    let pending=false
+    let changed=0u64
+    advance_paths(mut w.sample,w.cursor,1,0.0f32,w.generated,end,1701)?
+    for i in 0..w.sample.len() {
+        let n=w.sample[i].ids.len()-w.sample[i].offset
+        let finished=w.sample[i].done || n==512
+        if !finished {pending=true}
+        if finished && n>w.generated {
+            let item=w.cursor+i
+            let guess=w.sample[i].clone()
+            refresh_math(mut w,t,guess,item,w.pinned)
+            changed|=if w.math[item].task=="gsm8k" {1u64}else{2u64}
+            w.reviewed+=1
+        }
+    }
+    w.generated=end
+    if !pending {
+        w.cursor=(w.cursor+w.sample.len())%w.math.len()
+        w.sample.clear()
+    }
+    changed
+}
+
+fn score_slice(mut w:StreamEval,t:Lexicon,step:u64,update:bool) -> Rolling needs {Post} fails {Problem} {
+    let first=w.ticks==0
+    let updated=0u64
+    let result=Validation {step,slots:0,at:0.0}
+    {
+        check(Post.observe(true)==0,"Unable to copy observation weights")?
+        defer {let _=Post.observe(false)}
+        let (rate,nll)=quick_loss(w.hold)?
+        result.bpb=rate;result.nats=nll
+        if !update {
+            return Rolling {bpb:rate,nats:nll,tick:w.ticks,changed:0,generated:w.reviewed,
+                pinned:w.pinned,oldest:0,first:w.first}
+        }
+        if first {
+            w.first=step
+            for j in 0..w.language.len() {w.wiki[j]=language_batch(w.language[j])?}
+            for j in 0..w.science.len() {refresh_choices(mut w,j)?}
+            // Warm every denominator at the same weights, including after recovery.
+            let lo=0u64
+            while lo<w.math.len() {
+                let hi=minn(lo+48u64,w.math.len())
+                let samples=generate_batch(w.math,lo,hi,1,0.0f32,512,1701)?
+                for i in lo..hi {refresh_math(mut w,t,samples[i-lo],i,step)}
+                lo=hi
+            }
+            w.reviewed+=w.math.len()
+            updated=3
+        } else {
+            let i=w.ticks-1u64
+            refresh_choices(mut w,i%256u64)?
+            let j=i%64u64
+            w.wiki[j]=language_batch(w.language[j])?
+        }
+    }
+    if !first {updated=advance_math(mut w,t,step,2)?}
+    let stats=Rolling {bpb:result.bpb,nats:result.nats,tick:w.ticks,changed:updated,generated:w.reviewed,
+        pinned:if first {step}else{w.pinned},oldest:step,first:w.first}
+    for a in w.stamps {stats.oldest=minn(stats.oldest,a)}
+    for r in w.totals {
+        check(r.n>0 && r.hits<=r.n,"Broken development denominator")?
+        stats.dev.push(100.0*r.hits.to_f64()/r.n.to_f64())
+    }
+    let lang=Language {}
+    for part in w.wiki {lang.hits+=part.hits;lang.tokens+=part.tokens;lang.nll+=part.nll}
+    check(lang.tokens>0,"No measured language targets")?
+    stats.dev.push(lang.nll/lang.tokens.to_f64())
+    stats.dev.push(100.0*lang.hits.to_f64()/lang.tokens.to_f64())
+    w.ticks+=1
+    stats
+}
+// The benchmarked profile controls only supplementary observations. Neither
+// final scores nor the number of training examples depend on it.
+fn monitor_update(mut w:StreamEval,t:Lexicon,mut st:TuneState,monitor:bool)
+    needs {Post,std.sys.Clock} fails {Problem} {
+    let start=now()
+    let sample=score_slice(mut w,t,st.step,monitor)?
+    let cost=now()-start
+    check(cost>=0.0 && finite(cost),"Invalid telemetry interval")?
+    w.spent+=cost
+    sample.cost=cost;sample.spent=w.spent
+    st.signal.eval_s+=cost
+    st.rolling=.Some(move sample)
+}

@@ -12,8 +12,9 @@ struct Selection {
 struct Options {
     axis: str = "min", smooth: f64 = 0.6, log: bool = false, trace: str = ""
     tab: str = "Overview", theme: str = "dark"
-    source: bool = false, cumulative: bool = false, selected_run: str = "", stage_axis:str="min", stage_log:bool=false, expand_rl:bool=false
+    source: bool = false, cumulative: bool = false, selected_run: str = "", stage_axis:str="min", stage_log:bool=false, expand_rl:bool=false, snapshots:bool=false
     online: bool = true
+    comparison:str="", against:str="",compare_error:bool=false
 }
 struct Clock {
     live: bool = false, scoring: bool = false, elapsed: f64 = NULL, budget: f64 = 3600.0

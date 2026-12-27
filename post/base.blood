@@ -26,7 +26,7 @@ fn base_ready(root:str,out:str,recipe:str) needs {std.sys.Fs,std.sys.Env} fails 
     let verified=question_report(root,RELEASE)?
     check(verified.matches==0 && verified.targets>=20000000000u64,"Question overlap or insufficient clean supply")?
 }
-fn pretrain_release(root:str,out:str,counts:[u64],mut st:TuneState)
+fn pretrain_release(root:str,out:str,counts:[u64],mut st:TuneState,mode:u64)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let data=validation_prefix(root)?
     let tok=lexicon(root)?
@@ -34,6 +34,11 @@ fn pretrain_release(root:str,out:str,counts:[u64],mut st:TuneState)
     st.step=counts[0];st.slots=counts[2];st.seen=st.slots;st.targets=counts[3]
     check(st.slots==st.step*262144u64 && st.targets<=st.slots && st.step<RELEASE_STEPS,"Invalid release cursor")?
     st.started-=counts[1].to_f64()/1e9
+    if counts[0]>0 && stage_tail(out) is .Some(prev) && prev.id==st.id && prev.step==st.step {
+        st.signal=prev.signal.clone()
+        st.loss=prev.loss;st.grad=prev.grad;st.lr=prev.lr
+    }
+    let panels=live_panels(tok,"$root/.cache/post",data.view_of())?
     tune_log(out,mut st)?
     if st.step>0 && !has("$out/dev-1.jsonl") {observe_base(root,out,tok,data.view_of(),mut st,true)?}
     let info=[0.0f64;5]
@@ -48,6 +53,7 @@ fn pretrain_release(root:str,out:str,counts:[u64],mut st:TuneState)
         st.step+=1;st.slots+=262144;st.seen=st.slots;st.targets+=info[4].to_u64()
         st.grad=info[1];st.loss=info[0];st.lr=0.000205*multiplier
         st.memory_gb=info[2]
+        if mode>0 {monitor_update(mut panels,tok,mut st,mode==2)?}
         tune_log(out,mut st)?
         if st.step%2000==0 {
             let meta=[st.step,((now()-st.started)*1e9).round().to_u64(),st.slots,st.targets,0u64]

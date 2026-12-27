@@ -37,7 +37,7 @@ impl ui.App<Msg> for Model {
             .Refresh=>{s.opt.online=true;project_page(mut s)}
             .Control {cmd,value}=>{
                 update(mut s.opt,cmd,value)
-                if std.text.starts_with(cmd,"stage-") || cmd=="trace" || cmd=="log" || cmd=="cohort" || cmd=="min" || cmd=="slots" || cmd=="step" {s.page.plots.clear()}
+                if cmd=="compare-data" || cmd=="against" || std.text.starts_with(cmd,"stage-") || cmd=="trace" || cmd=="log" || cmd=="cohort" || cmd=="min" || cmd=="slots" || cmd=="step" {s.page.plots.clear()}
                 project_page(mut s)
             }
         }
@@ -50,9 +50,15 @@ fn update(mut o: Options, cmd: str, x: str) {
     }
     if cmd=="stage-min" || cmd=="stage-step" || cmd=="stage-slots" {o.stage_axis=cmd[6..cmd.len()].clone()}
     if cmd=="stage-more" {o.expand_rl=!o.expand_rl}
+    if cmd=="stage-live" || cmd=="stage-checks" {o.snapshots=cmd=="stage-checks"}
     if cmd=="stage-log" {o.stage_log=x=="true"}
     if cmd=="min" || cmd=="step" || cmd=="slots" { o.axis=cmd.clone() }
     if cmd=="trace" { o.trace=x.clone() }
+    if cmd=="compare-data" {
+        o.against="";o.comparison=x.clone();o.compare_error=false
+    }
+    if cmd=="compare-error" {o.comparison="";o.compare_error=true;o.against=""}
+    if cmd=="against" {o.against=x.clone()}
     if cmd=="smooth" { o.smooth=clip(std.num.parse_f64(x) ?? 0.6,0.0,0.98) }
     if cmd=="log" { o.log=x=="true" }
     if cmd=="theme" { o.theme=if o.theme=="dark" { "light" } else { "dark" } }

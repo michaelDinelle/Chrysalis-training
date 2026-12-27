@@ -209,3 +209,30 @@ test "a stage delta extends the current trace once and can never splice two mode
     assert !append_samples(mut s,bad.root())
     assert append_samples(mut s,a.root()) && s.rows.len()==1
 }
+
+test "dense traces keep actual spikes, valleys, endpoints and all zoomed observations" {
+    let p=Plot {id:"raw",axis:"step",link:"demo",width:171.0}
+    let line=Line {id:"live",label:"live",rgb:0xff3366u32}
+    for i in 0..10000u64 {
+        let y=if i==5122 {19.0}else if i==5125 {0.12}else{2.0}
+        line.data.push(Pt{x:i.to_f64(),y})
+    }
+    p.range=Range {x0:0.0,x1:9999.0}
+    let compact=visible_points(p,line)
+    assert compact.len()<490 && compact[0].x==0.0 && compact[compact.len()-1u64].x==9999.0
+    assert nearest(compact,5122.0).y==19.0 && nearest(compact,5125.0).y==0.12
+    p.range=Range {x0:5121.0,x1:5127.0}
+    let whole=visible_points(p,line)
+    assert whole.len()==7 && whole[1].y==19.0 && whole[4].y==0.12
+}
+test "smoothing has a raw layer, never modifies source values and never creates a second model" {
+    let p=Plot {id:"training",axis:"step",link:"inspect"}
+    let data=Line {id:"one",label:"One",rgb:0x909090u32,data:[Pt{x:1.0,y:2.0},Pt{x:2.0,y:5.0}]}
+    training_line(mut p,data.clone(),0.5)
+    assert p.lines.len()==2 && p.lines[0].faint && !p.lines[1].faint
+    assert p.lines[0].data[1].y==5.0 && p.lines[1].data[1].y==4.0
+    assert p.lines[0].id==p.lines[1].id
+    p.lines.clear()
+    training_line(mut p,move data,0.0)
+    assert p.lines.len()==1 && !p.lines[0].faint && p.lines[0].data[1].y==5.0
+}

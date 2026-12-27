@@ -162,6 +162,7 @@ fn live_post(root:str) -> str needs {std.sys.Fs} {
 }
 @derive(std.Json)
 struct PostView {
+    paused:bool=false,
     config:std.json.Value = .Null,schedule:Schedule=Schedule {},cuts:Vec<u64> = []
     traceFrom:u64=0,traceCount:u64=0,
     params:u64=0,blocks:f64=0.0,trace:Vec<StagePoint> = [],state:TuneState,
@@ -175,7 +176,7 @@ fn post_sample(s:TuneState,old:TuneState) -> StagePoint {
     let time=s.elapsed-old.elapsed-(a.eval_s-b.eval_s)
     let rl=s.stage=="rl"
     let y=if rl {100.0*ratio(s.correct.to_f64(),s.samples.to_f64())}else{s.loss}
-    let p=StagePoint {minute:s.elapsed/60.0,step:s.step,positions:s.slots,value:y,lr:s.lr,grad:s.grad,memory:s.memory_gb,seen:s.seen,targets:s.targets,updated:s.step>old.step}
+    let p=StagePoint {minute:s.elapsed/60.0,step:s.step,positions:s.slots,value:y,lr:s.lr,grad:s.grad,memory:s.memory_gb,rolling:s.rolling.clone(),seen:s.seen,targets:s.targets,updated:s.step>old.step}
     let delta=s.slots.to_f64()-old.slots.to_f64()
     if !rl {
         let active=s.targets.to_f64()-old.targets.to_f64()
@@ -231,14 +232,24 @@ fn task_plan() -> Vec<TaskPlan> {
     }
     tasks
 }
+// The last lock owner can be between processes at a verified recovery
+// boundary. Keep that same trace in view without claiming the GPU is live.
+fn visible_stage(root:str) -> str needs {std.sys.Fs} {
+    let job=live_post(root)
+    if job!="" {return job}
+    let id=std.text.trim(optional_text("$root/logs/post.lock"))
+    if !run_id(id) || has("$root/runs/$id/final/model") || recovery_step(root,id)==0 {return ""}
+    if stage_tail("$root/runs/$id") is .Some(s) && !s.finished && s.id==id && s.stage=="base" {return id}
+    ""
+}
 fn post_view(root:str,b:Book,view:str) -> Vec<PostView> needs {std.sys.Fs} {
     let list:Vec<PostView> = []
-    let live=live_post(root)
+    let live=visible_stage(root)
     if live!="" && tune_index(b,live)==NONE {
         let path="$root/runs/$live"
         if stage_tail(path) is .Some(s) && s.id==live && s.stage!="check" && !s.finished {
             let rate=decimal(std.text.trim(optional_text("$path/usd_h")))
-            list.push(PostView {state:move s,rate:iff(rate,0.0),name:live.clone(),title:"Post-training"})
+            list.push(PostView {paused:live_post(root)=="",state:move s,rate:iff(rate,0.0),name:live.clone(),title:"Post-training"})
         }
     }
     for i in 0..b.post.len() {

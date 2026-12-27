@@ -45,27 +45,29 @@ fn pos(v: std.json.DocNode, axis: str) -> f64 {
     else { num(v,"step") }
 }
 
+fn training_line(mut p:Plot,move raw:Line,smooth:f64) {
+    if smooth>0.0 {
+        let avg=Line {id:raw.id.clone(),label:raw.label.clone(),rgb:raw.rgb,dotted:raw.dotted}
+        let a=0.0;let w=0.0
+        raw.faint=true
+        for v in raw.data {
+            a=a*smooth+v.y;w=w*smooth+1.0
+            avg.data.push(Pt {x:v.x,y:a/w})
+        }
+        add(mut p,move raw)
+        add(mut p,move avg)
+    } else {add(mut p,move raw)}
+}
 fn trace(mut p: Plot, r: std.json.DocNode, rgb: u32, key: str, smooth: f64, single: bool) {
     let .Some(train) = r.get("train") else { return }
     let it = train.elems()
     let raw = line_for(r,rgb)
-    let avg = line_for(r,rgb)
-    let a: f64 = 0.0
-    let w: f64 = 0.0
-    raw.faint = smooth > 0.0
     while it.next(train) is .Some(d) {
-        let x = pos(d,p.axis)
-        let y = num(d,key)
-        if !ok(x) || !ok(y) || (p.axis == "min" && x <= 0.0) { continue }
-        if !p.log || y > 0.0 { raw.data.push(Pt { x,y }) }
-        if smooth > 0.0 {
-            a = a*smooth+y
-            w = w*smooth+1.0
-            if !p.log || a > 0.0 { avg.data.push(Pt { x,y:a/w }) }
-        }
+        let x=pos(d,p.axis)
+        let y=num(d,key)
+        if ok(x) && ok(y) && (p.axis!="min" || x>0.0) && (!p.log || y>0.0) {raw.data.push(Pt{x,y})}
     }
-    add(mut p,move raw)
-    add(mut p,move avg)
+    training_line(mut p,move raw,smooth)
     if single && r.get("transitions") is .Some(ts) {
         let ti = ts.elems()
         while ti.next(ts) is .Some(t) {
@@ -234,6 +236,36 @@ fn labels(p: Plot) -> str {
     out
 }
 
+// Keep every point for inspection and zoom. The renderer only needs the
+// first, low, high and last actual sample in each occupied pixel column.
+fn visible_points(p:Plot,line:Line) -> Vec<Pt> {
+    let lo=p.range.x0;let hi=p.range.x1
+    let span=hi-lo
+    let width=high(1.0,right(p)-49.0)
+    let bucketed=!p.points && span>0.0 && line.data.len().to_f64()>width*4.0
+    let pts:Vec<Pt> = []
+    let i=0u64
+    while i<line.data.len() {
+        let x=line.data[i].x
+        if x<lo {i+=1;continue}
+        if x>hi {break}
+        if !bucketed {pts.push(line.data[i]);i+=1;continue}
+        let col=((x-lo)*width/span).floor()
+        let j=i+1u64;let small=i;let large=i
+        while j<line.data.len() && line.data[j].x<=hi && ((line.data[j].x-lo)*width/span).floor()==col {
+            if line.data[j].y<line.data[small].y {small=j}
+            if line.data[j].y>line.data[large].y {large=j}
+            j+=1
+        }
+        if small>large {let tmp=small;small=large;large=tmp}
+        pts.push(line.data[i])
+        if small>i && small+1u64<j {pts.push(line.data[small])}
+        if large!=small && large>i && large+1u64<j {pts.push(line.data[large])}
+        if j>i+1u64 {pts.push(line.data[j-1u64])}
+        i=j
+    }
+    pts
+}
 // A canvas block in the first-party host holds at most CTX_STROKES.
 // Flush full blocks onto the same retained node without dropping samples.
 fn draw_plot(p: Plot, mut v: ui.View<Msg>) {
@@ -253,8 +285,8 @@ fn draw_plot(p: Plot, mut v: ui.View<Msg>) {
         }
         let has = false
         let prev = ui.canvas.Pt.new(0.0,0.0)
-        for d in line.data {
-            if d.x < r.x0 || d.x > r.x1 { continue }
+        let visible=visible_points(p,line)
+        for d in visible {
             let xy = ui.canvas.Pt.new(sx(p,d.x).to_f32(),sy(p,d.y).to_f32())
             if has { c.line(prev,xy,style) }
             prev = xy; has = true
@@ -264,7 +296,7 @@ fn draw_plot(p: Plot, mut v: ui.View<Msg>) {
                 c.begin()
             }
         }
-        if !p.points && line.data.len()==1u64 && has {
+        if !p.points && visible.len()==1u64 && has {
             c.line(prev,ui.canvas.Pt.new(prev.x+1.0,prev.y),style)
         }
     }

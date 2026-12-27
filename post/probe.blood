@@ -73,9 +73,9 @@ fn wiki_tokens(t:Lexicon,dir:str) -> Vec<u16> needs {std.sys.Fs} fails {Problem}
     words
 }
 fn wiki_packet(words:[u16]) -> ChoiceBatch fails {Problem} {
-    check(words.len()==TUNE_BATCH+1u64,"Wrong language batch")?
+    check(words.len()==TUNE_BATCH+1u64 || words.len()==2049,"Wrong language batch")?
     let b=ChoiceBatch {}
-    for i in 0..TUNE_BATCH {
+    for i in 0..words.len()-1u64 {
         let x=words[i]
         b.ids.push(x)
         if x!=0 {
@@ -85,18 +85,24 @@ fn wiki_packet(words:[u16]) -> ChoiceBatch fails {Problem} {
     }
     b
 }
+fn language_batch(b:ChoiceBatch) -> Language needs {Post} fails {Problem} {
+    let value=Language {}
+    let n=b.rows.len()
+    let x=Vec.filled(n,0.0f32)
+    check(Post.score(b.ids.view_of(),b.cu.view_of(),b.rows.view_of(),b.labels.view_of(),mut x.slice_mut(0,n))==0,"Language loss failed")?
+    for y in x {check(y.is_finite() && y>=0.0f32,"Invalid language loss")?;value.nll+=y.to_f64()}
+    check(Post.hits(b.ids.view_of(),b.cu.view_of(),b.rows.view_of(),b.labels.view_of(),mut x.slice_mut(0,n))==0,"Language accuracy failed")?
+    for y in x {check(y==0.0f32 || y==1.0f32,"Invalid token hit")?;value.hits+=y.to_u64()}
+    value.tokens+=n
+    value
+}
 fn language_check(t:Lexicon,dir:str) -> Language needs {Post,std.sys.Fs} fails {Problem} {
     let tokens=wiki_tokens(t,dir)?
     let value=Language {}
     for k in 0..8u64 {
         let b=wiki_packet(tokens.slice(k*TUNE_BATCH,(k+1u64)*TUNE_BATCH+1u64))?
-        let n=b.rows.len()
-        let x=Vec.filled(n,0.0f32)
-        check(Post.score(b.ids.view_of(),b.cu.view_of(),b.rows.view_of(),b.labels.view_of(),mut x.slice_mut(0,n))==0,"Language loss failed")?
-        for y in x {check(y.is_finite() && y>=0.0f32,"Invalid language loss")?;value.nll+=y.to_f64()}
-        check(Post.hits(b.ids.view_of(),b.cu.view_of(),b.rows.view_of(),b.labels.view_of(),mut x.slice_mut(0,n))==0,"Language accuracy failed")?
-        for y in x {check(y==0.0f32 || y==1.0f32,"Invalid token hit")?;value.hits+=y.to_u64()}
-        value.tokens+=n
+        let x=language_batch(b)?
+        value.tokens+=x.tokens;value.hits+=x.hits;value.nll+=x.nll
     }
     check(value.tokens>0,"No unmasked targets")?
     value.nll/=value.tokens.to_f64()
