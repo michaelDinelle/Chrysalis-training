@@ -55,6 +55,7 @@ fn guard_prompts(mut g:Guard,path:str) needs {std.sys.Fs} fails {Problem} {
 fn prepare_post(root:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let dir="$root/.cache/post"
     let t=lexicon(root)?
+    let idx=screen_index("$dir/prompts.tsv",t)?
     let g=exclusions(root)?
     add_holdout(root,t,mut g,true)?
     guard_prompts(mut g,"$dir/exam.jsonl")?
@@ -79,6 +80,7 @@ fn prepare_post(root:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sy
             let x=encode_text(t,q)
             let y=encode_text(t,a)
             let n=x.len()+y.len()
+            if split!="dev" && (prompt_overlap(t,idx,x.view_of()) || prompt_overlap(t,idx,y.view_of())) {skipped+=1;continue}
             if n>2048 || y.len()<2 || token_match(mut g,x.view_of(),false)? || token_match(mut g,y.view_of(),false)? {
                 skipped+=1;continue
             }

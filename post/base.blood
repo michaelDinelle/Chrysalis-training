@@ -1,0 +1,72 @@
+namespace lab
+
+// A token-budget release stage. It has no time-horizon scores and cannot
+// displace a one-hour record. All four source pools use individual tokens.
+const RELEASE_STEPS:u64=76293
+const RELEASE_PARAMS:u64=72441224
+fn release_phase(step:u64) -> i32 {
+    if step<39800 {0}else if step<64800 {1}else if step<73160 {2}else{3}
+}
+fn release_multiplier(step:u64) -> f64 {
+    if step<1000 {return (step+1u64).to_f64()/1000.0}
+    let p=step.to_f64()/RELEASE_STEPS.to_f64()
+    if p<0.70 {1.0}else{1.0-0.96*((p-0.70)/0.30).sqrt()}
+}
+fn base_ready(root:str,out:str,recipe:str) needs {std.sys.Fs,std.sys.Env} fails {Problem} {
+    let dir="$root/.cache/post/corpus"
+    check(recipe=="iris16" && (std.sys.Env.var("CH_DATA") ?? "")==dir,"Release needs the screened source")?
+    let plan=plain_text("$out/source/recipe.env")?
+    for arg in recipe_args(plan)? {
+        let fields=std.text.split(arg,"=")
+        check((std.sys.Env.var(fields[0]) ?? "")==fields[1],"Different base recipe")?
+    }
+    check(recipe_field(plan,"V3_BAG")=="1" && recipe_field(plan,"CH_K")=="65536" &&
+        recipe_field(plan,"CH_RELAY")=="3" && recipe_field(plan,"CH_INNER")=="2","Unexpected release geometry")?
+    for source in sources() {
+        let k=source.name
+        let proof=plain_text("$root/.cache/post/audits/$k.clean")?
+        check(std.text.starts_with(proof,"$k kept_targets=") && std.text.ends_with(std.text.trim(proof),"masked=0"),"Unverified release pool $k")?
+        for phase in PHASE {
+            let original="$root/data/v4/$k/$phase.bin"
+            if !has(original) {continue}
+            let a=plain_file(original)?
+            let b=plain_file("$dir/$k/$phase.bin")?
+            check(a.len==b.len && b.nlink==1 && (b.dev!=a.dev || b.inode!=a.inode),"Unverified input $k/$phase")?
+        }
+    }
+}
+fn pretrain_release(out:str,counts:[u64],mut st:TuneState)
+    needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    st.total=RELEASE_STEPS*262144u64
+    st.step=counts[0];st.slots=counts[2];st.seen=st.slots;st.targets=counts[3]
+    check(st.slots==st.step*262144u64 && st.targets<=st.slots && st.step<RELEASE_STEPS,"Invalid release cursor")?
+    st.started-=counts[1].to_f64()/1e9
+    tune_log(out,mut st)?
+    let info=[0.0f64;5]
+    while st.step<RELEASE_STEPS {
+        let p=st.step.to_f64()/RELEASE_STEPS.to_f64()
+        let ramp=if p>=0.15 {0i32}else{(256.0+1792.0*p/0.15).to_i32()}
+        let multiplier=release_multiplier(st.step)
+        let phase=release_phase(st.step)
+        check(Post.pretrain(st.step.to_i32(),phase,ramp,p,multiplier,mut info)==0,"Release step failed")?
+        check(finite(info[0]) && info[0]>=0.0 && finite(info[1]) && info[1]>=0.0 &&
+            info[3]==RELEASE_PARAMS.to_f64() && info[4]>=0.0 && info[4]<=262144.0,"Invalid release measurements")?
+        st.step+=1;st.slots+=262144;st.seen=st.slots;st.targets+=info[4].to_u64()
+        st.grad=info[1];st.loss=info[0];st.lr=0.000205*multiplier
+        if st.step==1 || st.step%20==0 || st.step==RELEASE_STEPS || release_phase(st.step)!=phase {
+            tune_log(out,mut st)?
+        }
+        if st.step%2000==0 {
+            let meta=[st.step,((now()-st.started)*1e9).round().to_u64(),st.slots,st.targets,0u64]
+            check(Post.backup(meta)==0,"Failed to preserve release state")?
+        }
+    }
+}
+
+test "corpus launch counts individual targets on a single continuous schedule" {
+    assert RELEASE_STEPS*262144u64==19999752192u64
+    assert release_phase(39799)==0 && release_phase(39800)==1 && release_phase(64800)==2
+    assert release_phase(73160)==3
+    assert release_multiplier(999)==1.0 && release_multiplier(50000)==1.0
+    assert release_multiplier(RELEASE_STEPS-1u64)>0.0
+}

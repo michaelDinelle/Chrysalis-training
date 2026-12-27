@@ -3,6 +3,9 @@ namespace lab
 // Only the explicit GPU worker implements this service. The API and the data
 // preparation command have no capability to update a model.
 pub service Post {
+    fn base_open(resumed:bool) -> i32
+    fn pretrain(step:i32,ph:i32,window:i32,p:f64,mult:f64,mut info:[f64]) -> i32
+    fn backup(meta:[u64]) -> i32
     fn terminal() -> bool
     fn open(train:bool) -> i32
     fn restore(mut state:[u64]) -> i32
@@ -139,13 +142,15 @@ fn post_parity(t:Lexicon) needs {Post,std.sys.Stdio} fails {std.sys.IoError,Prob
 
 fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError,Problem} {
     check(Post.terminal(),"An interactive rental terminal is required")?
-    check(args.len()==4 && run_id(args[1]) && run_id(args[2]) && recipe_name(args[3]),"Expected STAGE ID PARENT RECIPE")?
+    check(args.len()==4 && run_id(args[1]) && (run_id(args[2]) || ((args[0]=="base" || args[0]=="resume") && args[2]=="scratch")) && recipe_name(args[3]),"Expected STAGE ID PARENT RECIPE")?
     let root=root_dir()?
-    let stage=args[0]
+    let resumed=args[0]=="resume"
+    let stage=if resumed {"base"}else{args[0].clone()}
     let out="$root/runs/${args[1]}"
     let data="$root/.cache/post"
     let st=TuneState {id:args[1].clone(),parent:args[2].clone(),stage:stage.clone(),recipe:args[3].clone(),started:now()}
-    let train=stage=="sft" || stage=="rl"
+    let train=fitted(stage)
+    if stage=="base" {st.parent=""}
     check(run_id(st.id) && st.id!=st.parent && (std.sys.Env.var("CH_OUT") ?? "")==out,"Explicit post-training directory required")?
     let gpu=guard_generation(root)?
     defer {std.sys.Fs.close(move gpu) ?? ()}
@@ -156,13 +161,15 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?
     std.sys.Fs.truncate(lock,0)?
     std.sys.Fs.write_all(lock,st.id)?
-    post_parent(root,st)?
+    if stage=="base" {base_ready(root,out,st.recipe)?}else{post_parent(root,st)?}
     device()?
     let counters=[0u64;5]
-    check(Post.open(train)==0,"Post worker could not open the checkpoint")?
+    let ok=if stage=="base" {Post.base_open(resumed)}else{Post.open(train)}
+    check(ok==0,"Worker could not initialize weights")?
     defer { let _=Post.close() }
-    check(Post.restore(mut counters)==0 && counters[0]>0,"Invalid parent weights")?
-    if stage=="sft" {supervised(data,out,mut st)?}
+    if stage!="base" || resumed {check(Post.restore(mut counters)==0 && counters[0]>0,"Invalid parent weights")?}
+    if stage=="base" {pretrain_release(out,counters,mut st)?}
+    else if stage=="sft" {supervised(data,out,mut st)?}
     else if stage=="rl" {reinforce(root,data,out,mut st)?}
     else if stage=="dev" || stage=="bench" {examine(root,data,out,stage=="bench",mut st)?}
     else if stage=="check" {post_parity(lexicon(root)?)?}

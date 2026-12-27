@@ -1,4 +1,5 @@
 #include "tensor.cuh"
+#include "iris.cuh"
 #include "recurrent.cuh"
 #include <math_constants.h>
 #include "moe.h"
@@ -90,6 +91,13 @@ __global__ void gate_back(const B* h,const float* w,const float* dg,B* dh,float*
     }
     atomicAdd(grad+col,sum);
 }
+// A separate additive counter only for the single-token deployment build.
+// Padding, masked labels and control symbols do not count as text.
+__global__ void count_text(const int* labels,int n,float* out){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    unsigned m=__ballot_sync(0xffffffff,i<n&&labels[i]>=16);
+    if(!(threadIdx.x&31))atomicAdd(out,float(__popc(m)));
+}
 __global__ void sum_loss(const float* a,float* out,int n,float scale){
     int i=blockIdx.x*blockDim.x+threadIdx.x;
     float v=warpsum(i<n?a[i]:0);
@@ -173,12 +181,12 @@ template<bool Back> __global__ void lexical_residual(int n,int d,int offset,
 
 struct Layer {
     Sparse sparse;
-    Mat qkv,o,kv,gate_lex,out_lex;
+    Mat qkv,o,kv,gate_lex,out_lex,relay;
     Fp4Plan *qkv4=nullptr;
 };
 struct Hidden {
     void* expert_state=nullptr;
-    B *x,*a,*qkv,*raw,*out,*y,*b,*pre,*act,*gate_lex,*value_lex;
+    B *x,*a,*qkv,*raw,*out,*y,*b,*pre,*act,*gate_lex,*value_lex,*gated,*alpha;
     float* lse;
 };
 
@@ -234,7 +242,7 @@ struct Model {
     B *logits_s=nullptr,*read_s=nullptr,*dlogits_s=nullptr,*dread_s=nullptr;
     bool sense_here(int i)const{return sense && i+1==(split?cut(passes):depth());}
     size_t params()const{return total+lex_parameters(lex)+lex_parameters(sense);}
-    bool training,weighted,graph_on,profile,tuning=false;
+    bool training,weighted,graph_on,profile,tuning=false,production=false;
     unsigned* micro_id=nullptr;
     float feature_drop=0,residual_drop=0;
     void drop(B* src,B* dst,int site,float rate){
@@ -269,6 +277,10 @@ struct Model {
     // Sequential (arXiv:2611.36917v3, App. A.1). In prediction layers
     // qkv is Q-only. All independent K/V maps are projected in one GEMM.
     bool split=false;
+    B* anchor=nullptr;
+    float2* anchor_grad=nullptr;
+    int anchor_layer()const{return recurrence?1:0;}
+    bool reuse(int i)const{return (c.reserved&2)&&i>anchor_layer()&&!recurrent(i);}
     Mat pred_emb{},stacked_kv{};
     B *pred0=nullptr,*read_state=nullptr,*read_kv=nullptr,*dread_kv=nullptr;
     Fp4Plan* kv4=nullptr;
@@ -287,7 +299,7 @@ struct Model {
     int tsa=0;
     double progress=0;
     vector<Hidden> states;
-    float measured[2]{};
+    float measured[3]{};
     int nseq=0,maxseq=0;
 
     void configure(){
@@ -301,6 +313,7 @@ struct Model {
         if(slots)sense_cfg={slots==8?19:slots==16?20:21,ef("CH_SENSE_GAIN",.35f,.001f,2.f),ef("CH_SENSE_LR",.32f,.001f,2.f),.025f};
         recurrence=en("CH_HSEQ",0,0,2);
         ple=en("CH_PLE",0,0,1);
+        c.reserved=en("CH_RELAY",0,0,3);
         c.d=en("CH_WIDTH",256,128,1024);
         c.l=en("CH_LAYERS",6,2,48);
         c.ff=en("CH_FF",3*c.d,128,8192);
@@ -342,6 +355,13 @@ struct Model {
                 for(auto& w:p.up)define(w,k,d,V3_MUON,.55f*scale,lr,wd);
                 for(auto& w:p.down)define(w,d,k,V3_MUON,0,lr,wd);
             }
+        }
+        // Append after the original blocks to keep their initialization
+        // independent of which information paths are enabled.
+        if(c.reserved)for(int i=0;i<c.l;i++){
+            bool rec=recurrence&&!(i%2)&&i<c.l-1;
+            int count=(c.reserved&2)&&i>anchor_layer()&&!rec?2:1;
+            define(layers[i].relay,count*c.heads(),d,V3_ADAM,0.f,.002f,0);
         }
         define(pointer.projection,localcp::QK,d,V3_MUON,scale,lr,wd);
         define(gate,1,d+8,V3_SCALAR,0,ef("CH_GATE_LR",.002f,0,1),0);
@@ -401,7 +421,7 @@ struct Model {
         pos=arena.get<int>(m);cu=arena.get<int>(m+1);
         cand=arena.get<int>(VOC);
         weights=arena.get<float>(m*ns);
-        loss=arena.get<float>(m);metric=arena.get<float>(2);
+        loss=arena.get<float>(m);metric=arena.get<float>(3);
         logp=arena.get<float>(m);top=arena.get<int>(m);
         which=arena.get<int>(m);
         selected=arena.get<B>(z);
@@ -438,6 +458,10 @@ struct Model {
             joint=arena.get<B>(z);
             if(training)djoint=arena.get<B>(z);
         }
+        if(c.reserved&2){
+            anchor=arena.get<B>(z);
+            if(training)anchor_grad=arena.get<float2>(z/2);
+        }
         int depth=training?c.depth():1;
         states.resize(depth+1);
         for(int i=0;i<=depth;i++){
@@ -446,6 +470,7 @@ struct Model {
             u.a=arena.get<B>(z);u.raw=arena.get<B>((split&&i>=cut(c.loops)?1:3)*z);u.qkv=arena.get<B>(3*z);
             u.out=arena.get<B>(z);u.lse=arena.get<float>(m*h);
             u.y=arena.get<B>(z);u.b=arena.get<B>(z);
+            if(c.reserved){u.gated=arena.get<B>(z);u.alpha=arena.get<B>(2*m*h);}
             const int width=routing.width*routing.top;
             u.expert_state=arena.get<char>(moe::state_bytes(routing,m,d));
             if(ple){
@@ -463,7 +488,8 @@ struct Model {
         out=env("CH_OUT");fail_if(out.empty(),"CH_OUT required");
         resume=env("CH_RESUME",out.c_str());
         if(rank==0)fs::create_directories(out);
-        if(mode==0)configure();
+        production=mode==4||mode==5;
+        if(mode==0||mode==4){configure();if(production)c.seconds=0;}
         else {
             string path=reading()+"/model";
             std::ifstream f(path,std::ios::binary);
@@ -501,10 +527,15 @@ struct Model {
             if(training)fail_if(lexical.bits!=en("CH_LEX_BITS",lexical.bits,0,25)||
                 lexical.lr!=ef("CH_LEX_LR",lexical.lr,0,2)||lexical.wd!=ef("CH_LEX_WD",lexical.wd,0,1)||
                 lexical.gain!=ef("CH_LEX_GAIN",lexical.gain,0,2),"lexical resume settings differ");
-            fail_if(c.seconds!=en("CH_SECONDS",300,1,31536000),"horizon mismatch");
+            // Time-budget snapshots and full-corpus endpoints cannot be interchanged.
+            if(c.seconds==0)fail_if(mode==1||!env("CH_AT").empty(),"expected a corpus endpoint");
+            else fail_if(production||c.seconds!=en("CH_SECONDS",300,1,31536000),"horizon mismatch");
             if(training)fail_if(c.bag!=en("V3_BAG",8,1,8),"resume bag size differs");
         }
-        fail_if(c.reserved||c.pointer!=-1,"unsupported output layer");
+        fail_if(production&&(world!=1||c.bag!=1||c.loops!=1),"corpus pretraining requires one GPU and individual tokens");
+        fail_if(c.reserved!=0&&c.reserved!=1&&c.reserved!=3,"unknown relay mode");
+        fail_if(c.reserved&&(c.loops!=1||split||c.hd!=64||c.d%256),"relay requires independent 64-channel heads and one stream");
+        fail_if(c.pointer!=-1,"unsupported output layer");
         fail_if(c.l<2||c.l>48||c.d<128||c.d>1024||c.ff<=0||c.ff>8192||c.d%64||c.ff%64||
                 (c.hd!=64&&c.hd!=128)||c.d%c.hd||c.begin<0||c.end<=c.begin||c.end>c.l||
                 c.loops<1||c.loops>4||bucket(c.bag)!=c.bag||c.bag>8,"bad geometry");
@@ -642,6 +673,7 @@ struct Model {
             }
             if(boundary(i)&&c.skip)add_b<<<blocks(z/2),256,0,s>>>(xi,pred?pred0:origin,xi,z,c.skip);
             rms(s,n,d,xi,u.a);
+            if(c.reserved)blas.lin(n,l.relay,u.a,u.alpha);
             if(l.qkv4){TRY(fp4_forward(l.qkv4,u.a,u.raw,s));}
             else linear(l.qkv,u.a,u.raw);
             if(recurrent(i)){
@@ -662,6 +694,8 @@ struct Model {
                 qkv(s,n,d,c.hd,u.raw,nullptr,indices,rope,u.qkv,
                     pred?read_kv+offset:nullptr,nullptr,c.l-c.l/2);
                 prof.mark("qkv");
+                if(anchor&&i==anchor_layer())CU(cudaMemcpyAsync(anchor,u.qkv+2*z,z*sizeof(B),cudaMemcpyDeviceToDevice,s));
+                if(reuse(i))iris::blend<false><<<blocks(n*c.heads(),8),256,0,s>>>(n*c.heads(),c.heads(),u.alpha,anchor,u.raw,u.qkv+2*z,nullptr);
                 if(append){
                     B* k=cache.keys(ai,d), *v=cache.values(ai,d);
                     kv::write_row<<<blocks(d/4),256,0,s>>>(u.qkv+z,k,v,indices,d);
@@ -678,7 +712,8 @@ struct Model {
                 prof.mark("attention");
                 ++ai;
             }
-            linear(l.o,u.out,temp);
+            if(c.reserved)iris::gate<false><<<blocks(n*c.heads(),8),256,0,s>>>(n*c.heads(),c.heads(),l.relay.r,u.alpha,u.out,u.gated);
+            linear(l.o,c.reserved?u.gated:u.out,temp);
             drop(temp,temp,2+2*i,residual_drop);
             add_b<<<blocks(z/2),256,0,s>>>(xi,temp,u.y,z);
             prof.mark("projection");
@@ -709,6 +744,7 @@ struct Model {
     void backward(Attention* a){
         int d=c.d,z=n*d;
         rms(s,n,d,last_x,grad,grad);
+        if(anchor_grad)CU(cudaMemsetAsync(anchor_grad,0,z*sizeof(float),s));
         if(ple)CU(cudaMemsetAsync(djoint,0,z*sizeof(B),s));
         if(passes>1&&c.skip)CU(cudaMemsetAsync(selected,0,z*sizeof(B),s));
         for(int i=depth()-1;i>=0;--i){
@@ -733,7 +769,8 @@ struct Model {
             }
             rms(s,n,d,u.y,grad,grad_tmp,grad);
             prof.mark("ff_back");
-            blas.back(n,l.o,u.out,branch_grad(2+2*i),grad_tmp);
+            blas.back(n,l.o,c.reserved?u.gated:u.out,branch_grad(2+2*i),grad_tmp);
+            if(c.reserved)iris::gate<true><<<blocks(n*c.heads(),8),256,0,s>>>(n*c.heads(),c.heads(),l.relay.r,u.alpha,u.out,grad_tmp);
             prof.mark("projection_back");
             const bool pred=split&&i>=cut(passes);
             if(recurrent(i)){
@@ -741,6 +778,8 @@ struct Model {
                 prof.mark("recurrent_back");
             }else{
                 TRY(attention_bwd(a,cu,u.qkv,u.qkv+z,u.qkv+2*z,u.out,u.lse,grad_tmp,grad_q,grad_q+z,grad_q+2*z));
+                if(reuse(i))iris::blend<true><<<blocks(n*c.heads(),8),256,0,s>>>(n*c.heads(),c.heads(),u.alpha,anchor,u.raw,grad_q+2*z,anchor_grad);
+                if(anchor_grad&&i==anchor_layer())iris::source_grad<<<blocks(z/2),256,0,s>>>(z/2,grad_q+2*z,anchor_grad);
                 prof.mark("attention_back");
                 const int offset=(index(i)-c.l/2)*2*d;
                 // A tied prediction layer reads the same K/V in each pass. The
@@ -750,6 +789,10 @@ struct Model {
                     pred?dread_kv+offset:nullptr,c.l-c.l/2,reused);
             }
             blas.back(n,l.qkv,u.a,grad_raw,grad_tmp);
+            if(c.reserved){
+                blas.back(n,l.relay,u.a,u.alpha,grad_q);
+                add_b<<<blocks(z/2),256,0,s>>>(grad_tmp,grad_q,grad_tmp,z);
+            }
             const bool first=pred&&i==cut(passes);
             rms(s,n,d,first?pred0:u.x,grad,grad_tmp,grad);
             if(boundary(i)&&c.skip)add_b<<<blocks(z/2),256,0,s>>>(selected,grad,selected,z,c.skip);
@@ -820,7 +863,7 @@ struct Model {
         for(int i=1;i<=ticks;i++)
             clock_h[i]={float(mult),float(pr),float(ticks),int(first+i),ticks};
         CU(cudaMemcpyAsync(clock_d,clock_h.data(),(ticks+1)*sizeof(V3OptStep),cudaMemcpyHostToDevice,s));
-        CU(cudaMemsetAsync(metric,0,2*sizeof(float),s));
+        CU(cudaMemsetAsync(metric,0,sizeof(measured),s));
         double hide=(smooth&1)?std::clamp((pr-.42)/.40,0.,1.):0.;
         v3_tag_dropout(data,hide);
         if(v3_data_begin(data,st,ph,window,weighted,ticks))
@@ -874,6 +917,7 @@ struct Model {
         Attention* a=plan();
         if(feature_drop||residual_drop)CU(cudaMemsetAsync(micro_id,world*i+rank,sizeof(unsigned),s));
         dispatch({0,n,nseq,maxseq,stride,k,passes},[&](){
+            if(production)count_text<<<blocks(n),256,0,s>>>(y,n,metric+2);
             forward(a);predict(k,n,false);backward(a);
         });
         if(sense){TRY(lex_record(sense,dread_s,i*n,n,ticks));prof.mark("sense_back");}
@@ -925,7 +969,7 @@ struct Model {
             CU(cudaMemGetInfo(&free,&all));peak=std::max(peak,all-free);
         }
         info[0]=measured[0];info[1]=measured[1];info[2]=peak/1e9;
-        info[3]=params();info[4]=GLOBAL*stride;
+        info[3]=params();info[4]=production?measured[2]:GLOBAL*stride;
     }
     void write_device(std::ofstream& f,const float* p){
         vector<float> host(total);
@@ -952,6 +996,7 @@ struct Model {
         return at.empty()?resume+"/final":resume+"/at-"+at;
     }
     int scored_passes()const{
+        if(c.seconds==0)return c.loops;
         int target=en("CH_AT",c.seconds,1,c.seconds);
         return target<double(c.seconds)*c.loop_start?1:c.loops;
     }

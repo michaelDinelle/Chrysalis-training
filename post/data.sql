@@ -84,3 +84,22 @@ copy (select kind,q,a,'' gold from short where len(a)>0 and len(q)>0 order by ki
 select part,kind,count(*) from gold group by part,kind order by part,kind;
 select kind,count(*) from augmented group by kind;
 select kind,count(*) from short group by kind;
+
+-- Every choice is treated identically. The filter never consumes the answer key.
+-- Use original question text, including the WinoGrande slot. Include filled
+-- variants and HellaSwag's context without the activity label.
+create temp table prompts as
+select task,
+  case when task in ('arc_easy','arc_challenge','piqa','sciq') then
+       regexp_replace(regexp_replace(q,'^.*Question: ','','s'),'\nAnswer:$','')
+       when task='hellaswag' then regexp_replace(q,'^[^:]*: ','')
+       else q end body, choices from exam
+union all select 'train-dev',q,choices from practice;
+copy (
+    select task,replace(regexp_replace(body,'\s+',' ','g'),chr(9),' ') from prompts where task!='winogrande'
+    union all select 'winogrande',regexp_replace(sentence,'\s+',' ','g') from 'raw/wino-test.parquet'
+    union all select task,regexp_replace(opt||' '||body,'\s+',' ','g') from prompts,unnest(choices) c(opt) where task='winogrande'
+    union all select task,regexp_replace(body||' '||opt,'\s+',' ','g') from prompts,unnest(choices) c(opt)
+       where task!='winogrande' and len(string_split(body,' '))<9
+    union all select 'math-dev',regexp_replace(q,'\s+',' ','g') from 'dev.jsonl'
+) to 'prompts.tsv' (format csv,header false,delimiter '\t',quote '');

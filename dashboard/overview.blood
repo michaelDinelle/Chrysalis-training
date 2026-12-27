@@ -100,6 +100,7 @@ fn overview(mut page: Page,state: std.json.DocNode,runs: std.json.DocNode,sel: S
     if cohort=="fresh-60-v4" { post_page(mut page,state,opt) }
     if sel.measured.len()>0 { results(mut page,runs,state,sel) }
     page.body.push("<div class='section'><h2>Diagnostics</h2><span>$pick · reported separately from selection</span></div><section class='grid diagnostics'>")
+    if cohort=="fresh-60-v4" {page.body.push("<p class='caution exposure'>Public question overlap was found in this cohort. Treat its diagnostics as exploratory. The release uses a separately screened copy.</p>")}
     for (title,desc) in [("CORE","Centered accuracy · higher is better"),("MMLU","Correct answer"),("GSM8K","Reference solution"),("MATH","Reference solution"),("HumanEval","Reference continuation")] {
         scores(mut page,runs,sel,opt,brief,title,desc)
     }

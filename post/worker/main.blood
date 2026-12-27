@@ -2,6 +2,10 @@ namespace tune
 
 priv extern service CUDA {
     fn tty(fd:i32) -> i32 = "isatty"
+    fn micros() -> i32 = "ch_micros"
+    fn begin(step:i32,ph:i32,window:i32,p:f64,mult:f64) -> i32 = "ch_begin"
+    fn micro(i:i32) -> i32 = "ch_micro"
+    fn end(mut info:[f64]) -> i32 = "ch_end"
     fn init(mode:i32) -> i32 = "ch_init"
     fn restore(mut state:[u64]) -> i32 = "ch_restore"
     fn update(@ptr ids:[i32],n:i32,@ptr cu:[i32],k:i32,@ptr w:[f32],tick:i32,rate:f32,@ptr mut info:[f64]) -> i32 = "ch_update"
@@ -12,6 +16,15 @@ priv extern service CUDA {
     fn close() -> i32 = "ch_close"
 }
 priv layer Device:lab.Post needs {CUDA} {
+    fn base_open(resumed:bool) -> i32 {CUDA.init(if resumed {5i32}else{4i32})}
+    fn pretrain(step:i32,ph:i32,window:i32,p:f64,mult:f64,mut info:[f64]) -> i32 {
+        if CUDA.begin(step,ph,window,p,mult)!=0 {return -1}
+        let n=CUDA.micros()
+        if n<=0 {return -1}
+        for i in 0..n.to_u64() {if CUDA.micro(i.to_i32())!=0 {return -1}}
+        CUDA.end(mut info)
+    }
+    fn backup(meta:[u64]) -> i32 {CUDA.checkpoint(0,meta)}
     fn terminal() -> bool {CUDA.tty(0)==1 && CUDA.tty(1)==1}
     fn open(train:bool) -> i32 {CUDA.init(if train {3i32}else{2i32})}
     fn restore(mut state:[u64]) -> i32 {CUDA.restore(mut state)}

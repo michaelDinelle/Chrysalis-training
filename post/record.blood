@@ -11,7 +11,7 @@ fn tune_index(b:Book,id:str) -> u64 {
     for i in 0..b.post.len() {if b.post[i].state.id==id {return i}}
     NONE
 }
-fn fitted(kind:str) -> bool {kind=="sft" || kind=="rl"}
+fn fitted(kind:str) -> bool {kind=="base" || kind=="sft" || kind=="rl"}
 fn post_counts(xs:Vec<Result>) -> Vec<str> {
     let parts:Vec<str> = []
     for x in xs {
@@ -79,6 +79,7 @@ fn valid_post(book:Book,r:PostRecord) fails {Problem} {
           original_index(book,s.id)==NONE,"Invalid or duplicate post-training stage")?
     if fitted(s.stage) {
         check(s.slots>=s.targets && r.scores.is_empty(),"Training cannot supply test scores")?
+        if s.stage=="base" {check(s.parent=="" && s.recipe=="iris16" && s.step==RELEASE_STEPS && s.slots==s.step*262144u64 && s.seen==s.slots,"Incomplete deployment trajectory")?}
         if s.stage=="rl" {check(s.groups>0 && s.samples==s.seen*8u64,"Invalid reinforcement evidence")?}
         return
     }
@@ -100,7 +101,7 @@ fn collect_post(root:str,id:str) needs {std.sys.Fs,std.sys.Process} fails {Probl
     check(run_id(id),"Invalid post-training run")?
     let dir="$root/runs/$id"
     let .Some(st)=stage_tail(dir) else {fail .Invalid {msg:"Missing post-training evidence"}}
-    check(st.id==id && run_id(st.parent),"Missing post-training parent")?
+    check(st.id==id && (run_id(st.parent) || (st.parent=="" && st.stage=="base")),"Missing post-training parent")?
     let p=PostRecord {state:st.clone(),rate:decimal(std.text.trim(plain_text("$dir/usd_h")?))}
     if fitted(st.stage) {let _=plain_file("$dir/final/model")?}
     else {
@@ -134,7 +135,7 @@ fn live_post(root:str) -> str needs {std.sys.Fs} {
 @derive(std.Json)
 struct StagePoint {minute:f64,value:f64}
 @derive(std.Json)
-struct PostView {trace:Vec<StagePoint> = [],state:TuneState, scores:Vec<Result> = [], rate:f64=0.0, deletionKey:str="", name:str, title:str}
+struct PostView {params:u64=0,blocks:f64=0.0,trace:Vec<StagePoint> = [],state:TuneState, scores:Vec<Result> = [], rate:f64=0.0, deletionKey:str="", name:str, title:str}
 fn post_view(root:str,b:Book) -> Vec<PostView> needs {std.sys.Fs} {
     let list:Vec<PostView> = []
     let live=live_post(root)
@@ -155,12 +156,20 @@ fn post_view(root:str,b:Book) -> Vec<PostView> needs {std.sys.Fs} {
     for i in 0..list.len() {
         let s=list[i].state.clone()
         if !fitted(s.stage) {continue}
-        let items=object(log_array(last_lines("$root/runs/${s.id}/log.jsonl",196608)))
+        if s.stage=="base" && s.step>0 && s.recipe=="iris16" {
+            // The GPU checks the exact count on every update. Resolve the
+            // block split from the archived recipe, as for the timed runs.
+            list[i].params=RELEASE_PARAMS
+            let recipe=optional_text("$root/runs/${s.id}/source/recipe.env")
+            let v=object(recipe_map(recipe))
+            if block_use(v.root(),RELEASE_PARAMS.to_f64(),Inspect {}) is .Some(b) {list[i].blocks=b.base+b.extra}
+        }
+        let items=object(log_array(last_lines("$root/runs/${s.id}/log.jsonl",4194304)))
         let rows=items.root()
         let it=rows.elems()
         while it.next(rows) is .Some(v) {
             if field(v,"id")!=s.id || uint(v,"step")==0 || flag(v,"finished") {continue}
-            let y=if s.stage=="sft" {num(v,"loss")}else{100.0*num(v,"correct")/num(v,"samples")}
+            let y=if s.stage=="rl" {100.0*num(v,"correct")/num(v,"samples")}else{num(v,"loss")}
             let x=num(v,"elapsed")/60.0
             if finite(y) && finite(x) && x>0.0 {list[i].trace.push(StagePoint {minute:x,value:y})}
         }
@@ -182,13 +191,14 @@ fn post_parent(root:str,st:TuneState) needs {std.sys.Fs,std.sys.Env} fails {Prob
         check(at=="" && path==(if train {"$base/final"}else{base.clone()}),"Wrong post-training path")?
         let _=available(root,Row {run:st.parent.clone(),engine:"native",protocol:RELEASE,checkpoint:"runs/${st.parent}/final"})?
     } else {
-        check(st.stage!="bench" && st.stage!="rl","Use a supervised parent for reasoning or release")?
+        check(st.stage=="check","Deployment training requires a screened base")?
         check(if train {at=="" && path=="$base/at-3600"}else{at=="3600" && path==base},"Wrong base checkpoint")?
         let tr=trace(base,Cohort{protocol:FRESH})?
         check(unscored(base,tr)?.is_empty(),"Finish the matched evaluation first")?
         let _=available(root,Row {run:st.parent.clone(),engine:"v3",protocol:FRESH,target_s:"3600",checkpoint:"runs/${st.parent}/at-3600"})?
     }
     if st.stage=="bench" {
+        check(k!=NONE && b.post[k].state.stage!="base","Choose supervised or RL weights")?
         let checked=false
         for x in b.post {
             if x.state.parent!=st.parent {continue}

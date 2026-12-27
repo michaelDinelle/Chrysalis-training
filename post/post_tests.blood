@@ -161,3 +161,25 @@ test "calculated block counts distinguish lookup storage from active work" {
     assert stats.is_some()
     if stats is .Some(b) {assert b.base==11590784.0 && b.extra==0.0}
 }
+
+test "token anchors survive a word joined to the case-normalized question" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) {
+            let t=lexicon(root)?
+            let dir="$root/.cache/post"
+            let idx=screen_index("$dir/prompts.tsv",t)?
+            let q=encode_text(t,"silver walnut pocket garden waits beside rain and sunlight across the lake")
+            let k=0u64
+            for i in 1..11u64 {k=k.wrapping_mul(SCREEN_BASE).wrapping_add(q[i].to_u64())}
+            mark(mut idx.tokens,k)?
+            q.push(888)
+            assert prompt_overlap(t,idx,q.view_of())
+            q[6]=0
+            assert !prompt_overlap(t,idx,q.view_of())
+            let held=problems(t,"$dir/dev.clean",false)?
+            let rollout=problems(t,"$dir/rl.clean",false)?
+            assert held.len()>0 && rollout.len()>0
+            for item in rollout {assert !prompt_overlap(t,idx,item.prompt.view_of())}
+        }
+    }
+}

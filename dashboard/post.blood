@@ -2,6 +2,7 @@ namespace board
 
 fn stage_name(key:str) -> str {
     match key {
+        "base"=>"Release pretraining"
         "sft"=>"Supervised fine-tuning"
         "rl"=>"Reinforcement learning"
         "dev"=>"Development evaluation"
@@ -21,24 +22,26 @@ fn stage_panel(p:std.json.DocNode,s:std.json.DocNode,pick:str) -> str {
     let id=field(s,"id")
     let done=flag(s,"finished")
     let state=if done {"Complete"}else{"Live"}
-    let fit=key=="sft" || key=="rl"
+    let fit=key=="sft" || key=="rl" || key=="base"
     let total=num(s,"total")
     let seen=num(s,"seen")
     let samples=num(s,"samples")
     let elapsed=num(s,"elapsed")
     let actual=if key=="bench" {samples}else{seen}
     let goal=if key=="bench" {total*9.0}else{total}
-    let label=if fit {"examples"}else if key=="bench" {"generations"}else{"math prompts"}
+    let label=if key=="base" {"positions"}else if fit {"examples"}else if key=="bench" {"generations"}else{"math prompts"}
     let title=stage_name(key)
-    let amount=if goal>0.0 { "${group(actual)} / ${group(goal)}" } else {"Loading"}
+    let amount=if key=="base" && goal>0.0 {"${short(actual,4)} / ${short(goal,3)}"}else if goal>0.0 { "${group(actual)} / ${group(goal)}" } else {"Loading"}
     let pct=if goal>0.0 {fixed(clip(100.0*actual/goal,0.0,100.0),1)}else{"0"}
-    let result="<section class='panel savedpoints after'><div class='heading'><h3>Post-training</h3><span class='signal push'><i class='dot'></i>$state</span>${trash(p,false)}</div>"
-    result.push("<h1>$title</h1><div class='runid' title='${esc(id)}'>Chrysalis 1 · ${short_id(id)} · parent ${short_id(field(s,"parent"))}</div>")
+    let heading=if key=="base" {"Chrysalis 1"}else{"Post-training"}
+    let result="<section class='panel savedpoints after'><div class='heading'><h3>$heading</h3><span class='signal push'><i class='dot'></i>$state</span>${trash(p,false)}</div>"
+    let note=if key=="base" && num(p,"blocks")>0.0 {"${params(num(p,"params"))} stored · ${params(num(p,"blocks"))} active in blocks"}else if key=="base" {"${text(s,"recipe")} · single tokens"}else{"Chrysalis 1 · parent ${short_id(field(s,"parent"))}"}
+    result.push("<h1>$title</h1><div class='runid' title='${esc(id)}'>$note · ${short_id(id)}</div>")
     result.push("<div class='meter'><b>$amount</b><span>$label</span></div><div class='track'><i style='width:$pct%'></i></div><div class='vitals'>")
-    result.push(vital("Elapsed",stamp(elapsed)))
+    result.push(vital("Elapsed",if elapsed>=3600.0 {dur(elapsed)}else{stamp(elapsed)}))
     if fit {
         result.push(vital("Updates",group(num(s,"step"))))
-        result.push(vital(if key=="rl" {"Rewarded"}else{"Targets"},if key=="rl" {percentage(num(s,"correct"),samples)}else{group(num(s,"targets"))}))
+        result.push(vital(if key=="rl" {"Rewarded"}else{"Targets"},if key=="rl" {percentage(num(s,"correct"),samples)}else{short(num(s,"targets"),3)}))
     } else {
         result.push(vital("Generated",group(num(s,"targets"))))
         result.push(vital("Checks",if done {"8 / 8"}else if seen==total && total>0.0 && goal==actual {"Choices"}else{"Math"}))
@@ -51,12 +54,19 @@ fn stage_detail(name:str,value:str) -> str {
 }
 fn stage_stats(s:std.json.DocNode,r:f64) -> str {
     let key=field(s,"stage")
-    let fit=key=="sft" || key=="rl"
+    let fit=key=="sft" || key=="rl" || key=="base"
     let v="<section class='panel savedpoints'><div class='heading'><h3>${if fit {"Training details"}else{"Evaluation details"}}</h3></div><div class='stagefacts'>"
     if fit {
         v.push(stage_detail("Input positions",group(num(s,"slots"))))
-        v.push(stage_detail(if key=="sft" {"Response targets"}else{"Credited tokens"},group(num(s,"targets"))))
-        if key=="rl" {v.push(stage_detail("Mixed reward groups",group(num(s,"groups"))))}
+        v.push(stage_detail(if key=="base" {"Text targets"}else if key=="sft" {"Response targets"}else{"Credited tokens"},group(num(s,"targets"))))
+        if key=="base" {
+            let t=num(s,"elapsed")
+            let used=num(s,"slots")
+            if t>0.0 && used>0.0 {
+                v.push(stage_detail("Positions / s",short(used/t,3)))
+                if !flag(s,"finished") {v.push(stage_detail("Est. remaining",dur(t*(num(s,"total")/used-1.0))))}
+            }
+        } else if key=="rl" {v.push(stage_detail("Mixed reward groups",group(num(s,"groups"))))}
         else {v.push(stage_detail("Objective","Response loss"))}
     } else {
         v.push(stage_detail("Split",if key=="bench" {"Official"}else{"Development"}))
@@ -84,7 +94,7 @@ fn stage_scores(mut page:Page,list:std.json.DocNode,exam:bool) {
         page.body.push("<section class='panel'><div class='heading'><h3>${names[i]}</h3><span class='caption push'>$unit</span></div><strong>${percentage(h,n)}</strong><div class='track'><i style='width:${percentage(h,n)}'></i></div><small>${group(h)} / ${group(n)}</small>")
         if i<2 && exam {
             page.body.push("<small>Vote @ 8 · ${percentage(num(r,"vote8"),n)}</small>")
-            if i==1 { page.body.push("<small>Pass @ 8 · ${percentage(num(r,"pass8"),n)}</small>") }
+            if i==1 { page.body.push("<small>Vote @ 4 · ${percentage(num(r,"vote4"),n)}</small><small>Pass @ 8 · ${percentage(num(r,"pass8"),n)}</small>") }
         } else if i>1 && i!=5 {
             let second=if scaled {"hits"}else{"norm"}
             let title=if scaled {"Raw"}else{"Normalized"}
@@ -124,11 +134,11 @@ fn post_page(mut page:Page,state:std.json.DocNode,opt:Options) {
     let .Some(p)=(if selected.is_some() {selected}else{rows.at(0)}) else {return}
     let .Some(s)=p.get("state") else {return}
     let key=field(s,"stage")
-    if key=="sft" || key=="rl" {page.body.push("<div class='section'><h2>${stage_name(key)}</h2><span>${text(s,"recipe")} · ${short_id(field(s,"id"))}</span></div>")}
-    if key=="sft" || key=="rl" {
+    if key=="sft" || key=="rl" || key=="base" {page.body.push("<div class='section'><h2>${stage_name(key)}</h2><span>${text(s,"recipe")} · ${short_id(field(s,"id"))}</span></div>")}
+    if key=="sft" || key=="rl" || key=="base" {
         let rl=key=="rl"
         let id=field(s,"id")
-        let title=if rl {"Rewarded samples"}else{"Response loss"}
+        let title=if rl {"Rewarded samples"}else if key=="base" {"Next-token loss"}else{"Response loss"}
         let plot=Plot{id:title,axis:"min",link:id.clone()}
         let line=Line{id:id.clone(),label:"${field(s,"recipe")} · ${short_id(id)}",rgb:0xed6094u32}
         if p.get("trace") is .Some(ts) {
@@ -136,9 +146,9 @@ fn post_page(mut page:Page,state:std.json.DocNode,opt:Options) {
             while points.next(ts) is .Some(v) {line.data.push(Pt{x:num(v,"minute"),y:num(v,"value")})}
         }
         add(mut plot,move line)
-        let unit=if rl {"%"}else{"nats / target"}
+        let unit=if rl {"%"}else if key=="base" {"nats / position"}else{"nats / target"}
         page.body.push("<div class='grid fit-grid'>")
-        card(mut page,move plot,unit,if rl {"Cumulative share of verified training answers."}else{"Assistant tokens only."},"","Waiting for a measured update.",false)
+        card(mut page,move plot,unit,if rl {"Cumulative share of verified training answers."}else if key=="base" {"Full vocabulary · individual positions"}else{"Assistant tokens only."},"","Waiting for a measured update.",false)
         page.body.push(stage_stats(s,num(p,"rate")))
         page.body.push("</div>")
     } else if p.get("scores") is .Some(list) {

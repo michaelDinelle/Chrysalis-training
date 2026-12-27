@@ -26,7 +26,13 @@ The reference also lists GPT-3 175B at 5.2% and MobileLLM-R1 140M Base at 4.6% o
 
 </details>
 
-## Pretraining
+## Release architecture
+
+The [Iris recipe](post/base.env) uses 16 independent 256-wide layers and 4 heads, with 72,441,224 stored parameters and 11,590,784 active in the blocks. That second count excludes lookups, the copy mechanism and the full vocabulary projection. Each token routes to 2 of 8 experts in every block. Alternating recurrent and attention layers share a continuous residual stream. [Learned gates](native/iris.cuh) control each head and mix the first attention layer’s values into later ones. Training uses NVFP4 for wide QKV projections, with BF16 expert arithmetic, backward and evaluation.
+
+The release starts from scratch on a separately screened copy of the source pools. It uses 76,293 batches of 262,144 positions, or **19,999,752,192 individual positions**. Each position has a full-vocabulary prediction. Text targets exclude padding, control symbols and masked labels. This is a token budget, separate from the timed research runs below.
+
+## Pretraining research
 
 Chrysalis measures how much a language model learns in an hour on one RTX 5090. Lower held-out validation bits per byte (BPB) wins. Each model starts from scratch with seed 0.
 
@@ -35,6 +41,8 @@ Chrysalis measures how much a language model learns in an hour on one RTX 5090. 
 The [results table](results.tsv) drives the chart, dashboard, record holders and playground. The four colors track checkpoints from a single run at 5, 15, 30 and 60 minutes. The scaling panel plots elapsed training time for the current and previous overall champions and the adapted [nanochat d6](https://github.com/karpathy/nanochat/tree/92d63d4e8bb4df75c3b71618f31ddde2378b2bcd) reference.
 
 The lowest unrounded 60-minute BPB determines the overall champion. Each shorter budget has its own record. Any verified model that sets a record keeps its revision, even when another model beats it later. Ties keep the incumbent. The historical standalone five-minute measurements remain in the table under their original IDs. They used their own cooldown and are excluded from the hour curves.
+
+**Data disclosure.** An additional check against the eight public tasks found short matching questions in the research corpus, sometimes with multiple answer choices nearby. Treat its task diagnostics as exploratory. The 20-source loss holdout is separate. No weights from these trials initialize the public candidate. The [release filter](post/screen.blood) removes entire matching document segments in a copy, leaves the originals intact and checks the copy again. It checks normalized 13-word windows, complete shorter questions of at least four words and exact 10-token prompt prefixes, including choice variants for short prompts. These tests cannot rule out paraphrases or every very short fragment.
 
 ## What is measured
 
@@ -78,7 +86,7 @@ Use `./lab run ENGINE RUN_ID [NATIVE_SOURCE]` for one fresh hour. For an evaluat
 
 ## Post-training
 
-The [supervised pass](post/train.blood) trains on responses and their end markers. Packed documents have independent causal boundaries. The [reinforcement pass](post/rollout.blood) samples eight completions per training question, verifies the final answer, and assigns each completion its reward minus the mean of its seven peers. Only groups with different rewards supply a policy gradient. The training code has no access to official answers through the rollout input.
+The [corpus run](post/base.blood) uses each selected packed row once. Its source transitions are fixed by the available rows. The first pool is read as single tokens. It saves optimizer state, data cursors and weights every 2,000 batches. The [supervised pass](post/train.blood) trains on responses and their end markers. Packed documents have independent causal boundaries. The [reinforcement pass](post/rollout.blood) samples eight completions per training question, verifies the final answer, and assigns each completion its reward minus the mean of its seven peers. Only groups with different rewards supply a policy gradient. The training code has no access to official answers through the rollout input.
 
 [Preparation](post/fetch.sh) pins public inputs, converts Parquet locally with the DuckDB CLI and uses the same Blood tokenizer and exclusion checks. Data includes GSM8K and MATH training solutions, MetaMathQA variants linked to source questions, Orca Math, SmolTalk, SQuAD, ARC training examples and CommonsenseQA. These include synthetic solutions. Zero demonstrations describes evaluation prompting. It does not mean the task was absent from training. We partition original math questions before admitting variants and exclude matching held-out questions and passages. Near duplicates and paraphrases can remain.
 
@@ -87,6 +95,9 @@ Each step below is an independent operation on the rental. Setup and the web app
 | Operation | Explicit command |
 | --- | --- |
 | Prepare inputs | `bash post/fetch.sh` |
+| Screen each release pool and check the result | `bash post/screen.sh` |
+| Start release pretraining | `bash post/run.sh base scratch iris16` |
+| Resume an interrupted base from the latest saved cursor | `bash post/run.sh resume BASE_ID iris16` |
 | Compare packed and interactive scores | `bash post/run.sh check BASE_ID parity` |
 | Supervised fine-tuning | `bash post/run.sh sft BASE_ID broad` |
 | Concise reasoning pass | `bash post/run.sh sft SFT_ID concise` |
@@ -94,7 +105,7 @@ Each step below is an independent operation on the rental. Setup and the web app
 | Verifiable reinforcement learning | `bash post/run.sh rl SFT_ID loo8` |
 | Score the frozen model once | `bash post/run.sh bench MODEL_ID frozen` |
 
-Use the emitted run ID at each handoff. Only the final public evaluation populates the comparison above. A development result cannot fill an official score. Post-training rows in `results.tsv` never enter the four pretraining series or select their champion.
+Use the emitted run ID at each handoff. Allow space for both a pristine and a screened set of training files and for recovery checkpoints. Only the final public evaluation populates the comparison above. A development result cannot fill an official score. Post-training rows in `results.tsv` never enter the four pretraining series or select their champion.
 
 ## Live interfaces
 
