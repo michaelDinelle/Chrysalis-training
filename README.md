@@ -93,7 +93,7 @@ Chrysalis 1 uses the [V1 network](v1/model.cuh) that won the fresh-data comparis
 | Block parameters in use | 9,834,120 per position, excluding lookups, the copy mechanism and the vocabulary projection |
 | Context | Up to 2,048 positions. The first 20% of timed training groups eight tokens per position. |
 | Optimization | [Muon and AdamW](v1/optimizer.cuh) with V1's prefix targets, expert balancing and terminal weight averaging |
-| Schedule | 11 warm-up updates and 60 timed minutes. Bags, tokens, decay with metadata and untagged text begin at 0, 12, 33 and 51 minutes. The last phase uses the FP8 readout. |
+| Schedule | 11 warm-up updates. Bags, tokens, decay with metadata and untagged text begin at 0%, 20%, 55% and 85% of the timed budget. The last phase uses the FP8 readout. |
 
 <details>
 <summary><strong>Data screening and evaluation boundaries</strong></summary>
@@ -172,7 +172,8 @@ Run each step explicitly in an interactive terminal. Pass the emitted run ID to 
 | Prepare inputs | `bash post/fetch.sh` |
 | Screen each release pool and check the result | `bash post/screen.sh` |
 | Replay the four original V1 checkpoints on this host | `make verify-v1` |
-| Start release pretraining | `bash post/run.sh base scratch v1` |
+| Reproduce the one-hour release base | `bash post/run.sh base scratch v1` |
+| Scale the same screened release recipe to four hours | `bash post/run.sh base scratch v1 14400` |
 | Resume an interrupted base from the latest saved cursor | `bash post/run.sh resume BASE_ID v1` |
 | Replay saved validation and check it against the live measurement | `bash post/run.sh validate MODEL_ID final` (for an earlier V1 checkpoint use `300`, `900` or `1800` in seconds) |
 | Compare packed and interactive scores | `bash post/run.sh check BASE_ID parity` |
@@ -188,7 +189,7 @@ Run each step explicitly in an interactive terminal. Pass the emitted run ID to 
 
 The optional [reference adapter](post/peer.cpp) builds the pinned CPU inference library with CMake and a C++17 compiler. Its input contains only prompts and options. It stores ungraded outputs on the host. Finish this step before the frozen evaluation to include the same-grader comparison. The public evaluation replays raw answers and option likelihoods before accepting results. In `results.tsv`, `val-point`, `dev-point` and `peer` rows belong to their stage. These rows do not create revisions.
 
-The replay needs the archived fresh-data V1 weights, per-horizon scores and original evaluation pack on the host. It compares six measurements at all four checkpoints and binds the pass to the exact native library. A rebuild that changes the library requires another replay. Training saves recovery state at 5, 15 and 30 minutes, including the optimizer and sampler. Resume only with the same inputs. A changed corpus requires a fresh run.
+The replay needs the archived fresh-data V1 weights, per-horizon scores and original evaluation pack on the host. It compares six measurements at all four checkpoints and binds the pass to the exact native library. A rebuild that changes the library requires another replay. Training saves recovery state at the first three evaluation crossings, including the optimizer and sampler. For the one-hour release the four checks fall at 5, 15, 30 and 60 minutes. For four hours they fall at 20, 60, 120 and 240 minutes. Supply the measured horizon in seconds to `validate` for an intermediate snapshot. The four-hour trajectory has its own continuous schedule and stays outside the one-hour rankings. Resume only with the same inputs. A changed corpus requires a fresh run.
 
 </details>
 

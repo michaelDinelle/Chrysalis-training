@@ -201,7 +201,8 @@ fn dev_history(state:std.json.DocNode) -> DevHistory {
                     let ordinal=num(measurement,"ordinal")
                     if !flag(measurement,"finished") || !(ordinal>=1.0 && ordinal<=4.0) {continue}
                     let k=ordinal.to_u64()
-                    let horizon=if field(s,"recipe")=="v1" {" · ${BUDGETS[k-1u64]/60u64} min"}else{""}
+                    let total=if num(s,"total")>0.0 {num(s,"total").to_u64()}else{V1_HOUR}
+                    let horizon=if field(s,"recipe")=="v1" {" · ${release_at(total,BUDGETS[k-1u64])/60u64} min"}else{""}
                     add_dev(mut h,measurement,k,"Base$horizon · update ${group(num(measurement,"step"))}")
                     offset=k
                 }
@@ -505,7 +506,14 @@ fn eval_schedule(state:std.json.DocNode,s:std.json.DocNode) -> str {
               else if stage=="bench" {"Frozen evaluation protocol"}
               else {"Evaluation protocol"}
     let out="<details class='panel portalplan'><summary>$title · 8 tasks and WikiText-103</summary>"
-    out.push("<p>V1 checks run at 5, 15, 30 and 60 timed minutes. Supervised and RL checks run at 25%, 50%, 75% and 100% of examples. Only development data is used until a model is frozen.</p><ul>")
+    if state.get("post") is .Some(rows) && rows.at(stage_index(state,true)) is .Some(p) &&
+        p.get("state") is .Some(base) && field(base,"recipe")=="v1" {
+        let total=num(base,"total").to_u64()
+        let marks:Vec<str> = []
+        for b in BUDGETS {marks.push("${release_at(total,b)/60u64}")}
+        out.push("<p>V1 validation and development checks · ${std.text.join(marks,", ")} timed minutes.</p>")
+    }
+    out.push("<p>Supervised and RL checks run at 25%, 50%, 75% and 100% of examples. Only development data is used until a model is frozen.</p><ul>")
     for i in 0..8u64 {
         let .Some(row)=list.at(i) else {continue}
         out.push("<li><b>${WATCH_NAMES[i]}</b>${group(num(row,"dev"))} dev · ${group(num(row,"official"))} public</li>")

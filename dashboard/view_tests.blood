@@ -304,3 +304,10 @@ test "setup and overview assign the same progress units to each stage" {
     let (n,d,_,unit)=stage_progress(b.root())
     assert n==1872.0 && d==16371.0 && unit=="generations"
 }
+
+test "a long deployment and the one hour base remain distinct in the picker" {
+    let d=std.json.Doc.parse(r#"{"protocol":"post-v1","selection":"","post":[{"state":{"stage":"base","recipe":"v1","total":14400000000,"id":"b","seen":3600000000}},{"state":{"stage":"base","recipe":"v1","total":3600000000,"id":"a","seen":3600000000}}]}"#)?
+    let v=experiment_picker(d.root())
+    assert std.text.contains(v,"Chrysalis V1 · 1 h") && std.text.contains(v,"Chrysalis V1 · 4 h")
+    assert stage_identity(d.root())=="Chrysalis V1 · 4 h"
+}

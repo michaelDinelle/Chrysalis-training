@@ -1,5 +1,11 @@
 namespace lab
 
+// The completed base row stores the timed budget in microseconds. Keep
+// research H unchanged and scale only the release's observation times.
+const V1_HOUR:u64=3600000000
+fn release_seconds(total:u64) -> u64 {total/1000000u64}
+fn release_at(total:u64,original_s:u64) -> u64 {original_s*total/V1_HOUR}
+
 @derive(std.Json)
 struct RolloutPoint {
     entropy:f64,length:f64,context:f64,truncated:f64,parsed:f64,mixed:f64,zero:f64,perfect:f64,

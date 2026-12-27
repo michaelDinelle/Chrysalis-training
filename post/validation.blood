@@ -138,10 +138,10 @@ fn replay_point(p:PostRecord,h:u64) -> Validation fails {Problem} {
     }
     check(s.stage=="base" && s.recipe=="v1" && p.checks.len()==4,"Expected V1 time checkpoints")?
     for i in 0..3u64 {
-        if H[i]!=h {continue}
+        if release_at(s.total,H[i])!=h {continue}
         let q:view Probe=p.checks[i]
         for v in p.validation {
-            if v.step==q.step && v.slots==q.slots && v.at>=h.to_f64() && v.at<H[i+1u64].to_f64() {return v.clone()}
+            if v.step==q.step && v.slots==q.slots && v.at>=h.to_f64() && v.at<release_at(s.total,H[i+1u64]).to_f64() {return v.clone()}
         }
     }
     fail .Invalid {msg:"No full holdout at the requested horizon"}

@@ -10,9 +10,13 @@ fn stage_name(key:str) -> str {
         _=>"Post-training"
     }
 }
+fn base_name(s:std.json.DocNode) -> str {
+    let h=num(s,"total")/V1_HOUR.to_f64()
+    if h>0.0 {"Chrysalis V1 · ${fixed(h,0)} h"}else{"Chrysalis V1"}
+}
 fn stage_identity(state:std.json.DocNode) -> str {
     if state.get("post") is .Some(rows) && rows.at(stage_index(state,true)) is .Some(p) &&
-        p.get("state") is .Some(s) {return if field(s,"recipe")=="v1" {"Chrysalis V1"}else{field(s,"recipe")}}
+        p.get("state") is .Some(s) {return if field(s,"recipe")=="v1" {base_name(s)}else{field(s,"recipe")}}
     "Post-training"
 }
 fn active_stage(state:std.json.DocNode) -> str {
@@ -57,7 +61,7 @@ fn stage_panel(p:std.json.DocNode,s:std.json.DocNode,server:f64) -> str {
     let elapsed=num(s,"elapsed")
     let (actual,goal,amount,label)=stage_progress(s)
     let v1=key=="base" && field(s,"recipe")=="v1"
-    let title=if v1 {"Chrysalis V1"}else if key=="base" && flag(p,"paused") {"Paused experiment"}else{stage_name(key)}
+    let title=if v1 {base_name(s)}else if key=="base" && flag(p,"paused") {"Paused experiment"}else{stage_name(key)}
     let pct=if goal>0.0 {fixed(clip(100.0*actual/goal,0.0,100.0),1)}else{"0"}
     let heading=if v1 {"Pretraining"}else if key=="base" {text(s,"recipe")}else{"Post-training"}
     let side=if key=="base" {"summary"}else{"savedpoints"}
@@ -171,7 +175,8 @@ fn experiment_picker(state:std.json.DocNode) -> str {
             let .Some(s)=entry.get("state") else {continue}
             let id=field(s,"id")
             let live=if flag(s,"finished") {""}else if flag(entry,"paused") {" · Paused"}else{" · Live"}
-            v.push(option(id,"${if flag(entry,"paused") {"Experiment"}else{stage_name(field(s,"stage"))}} · ${field(s,"recipe")} · ${short_id(id)}$live",chosen==id))
+            let what=if field(s,"stage")=="base" && field(s,"recipe")=="v1" {base_name(s)}else{"${if flag(entry,"paused") {"Experiment"}else{stage_name(field(s,"stage"))}} · ${field(s,"recipe")}"}
+            v.push(option(id,"$what · ${short_id(id)}$live",chosen==id))
         }
         v.push("</optgroup>")
     }

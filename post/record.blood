@@ -112,7 +112,7 @@ fn valid_post(book:Book,r:PostRecord) fails {Problem} {
         check(s.slots>=s.targets && r.scores.is_empty(),"Training cannot supply test scores")?
         if s.stage=="base" {
             check(s.parent=="" && s.recipe=="v1" && s.slots%V1_BATCH==0 && s.slots/V1_BATCH>s.step &&
-                (s.slots/V1_BATCH-s.step)%7u64==0 && s.slots<=s.step*8u64*V1_BATCH && s.seen==V1_HOUR && s.elapsed>=3600.0,
+                (s.slots/V1_BATCH-s.step)%7u64==0 && s.slots<=s.step*8u64*V1_BATCH && s.total%V1_HOUR==0 && s.total<=4u64*V1_HOUR && s.elapsed>=release_seconds(s.total).to_f64(),
                 "Incomplete V1 release trajectory")?
         }
         if s.stage=="rl" {check(s.groups>0 && s.samples==s.seen*8u64,"Invalid reinforcement evidence")?}
@@ -282,7 +282,7 @@ fn post_view(root:str,b:Book,view:str) -> Vec<PostView> needs {std.sys.Fs} {
             for tr in signal.transitions {if tr.step>0 {cuts.push(tr.step)}}
             let config=object(recipe_map(optional_text("$root/runs/${s.id}/source/recipe.env")))
             let bags=signal.bags
-            list[i].title="Chrysalis V1"
+            list[i].title="Chrysalis V1 · ${s.total/V1_HOUR} h"
             list[i].params=V1_PARAMS
             list[i].blocks=V1_ACTIVE
             list[i].config=config.root().to_value()
@@ -454,7 +454,7 @@ fn attach_results(root:str,dir:str,mut p:PostRecord) needs {std.sys.Fs} fails {P
     }
     let events=eval_events(dir)?
     if kind=="base" {
-        check(events.len()==4 && p.state.signal.train_s>=3600.0 && p.state.signal.average==8 &&
+        check(events.len()==4 && p.state.signal.train_s>=release_seconds(p.state.total).to_f64() && p.state.signal.average==8 &&
             p.state.signal.bags>0 && p.state.slots==(p.state.step+7u64*p.state.signal.bags)*V1_BATCH &&
             p.state.signal.transitions.len()==4,"Wrong V1 schedule or missing measurements")?
         for q in events {validate_point(p,q)?;p.checks.push(q.clone())}

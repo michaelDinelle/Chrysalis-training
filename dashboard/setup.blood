@@ -91,7 +91,7 @@ fn release_setup(mut page:Page,state:std.json.DocNode) {
                 pair(mut out,"Bags","8 tokens · first 20% of training")
                 pair(mut out,"Mixer","6 gated delta blocks · 2 attention blocks")
                 pair(mut out,"Precision","BF16 · FP8 output in the final phase")
-                pair(mut out,"Budget","11 warm-up updates + 60 timed minutes")
+                pair(mut out,"Budget","11 warm-up updates + ${group(num(base,"total")/60000000.0)} timed minutes")
             }
             if num(cfg,"CH_FP4")==3.0 {pair(mut out,"Precision","NVFP4 projections · BF16 backward")}
             let pretty=std.json.format_pretty(cfg.encode()) ?? cfg.encode()

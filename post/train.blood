@@ -196,7 +196,7 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?
     std.sys.Fs.truncate(lock,0)?
     std.sys.Fs.write_all(lock,st.id)?
-    if stage=="base" {base_ready(root,out,st.recipe)?}else{post_parent(root,st)?}
+    if stage=="base" {st.total=base_ready(root,out,st.recipe)?}else{post_parent(root,st)?}
     device()?
     let counters=[0u64;5]
     let ok=if stage=="base" {
