@@ -687,3 +687,16 @@ test "policy receipts reject stale draws, invalid logits, wrong credit and stop 
         }
     }
 }
+test "release exposure and phase horizons require complete matching evidence" {
+    let rows="bag updates=6265 eligible=12848713699\ntok updates=13105 eligible=3345235140\ndecay_meta updates=10472 eligible=2666077459\ndecay updates=4423 eligible=1139973702\neligible=20000000000 steps=34265\n"
+    let s=phase_totals(rows)
+    assert s.len()==4 && s[0]==6265 && s[3]==4423
+    assert phase_totals(std.text.replace(rows,"steps=34265","steps=34266")).is_empty()
+    assert phase_totals(std.text.replace(rows,"tok updates","bag updates")).is_empty()
+    let a=QuestionReport {matches:0,segments:200,targets:1000}
+    let b=QuestionReport {matches:3,segments:20,targets:300}
+    assert combined_screen(.Some(a.clone()),.None).is_none()
+    assert combined_screen(.None,.Some(b.clone())).is_none()
+    let .Some(c)=combined_screen(.Some(a),.Some(b)) else {assert false;return}
+    assert c.matches==3 && c.segments==220 && c.targets==1300
+}

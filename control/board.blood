@@ -11,6 +11,34 @@ fn screening(root:str,cohort:str) -> Screening needs {std.sys.Fs} {
     let release:Option<QuestionReport> = try {.Some(question_report(root,RELEASE)?)} catch {_=>.None}
     Screening {history:move history,release:move release}
 }
+// A release and its descendants use the base run's input inventory.
+// Resolve the selection before reading any audit, including in Follow mode.
+fn has_reserve(root:str,b:Book,key:str) -> bool needs {std.sys.Fs} {
+    if key!=RELEASE && !run_id(key) {return false}
+    let id=if key==RELEASE {visible_stage(root)}else{key.clone()}
+    if id=="" && !b.post.is_empty() {id=b.post[b.post.len()-1u64].state.id.clone()}
+    if !run_id(id) {return false}
+    let i=tune_index(b,id)
+    if i==NONE {
+        if stage_tail("$root/runs/$id") is .Some(s) && s.id==id {
+            if s.stage=="base" {return s.recipe==V1_TEXT}
+            i=tune_index(b,s.parent)
+        }
+    }
+    for _ in 0..b.post.len() {
+        if i==NONE || i>=b.post.len() {break}
+        let s:view TuneState=b.post[i].state
+        if s.stage=="base" {return s.recipe==V1_TEXT}
+        if s.parent=="" {break}
+        i=tune_index(b,s.parent)
+    }
+    std.text.trim(optional_text("$root/runs/$id/source/identity"))==V1_TEXT
+}
+fn combined_screen(base:Option<QuestionReport>,extra:Option<QuestionReport>) -> Option<QuestionReport> {
+    let .Some(a)=base else {return .None}
+    let .Some(b)=extra else {return .None}
+    .Some(QuestionReport {targets:a.targets+b.targets,segments:a.segments+b.segments,matches:a.matches+b.matches})
+}
 @derive(std.Json)
 struct Board {
     screening:Screening=Screening {}
@@ -71,10 +99,13 @@ fn project(root:str,book:Book,key:str,live:str,t:f64,override:str) -> Board need
     out.taskPlan=task_plan()
     if proto==RELEASE {
         // The screened mapping substitutes padding without changing row lengths.
+        let extra=has_reserve(root,book,key)
         let ds=Dataset {name:RELEASE.clone(),pools:try {loader(optional_text("$root/native/data.cu"))?} catch {_=>[]}}
         for i in 0..ds.pools.len() {
             for j in 0..4u64 {
-                let bytes=regular_len("$root/data/v4/${ds.pools[i].key}/${PHASE[j]}.bin")
+                let path="${ds.pools[i].key}/${PHASE[j]}.bin"
+                let bytes=regular_len("$root/data/v4/$path")
+                if extra {bytes+=regular_len("$root/.cache/production/extra/$path")}
                 ds.pools[i].rows[j]=bytes/4098u64*2048u64
                 ds.raw+=ds.pools[i].rows[j]
             }
@@ -159,6 +190,9 @@ fn state_reply(root:str,req:http.Request,queue:std.sync.Shared<std.sync.Mutex<Qu
     let view=if key=="" && live=="" && (live_post(root)!="" || !b.post.is_empty()) {RELEASE.clone()}else{key.clone()}
     let protocol=selected_protocol(options(b),view,b)
     let checks=screening(root,protocol)
+    if protocol==RELEASE && has_reserve(root,b,view) {
+        checks.release=combined_screen(checks.release,try {.Some(stock_report(root)?)} catch {_=>.None})
+    }
     let tag=state_tag(root,protocol,live,b,checks)
     let response_tag=if key=="" {tag.clone()}else{ "W/\"${std.hash.xxh64("$tag-$key",0)}\"" }
     if (req.header("if-none-match") ?? "")==response_tag {

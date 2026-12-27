@@ -96,7 +96,30 @@ fn stage_panel(p:std.json.DocNode,s:std.json.DocNode,server:f64) -> str {
 fn stage_detail(name:str,value:str) -> str {
     "<div><span>$name</span><b>$value</b></div>"
 }
-fn stage_stats(s:std.json.DocNode,r:f64,paused:bool) -> str {
+// The timed clock excludes warm-up and evaluations. Normalize the measured
+// updates with the four V1 phase weights and this run's rehearsed counts.
+fn remaining_train(p:std.json.DocNode,s:std.json.DocNode) -> f64 {
+    let .Some(plan)=p.get("planned") else {return 0.0}
+    let .Some(config)=p.get("config") else {return 0.0}
+    let .Some(signal)=s.get("signal") else {return 0.0}
+    let warm=num(config,"CH_WARM")
+    let step=num(s,"step")
+    let seconds=num(signal,"train_s")
+    if plan.len()!=4 || !(step>warm && warm>=0.0 && seconds>0.0) {return 0.0}
+    let time=[0.2f64,0.35,0.30,0.15]
+    let done=0.0f64
+    let begin=0.0f64
+    for i in 0..4u64 {
+        let .Some(x)=plan.at(i) else {return 0.0}
+        let end=begin+(x.as_f64() ?? 0.0)
+        let start=high(begin,warm)
+        if end<=start {return 0.0}
+        done+=time[i]*clip((step-start)/(end-start),0.0,1.0)
+        begin=end
+    }
+    if done>0.0 && step<begin {seconds*(1.0-done)/done}else{0.0}
+}
+fn stage_stats(p:std.json.DocNode,s:std.json.DocNode,r:f64,paused:bool) -> str {
     let key=field(s,"stage")
     let fit=key=="sft" || key=="rl" || key=="base"
     let v="<section class='livefacts' aria-label='Stage details'>"
@@ -116,11 +139,9 @@ fn stage_stats(s:std.json.DocNode,r:f64,paused:bool) -> str {
             if t>0.0 && used>0.0 {
                 v.push(stage_detail("Wall-clock slots / s",short(used/t,3)))
                 if !paused && !flag(s,"finished") {
-                    if field(s,"recipe")==V1_TEXT && s.get("signal") is .Some(a) {
-                        let frac=text_progress(num(s,"targets").to_u64(),num(s,"total").to_u64())
-                        if frac>0.0 && num(a,"train_s")>0.0 {
-                            v.push(stage_detail("Est. training left",stage_clock(num(a,"train_s")*(1.0/frac-1.0))))
-                        }
+                    if field(s,"recipe")==V1_TEXT {
+                        let left=remaining_train(p,s)
+                        if left>0.0 {v.push(stage_detail("Est. training left",stage_clock(left)))}
                     }else if field(s,"recipe")=="v1" {
                         v.push(stage_detail("Training remaining",stage_clock(high(0.0,num(s,"total")-num(s,"seen"))/1e6)))
                     }else{v.push(stage_detail("Est. remaining",stage_clock(t*(num(s,"total")/used-1.0))))}

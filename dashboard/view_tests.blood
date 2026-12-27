@@ -322,3 +322,16 @@ test "production shows text counts and distinct stage identity without interpret
     assert base_name(s)=="Chrysalis V1 · 20B" && checks_for(field(s,"recipe"))==10
     assert crossed_mark(99999999,100000100)==1 && crossed_mark(100000100,100040000)==0
 }
+test "production forecasts use actual phase lengths and exclude warm-up from both sides" {
+    let d=std.json.Doc.parse(r#"{"planned":[111,200,200,100],"config":{"CH_WARM":11}}"#)?
+    let p=d.root()
+    let a=std.json.Doc.parse(r#"{"step":11,"signal":{"train_s":0}}"#)?
+    let b=std.json.Doc.parse(r#"{"step":12,"signal":{"train_s":1}}"#)?
+    let c=std.json.Doc.parse(r#"{"step":111,"signal":{"train_s":100}}"#)?
+    let e=std.json.Doc.parse(r#"{"step":611,"signal":{"train_s":500}}"#)?
+    assert remaining_train(p,a.root())==0.0
+    assert std.f64.abs(remaining_train(p,b.root())-499.0)<0.01
+    assert std.f64.abs(remaining_train(p,c.root())-400.0)<0.01
+    assert remaining_train(p,e.root())==0.0
+    assert remaining_train(a.root(),b.root())==0.0
+}

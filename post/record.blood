@@ -170,7 +170,7 @@ fn live_post(root:str) -> str needs {std.sys.Fs} {
 }
 @derive(std.Json)
 struct PostView {
-    paused:bool=false,
+    planned:Vec<u64> = [],paused:bool=false,
     config:std.json.Value = .Null,schedule:Schedule=Schedule {},cuts:Vec<u64> = []
     traceFrom:u64=0,traceCount:u64=0,
     params:u64=0,blocks:f64=0.0,trace:Vec<StagePoint> = [],state:TuneState,
@@ -224,6 +224,23 @@ fn reference_point(b:Book,parent:str) -> Option<Probe> {
         }
     }
     .None
+}
+// The rehearsal owns phase lengths. Never infer the remaining number of
+// optimizer steps from grouped token throughput.
+fn phase_totals(raw:str) -> Vec<u64> {
+    let steps:Vec<u64> = []
+    let count=0u64;let total=0u64
+    for line in std.text.split(raw,"\n") {
+        let v=integer(setting(line,"updates"))
+        if v>0 {
+            if steps.len()>=4 || !std.text.starts_with(line,"${V1_NAMES[steps.len()]} ") {return []}
+            steps.push(v);count+=v
+        }
+        if std.text.starts_with(line,"eligible=") && integer(setting(line,"eligible"))==TEXT_BUDGET {
+            total=integer(setting(line,"steps"))
+        }
+    }
+    if steps.len()==4 && count==total {steps}else{[]}
 }
 fn recovery_step(root:str,id:str) -> u64 needs {std.sys.Fs} {
     let file="$root/runs/$id/resume/sampler"
@@ -289,6 +306,7 @@ fn post_view(root:str,b:Book,view:str) -> Vec<PostView> needs {std.sys.Fs} {
             let config=object(recipe_map(optional_text("$root/runs/${s.id}/source/recipe.env")))
             let bags=signal.bags
             list[i].title=if s.recipe==V1_TEXT {"Chrysalis V1 · 20B"}else{"Chrysalis V1 · ${s.total/V1_HOUR} h"}
+            if s.recipe==V1_TEXT {list[i].planned=phase_totals(optional_text("$root/runs/${s.id}/source/dry-run"))}
             list[i].params=V1_PARAMS
             list[i].blocks=V1_ACTIVE
             list[i].config=config.root().to_value()

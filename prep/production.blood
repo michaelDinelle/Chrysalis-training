@@ -94,11 +94,11 @@ fn stock_release(root:str,verify:bool) needs {std.sys.Fs,std.sys.Process,std.sys
 
 // New rows follow the identical contamination check. Empty or stale coverage
 // is a hard error. Each declared reserve must have an independent receipt.
-fn stock_screened(root:str) -> u64 needs {std.sys.Fs} fails {Problem} {
+fn stock_report(root:str) -> QuestionReport needs {std.sys.Fs} fails {Problem} {
     let dir="$root/.cache/production"
     let input=extra_supply(root,loader(plain_text("$root/native/data.cu")?)?)?
     let prompts=plain_file("$root/.cache/post/prompts.tsv")?
-    let eligible=0u64
+    let report=QuestionReport {}
     for pool in input {
         let key=pool.key.clone()
         let file="$dir/audits/$key.clean"
@@ -117,10 +117,13 @@ fn stock_screened(root:str) -> u64 needs {std.sys.Fs} fails {Problem} {
             used=true
         }
         check(used,"Empty source reserve")?
-        eligible+=detail.targets
+        report.targets+=detail.targets
+        report.segments+=detail.segments
+        report.matches+=detail.matches
     }
-    eligible
+    report
 }
+fn stock_screened(root:str) -> u64 needs {std.sys.Fs} fails {Problem} {stock_report(root)?.targets}
 
 fn verify_stock(root:str,create:bool) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio,HostAbi} fails {Problem,std.sys.IoError} {
     let q="$root/.cache/production"

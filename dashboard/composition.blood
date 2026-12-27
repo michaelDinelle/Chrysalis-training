@@ -211,9 +211,9 @@ fn release_data(mut page:Page,state:std.json.DocNode,opt:Options) {
     }
     if state.get("screening") is .Some(checks) && checks.get("release") is .Some(audit) && num(audit,"segments")>0.0 {
         page.body.push("<details class='panel checks'><summary>Screened pretraining corpus</summary><div class='metrics'>")
-        page.body.push(vital("Eligible targets",fmt(num(audit,"targets"),3)))
+        page.body.push(vital("Screened text",fmt(num(audit,"targets"),3)))
         page.body.push(vital("Segments checked",group(num(audit,"segments"))))
         page.body.push(vital("Flagged segments",group(num(audit,"matches"))))
-        page.body.push("</div><p class='foot'>Checks cover public question text and short prompts with an answer choice. Paraphrases may remain.</p></details>")
+        page.body.push("</div><p class='foot'>Pool counts precede bag and target masks. Checks cover public question text and short prompts with an answer choice. Paraphrases may remain.</p></details>")
     }
 }

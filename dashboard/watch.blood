@@ -438,7 +438,7 @@ fn stage_metrics(mut page:Page,state:std.json.DocNode,p:std.json.DocNode,s:std.j
     if observing {watch_chart(past,mut page,p,rows,opt,"probe","Live validation","BPB","Fixed sample · 20 × 256 positions · current weights")}
     watch_chart(past,mut page,p,rows,opt,if rl {"policy"}else{"value"},title,unit,sub)
     page.body.push("</div>")
-    page.body.push(stage_stats(s,num(p,"rate"),flag(p,"paused")))
+    page.body.push(stage_stats(p,s,num(p,"rate"),flag(p,"paused")))
     dev_charts(mut page,state,s,rows,opt)
     let more=if rl {"Rollout & optimizer metrics"}else{"Training metrics"}
     let toggle=if rl {button("stage-more",if opt.expand_rl {"Fewer metrics"}else{"All rollout metrics"},opt.expand_rl)}else{""}
