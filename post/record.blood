@@ -14,6 +14,71 @@ fn tune_index(b:Book,id:str) -> u64 {
     for i in 0..b.post.len() {if b.post[i].state.id==id {return i}}
     NONE
 }
+// Follow the measured parent chain. An older or deleted base can never
+// silently become the origin of a later campaign.
+fn release_origin(b:Book,id:str) -> u64 {
+    let i=tune_index(b,id)
+    while i<b.post.len() {
+        let s:view TuneState=b.post[i].state
+        if s.stage=="base" {return i}
+        if s.parent=="" {break}
+        let earlier=tune_index(b,s.parent)
+        if earlier>=i {break}
+        i=earlier
+    }
+    NONE
+}
+fn primary_correct(r:Result) -> u64 {
+    if r.task=="arc_challenge" || r.task=="hellaswag" {r.norm}else{r.hits}
+}
+// Post-training only. Share the task definitions with reporting, but
+// read only the last private check. An exact common denominator makes the
+// tie rule independent of the ordering of floating-point additions.
+fn private_pick(b:Book,base:u64) -> u64 fails {Problem} {
+    check(base<b.post.len() && b.post[base].state.stage=="base" &&
+        b.post[base].state.recipe==V1_TEXT,"Expected a production base")?
+    let den=1u64
+    let seen=std.Set.new<u64>()
+    for n in DEV_MATH {if seen.insert(n) {den*=n}}
+    for n in DEV_N {if seen.insert(n) {den*=n}}
+    let best=NONE;let high=0u64
+    for i in base+1u64..b.post.len() {
+        let p:view PostRecord=b.post[i]
+        let s:view TuneState=p.state
+        if (s.stage!="sft" && s.stage!="rl") || !s.finished || p.checks.len()!=4 ||
+            p.validation.len()!=4 || release_origin(b,s.id)!=base {continue}
+        let q:view Probe=p.checks[3]
+        if !q.finished || q.ordinal!=4 || q.step!=s.step || q.examples!=s.total || p.validation[3].step!=s.step {continue}
+        validate_scores(q.scores,false)?
+        let sum=0u64
+        for row in q.scores {sum+=primary_correct(row)*(den/row.n)}
+        if best==NONE || sum>high {best=i;high=sum}
+    }
+    best
+}
+fn print_candidate(root:str,id:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let b=ledger(root)?
+    let best=private_pick(b,tune_index(b,id))?
+    check(best!=NONE,"No complete private candidate")?
+    check_post_files(root,b.post[best])?
+    log_line(b.post[best].state.id)?
+}
+fn ungraded_candidate(b:Book,id:str) fails {Problem} {
+    let j=release_origin(b,id)
+    check(j!=NONE,"Verify the complete deployment lineage before grading")?
+    let base:view TuneState=b.post[j].state
+    if base.recipe==V1_TEXT {
+        check(base.targets==TEXT_BUDGET && base.finished && b.post[j].checks.len()==TEXT_MARKS.len(),
+            "Incomplete production base")?
+        let best=private_pick(b,j)?
+        check(best!=NONE && b.post[best].state.id==id,"Select the complete checkpoint using only private evidence")?
+        for result in b.post {
+            if result.state.stage=="bench" {
+                check(release_origin(b,result.state.id)!=j,"The public comparison for this base is already frozen")?
+            }
+        }
+    }
+}
 fn fitted(kind:str) -> bool {kind=="base" || kind=="sft" || kind=="rl"}
 fn post_counts(xs:Vec<Result>) -> Vec<str> {
     let parts:Vec<str> = []
@@ -339,7 +404,7 @@ fn post_parent(root:str,st:TuneState) needs {std.sys.Fs,std.sys.Env} fails {Prob
     let path=std.sys.Env.var("CH_RESUME") ?? ""
     if k!=NONE {
         check(fitted(b.post[k].state.stage),"Expected trained weights")?
-        if st.recipe=="mixed" {
+        if st.recipe=="mixed" || st.recipe=="joint" {
             check(b.post[k].state.stage=="base" && is_v1(b.post[k].state.recipe),"Use the verified V1 base for mixed SFT")?
         }
         check(at=="" && path==(if train {"$base/final"}else{base.clone()}),"Wrong post-training path")?
@@ -353,6 +418,7 @@ fn post_parent(root:str,st:TuneState) needs {std.sys.Fs,std.sys.Env} fails {Prob
     }
     if st.stage=="bench" {
         check(k!=NONE && b.post[k].state.stage!="base","Choose supervised or RL weights")?
+        ungraded_candidate(b,st.parent)?
         let checked=b.post[k].checks.len()==4 && b.post[k].checks[3].step==b.post[k].state.step
         for x in b.post {
             if x.state.parent!=st.parent {continue}
@@ -371,6 +437,9 @@ fn check_post_files(root:str,p:PostRecord) needs {std.sys.Fs} fails {Problem,std
     if fitted(st.stage) {
         let _=available(root,Row {run:id.clone(),engine:"native",protocol:RELEASE,checkpoint:"runs/$id/final"})?
         if st.stage=="rl" {let _=training_outcomes(root,st)?}
+        if has("$dir/source/stage") {
+            for observation in p.checks {verify_development(root,dir,observation)?}
+        }
     } else {
         let _=plain_file("$dir/answers.jsonl")?
         let rows=std.json.decode<Vec<Result>>(plain_text("$dir/measurements")?) ?? fail .Invalid {msg:"Invalid scores in $id"}
@@ -418,6 +487,11 @@ fn report_line(owner:TuneState,q:Probe) -> str {
         seconds:compact_number(q.at),diag_s:compact_number(q.elapsed),diag_state:"complete",gpu:GPU,
         description:if owner.stage=="base" {"Development · update ${q.step}"}else{"Development · ${q.ordinal*25u64}%"},recipe:owner.recipe.clone(),engine:"native",protocol:RELEASE
     }
+    if q.diagnostics.len()==5 {
+        row.core=compact_number(q.diagnostics[0]);row.mmlu_bpb=compact_number(q.diagnostics[1])
+        row.gsm8k_bpb=compact_number(q.diagnostics[2]);row.math_bpb=compact_number(q.diagnostics[3])
+        row.humaneval_bpb=compact_number(q.diagnostics[4]);row.wall_s=compact_number(q.diagnostic_s)
+    }
     let amount=if owner.recipe==V1_TEXT {"${q.examples}\t-"}else{"-\t${q.examples}"}
     "${encode(row,true)}\t$amount\t-\t-\t-\t${std.text.join(post_counts(q.scores),"\t")}${language_line(q.wiki)}"
 }
@@ -440,6 +514,11 @@ fn validate_point(p:PostRecord,q:Probe) fails {Problem} {
         q.slots<=s.slots && q.at>0.0 && q.elapsed>0.0 && q.at+q.elapsed<=s.elapsed+0.001 &&
         q.scores.len()==8 && q.wiki.tokens>0 && q.wiki.tokens<=WIKI_SLOTS && q.wiki.hits<=q.wiki.tokens &&
         finite(q.wiki.nll) && q.wiki.nll>0.0,"Invalid development checkpoint")?
+    check((q.diagnostics.is_empty() && q.diagnostic_s==0.0) ||
+        (q.diagnostics.len()==5 && q.diagnostic_s>0.0 && finite(q.diagnostic_s)),"Partial checkpoint metrics")?
+    for i in 0..q.diagnostics.len() {
+        check(finite(q.diagnostics[i]) && (i==0 || q.diagnostics[i]>0.0),"Invalid checkpoint measurement")?
+    }
     if !p.checks.is_empty() {
         let last:view Probe=p.checks[p.checks.len()-1u64]
         check(q.examples>last.examples && q.at>=last.at+last.elapsed && q.step>=last.step,"Bad evaluation ordering")?
@@ -456,6 +535,10 @@ fn read_point(mut b:Book,r:Row,v:Vec<str>) fails {Problem} {
     let q=Probe {ordinal:b.post[i].checks.len()+1u64,step:natural(r.steps)?,examples:natural(v[if r.recipe==V1_TEXT {33u64}else{34u64}])?,slots:natural(r.tokens)?,
         at:decimal(r.seconds),elapsed:decimal(r.diag_s),task:"Complete",done:8,total:8,finished:true,
         wiki:language_read(v)?,scores:read_counts(v,false)?}
+    if r.core!="" {
+        q.diagnostics=[decimal(r.core),decimal(r.mmlu_bpb),decimal(r.gsm8k_bpb),decimal(r.math_bpb),decimal(r.humaneval_bpb)]
+        q.diagnostic_s=decimal(r.wall_s)
+    }
     validate_point(b.post[i],q)?
     check(std.text.join(v,"\t")==report_line(b.post[i].state,q),"Wrong owner or coverage of development point")?
     b.post[i].checks.push(move q)
@@ -484,6 +567,15 @@ fn attach_results(root:str,dir:str,mut p:PostRecord) needs {std.sys.Fs} fails {P
         }
     }
     let events=eval_events(dir)?
+    if fitted(kind) {
+        for i in 0..events.len() {
+            if !events[i].diagnostics.is_empty() {continue}
+            let checkpoint=observation_path(dir,p.state,events[i])
+            if checkpoint!="" && has("$checkpoint/scores") {
+                attach_observation(checkpoint,mut events[i],p.validation)?
+            }
+        }
+    }
     if kind=="base" {
         let accounted=if p.state.recipe==V1_TEXT {p.state.targets==TEXT_BUDGET && p.state.signal.train_s>0.0}
             else{p.state.signal.train_s>=release_seconds(p.state.total).to_f64()}
@@ -536,4 +628,51 @@ fn read_holdout(mut b:Book,r:Row,v:Vec<str>) fails {Problem} {
         bpb:decimal(r.val_bpb),duration:decimal(r.diag_s),tokens:natural(v[33])?}
     check(holdout_line(b.post[i].state,point)==std.text.join(v,"\t"),"Mismatched validation row")?
     remember_holdout(mut b.post[i],point)?
+}
+
+// Temporary optimizer buffers are restartable only until the terminal
+// snapshot is committed. Never touch research, base milestones or weights
+// belonging to a retained model. Keep a full failed stage for recovery.
+fn release_buffers(path:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    directory(path)?
+    let files:Vec<str> = ["commit","host","meta.json","model.safetensors","optimizer"]
+    for name in ["resume","resume.prev"] {
+        let slot="$path/$name"
+        if !has(slot) {continue}
+        let contents=listing(slot)?
+        check(contents==files,"Unexpected recovery layout")?
+        for file in files {
+            let a=plain_file("$slot/$file")?
+            if name=="resume" && (file=="meta.json" || file=="model.safetensors") {
+                let b=plain_file("$path/final/$file")?
+                check(a.dev==b.dev && a.inode==b.inode && a.nlink==2,"Recovery does not alias the verified final")?
+            }else {check(a.nlink==1,"Shared recovery artifact")?}
+        }
+    }
+    for name in ["resume.prev","resume"] {
+        let slot="$path/$name"
+        if has(slot) {std.sys.Fs.remove_tree(slot)?;sync_dir(path)?}
+    }
+}
+fn retire_post(root:str,id:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    check(run_id(id),"Expected completed post-training stage")?
+    let lease=guard_generation(root)?
+    defer {std.sys.Fs.close(move lease) ?? ()}
+    let lock=write_lock(root)?
+    defer {std.sys.Fs.close(move lock) ?? ()}
+    let b=ledger(root)?
+    let i=tune_index(b,id)
+    check(i!=NONE,"Unknown or unfinished post-training run")?
+    let p:view PostRecord=b.post[i]
+    let path="$root/runs/$id"
+    let s:view TuneState=p.state
+    check((s.stage=="sft" || s.stage=="rl") && s.finished && p.checks.len()==4 && p.validation.len()==4 &&
+        p.checks[3].step==s.step && p.validation[3].step==s.step && std.text.trim(plain_text("$path/source/identity")?)==V1_TEXT,
+        "Keep recovery until the full production post-training stage is verified")?
+    let .Some(last)=stage_tail(path) else {fail .Invalid {msg:"Missing stage evidence"}}
+    check(last.finished && last.id==id && last.step==s.step && last.targets==s.targets,"Incomplete stage")?
+    check_post_files(root,p)?
+    check(has("$path/resume/commit") && has("$path/resume.prev/commit"),"Not a rolling post-training pair")?
+    release_buffers(path)?
+    let _=available(root,Row{run:id.clone(),protocol:RELEASE,checkpoint:"runs/$id/final"})?
 }

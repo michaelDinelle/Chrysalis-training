@@ -39,7 +39,34 @@ space(){
     printf 'disk_free=%s minimum_bytes=%s\n' "$free" "$need"
     (( free >= need )) || { echo 'Insufficient storage for a verified recovery and milestones' >&2;exit 1; }
 }
+# Rebuild in a disposable root before sealing only the files consumed by
+# workers. Keep the reference copy independent of the working files.
+post_inputs(){
+    local name
+    for name in source.pack variants.pack conversation.pack explain.pack steps.pack science.pack transfer.pack dialogue.pack \
+         alternatives.clean rl.clean dev.clean wiki-dev.jsonl choice-dev.jsonl exam.jsonl prompts.tsv;do
+        cmp ".cache/post/$name" "$1/$name"
+        if [[ -n ${2:-} ]];then cp ".cache/post/$name" "$2/";fi
+    done
+}
+rebuild_post(){
+    local root=$PWD
+    local new="$q/inputs"
+    work=$(mktemp -d "$q/rebuild.XXXXXXXX")
+    trap 'rm -rf -- "$work"' EXIT
+    mkdir -p "$work"/.cache/post "$work"/inputs
+    cp -a tokenizer "$work"
+    cp -a --parents data/eval_bundle data/train/*/val.bin "$work/"
+    ln -s "$root/.cache/post/raw" "$work/.cache/post/raw"
+    (cd "$work/.cache/post" && "$root/.cache/post/duckdb" -init /dev/null -batch -bail :memory: <"$root/post/data.sql")
+    (cd "$work" && "$root/lab" prepare-post)
+    post_inputs "$work/.cache/post" "$work/inputs"
+    if [[ -d "$new" ]];then post_inputs "$new";else mv "$work/inputs" "$new";fi
+    echo 'Independent training and evaluation inputs agree'
+}
 case "${1:-}" in
+    verify-post) rebuild_post;;
+    check-post) post_inputs "$q/inputs";;
     prepare)
         ./lab verify
         inventory
@@ -73,5 +100,5 @@ case "${1:-}" in
         ./lab verify-stock
         space "${2:-0}"
         ;;
-    *) echo 'usage: bash post/production.sh prepare | dry-run | check' >&2;exit 2;;
+    *) echo 'usage: bash post/production.sh prepare | dry-run | check | verify-post | check-post' >&2;exit 2;;
 esac

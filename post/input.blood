@@ -68,7 +68,7 @@ fn prepare_post(root:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sy
     let excluded=new_guard()
     guard_prompts(mut excluded,"$dir/dev.jsonl")?
     guard_prompts(mut excluded,"$dir/rl.jsonl")?
-    for split in ["dev","rl","source","variants","conversation","explain","steps","science","transfer"] {
+    for split in ["dev","rl","source","variants","conversation","explain","steps","science","transfer","dialogue"] {
         let eval=split=="dev" || split=="rl"
         let skipped:u64=0
         let count:u64=0
@@ -77,7 +77,7 @@ fn prepare_post(root:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sy
         for line in json_lines("$dir/$split.jsonl")? {
             let doc=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Malformed instruction"}
             let row=doc.root()
-            let (q,a)=instruction(row)
+            let (q,a)=if split=="dialogue" {followup(row)}else{instruction(row)}
             let text="$q$a"
             if q=="" || text_match(mut g,text,0)? || (!eval && text_match(mut excluded,text,0)?) {
                 skipped+=1;continue
@@ -108,6 +108,50 @@ fn prepare_post(root:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sy
         std.sys.Fs.write_atomic("$dir/$split.$suffix",raw.view_of())?
         log_line("$split  kept=$count  filtered=$skipped  supervised=$targets")?
     }
+    // Check every option, before reading any training answer. Rejection
+    // removes the entire question rather than changing its distractors.
+    let clean=""
+    let n=0u64
+    for line in json_lines("$dir/alternatives.jsonl")? {
+        let d=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Invalid training-only choice"}
+        let q=field(d.root(),"q")
+        let .Some(options)=d.root().get("choices") else {fail .Invalid {msg:"Missing training completions"}}
+        let valid=options.len()>=2 && options.len()<=8 && q!=""
+        let texts=std.Set.new<str>()
+        let it=options.elems()
+        while it.next(options) is .Some(x) {
+            let suffix=std.text.trim(x.as_str() ?? "")
+            let full="$q $suffix"
+            let toks=encode_text(t,full)
+            if suffix=="" || !texts.insert(std.text.lower(suffix)) || toks.len()>2048 ||
+                text_match(mut g,full,0)? || text_match(mut excluded,full,0)? ||
+                token_match(mut g,toks.view_of(),false)? || prompt_overlap(t,idx,toks.view_of()) {
+                valid=false;break
+            }
+        }
+        if valid {clean.push(line);clean.push("\n");n+=1}
+    }
+    check(n>0,"No training preferences after screening")?
+    std.sys.Fs.write_atomic("$dir/alternatives.clean",clean)?
+    log_line("alternatives  kept=$n")?
+}
+
+// Every preceding turn is visible as context. Only the final reply gets
+// credit. Reject a malformed or incomplete role sequence.
+fn followup(row:std.json.DocNode) -> (str,str) {
+    let .Some(history)=row.get("history") else {return ("","")}
+    let answer=std.text.trim(field(row,"a"))
+    if history.len()<3 || history.len()%2u64!=1 || answer=="" {return ("","")}
+    let prefix=""
+    for i in 0..history.len() {
+        let .Some(v)=history.at(i) else {return ("","")}
+        let turn=std.text.trim(v.as_str() ?? "")
+        if turn=="" {return ("","")}
+        prefix.push(if i%2u64==0 {"User: "}else{"Assistant: "})
+        prefix.push(turn);prefix.push("\n")
+    }
+    prefix.push("Assistant:")
+    (move prefix," $answer")
 }
 
 // Use untouched documents from the training packs for response-only

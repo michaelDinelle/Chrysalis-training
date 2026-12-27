@@ -196,6 +196,7 @@ fn training_outcomes(root:str,s:TuneState) -> Vec<Outcome> needs {std.sys.Fs} fa
     let data=problems(t,"$root/.cache/post/rl.clean",false)?
     let modern=has("$root/runs/${s.id}/source/stage")
     let all:Vec<Outcome> = []
+    let head=0u64;let room=0u64
     let correct=0u64;let mixed=0u64;let updates=0u64
     let used=std.Set.new<u64>()
     for line in json_lines("$root/runs/${s.id}/rewards.jsonl")? {
@@ -205,6 +206,12 @@ fn training_outcomes(root:str,s:TuneState) -> Vec<Outcome> needs {std.sys.Fs} fa
         if modern || !q.attempts.is_empty() {
             check(q.actor==s.id && (s.parent=="" || q.parent==s.parent) && q.prompt<data.len() &&
                 q.input==data[q.prompt].prompt && q.attempts.len()==8,"Wrong policy or training example")?
+            // Recreate the packet boundary and the exact policy version
+            // available when this prompt was sampled, including zero steps.
+            let cost=8u64*(q.input.len()+policy_limit(s.recipe))
+            if cost>room {room=TUNE_BATCH;head=updates}
+            check(cost<=room && q.update==head,"Stale or impossible policy update")?
+            room-=cost
             let count=0u64
             for j in 0..8u64 {
                 let initial=policy_salt(s.recipe)+(all.len()*8u64+j)*4096u64
@@ -220,6 +227,7 @@ fn training_outcomes(root:str,s:TuneState) -> Vec<Outcome> needs {std.sys.Fs} fa
         correct+=q.wins
         all.push(Outcome {prompt:q.prompt,wins:q.wins,n:q.n,update:q.update})
     }
+    if modern && s.recipe!="focused8" {check(all.len()==data.len(),"Incomplete exploration coverage")?}
     check(s.stage=="rl" && s.finished && all.len()==s.seen && s.samples==8u64*s.seen &&
         s.groups==mixed && updates==s.step && s.correct==correct,"RL evidence differs from the recorded stage")?
     all

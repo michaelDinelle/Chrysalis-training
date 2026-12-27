@@ -40,6 +40,17 @@ fn peer_questions(root:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.
     for k in 0..8u64 {check(counts[k]==EXAM_N[k],"Incomplete comparison split")?}
 }
 
+fn choice_replay(mut x:Result,row:std.json.DocNode,loss:Vec<f64>) -> (u64,u64) fails {Problem} {
+    let .Some(options)=row.get("choices") else {fail .Invalid {msg:"Missing options"}}
+    check(loss.len()==options.len(),"Mismatched option list")?
+    let lengths:Vec<u64> = []
+    let it=options.elems()
+    while it.next(options) is .Some(v) {
+        let (_,_,n)=option_input(row,v.as_str() ?? "")
+        lengths.push(n)
+    }
+    grade_options(mut x,loss.view_of(),lengths.view_of(),natural(field(row,"a"))?)?
+}
 fn grade_item(mut x:Result,row:std.json.DocNode,pred:PeerOutput) fails {Problem} {
     if x.task=="gsm8k" || x.task=="math500" {
         check(pred.nll.is_empty() && pred.responses.len()==9,"Wrong math draw count")?
@@ -49,15 +60,8 @@ fn grade_item(mut x:Result,row:std.json.DocNode,pred:PeerOutput) fails {Problem}
         let _=grade_math(mut x,guesses.slice(0,1),gold)?
         let _=grade_math(mut x,guesses.slice(1,9),gold)?
     } else {
-        let .Some(options)=row.get("choices") else {fail .Invalid {msg:"Missing options"}}
-        check(pred.responses.is_empty() && pred.nll.len()==options.len(),"Mismatched option list")?
-        let lengths:Vec<u64> = []
-        let it=options.elems()
-        while it.next(options) is .Some(v) {
-            let (_,_,n)=option_input(row,v.as_str() ?? "")
-            lengths.push(n)
-        }
-        let _=grade_options(mut x,pred.nll.view_of(),lengths.view_of(),natural(field(row,"a"))?)?
+        check(pred.responses.is_empty(),"Unexpected text on a scored choice")?
+        let _=choice_replay(mut x,row,pred.nll)?
     }
 }
 // Called only from a completed frozen comparison. Bind every response to its
@@ -130,11 +134,50 @@ fn verify_answers(root:str,dir:str,saved:Vec<Result>) needs {std.sys.Fs} fails {
             }
         } else {
             let a=std.json.decode<ChoiceAnswer>(evidence[start[k]+scores[k].n]) ?? fail .Invalid {msg:"Malformed choice"}
-            check(a.task==SUITE[k] && a.i==scores[k].n,"Misaligned choice")?
-            out.nll=move a.nll
+            verify_choice(mut scores[k],row,a)?
+            continue
         }
         grade_item(mut scores[k],row,out)?
     }
     validate_scores(scores,true)?
     check(post_counts(scores)==post_counts(saved),"Raw answers disagree with the frozen scores")?
+}
+fn verify_choice(mut score:Result,row:std.json.DocNode,a:ChoiceAnswer) fails {Problem} {
+    check(a.task==score.task && a.i==score.n,"Misaligned choice")?
+    let (raw,norm)=choice_replay(mut score,row,a.nll)?
+    check(a.prediction==raw && a.normalized==norm,"Stored choice differs from the graded likelihoods")?
+}
+// Recompute the complete private comparison from the raw greedy
+// generations and candidate NLLs. No model calls or public answers.
+fn verify_development(root:str,dir:str,item:Probe) needs {std.sys.Fs} fails {Problem} {
+    let input="$root/.cache/post"
+    let proofs=json_lines("$dir/dev-${item.ordinal}.jsonl")?
+    let math=json_lines("$input/dev.clean")?
+    let choices=json_lines("$input/choice-dev.jsonl")?
+    check(proofs.len()==math.len()+choices.len(),"Partial development evidence")?
+    let scores:Vec<Result> = []
+    for task in SUITE {scores.push(Result {task:task.clone()})}
+    for i in 0..math.len() {
+        let doc=std.json.Doc.parse(math[i]) ?? fail .Invalid {msg:"Invalid development prompt"}
+        let row=doc.root()
+        let k=if field(row,"kind")=="gsm" {0u64}else{1u64}
+        let a=std.json.decode<MathAnswer>(proofs[i]) ?? fail .Invalid {msg:"Missing development response"}
+        let predicted=canonical(final_text(a.response))
+        check(a.i==i && a.draws==1 && a.index==0 && a.task==SUITE[k] && a.answer==predicted,"Misaligned development response")?
+        let _=grade_math(mut scores[k],[predicted],canonical(math_gold(row)))?
+    }
+    let start=[0u64;8]
+    let offset=math.len()
+    for k in 2..8u64 {start[k]=offset;offset+=DEV_N[k-2u64]}
+    check(offset==proofs.len(),"Development prompt count changed")?
+    for line in choices {
+        let doc=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Invalid development choice"}
+        let row=doc.root()
+        let k=suite_index(field(row,"task"))?
+        check(k>=2 && scores[k].n<DEV_N[k-2u64],"Unexpected development item")?
+        let a=std.json.decode<ChoiceAnswer>(proofs[start[k]+scores[k].n]) ?? fail .Invalid {msg:"Bad development evidence"}
+        verify_choice(mut scores[k],row,a)?
+    }
+    validate_scores(scores,false)?
+    check(post_counts(scores)==post_counts(item.scores),"Development score does not match the stored responses")?
 }

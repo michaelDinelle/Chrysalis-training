@@ -19,8 +19,7 @@ fn published_number(i:u64) -> f64 {
     100.0*REF_HITS[i].to_f64()/EXAM_N[i].to_f64()
 }
 fn observed(r:Result) -> f64 {
-    let hits=if r.task=="arc_challenge" || r.task=="hellaswag" {r.norm}else{r.hits}
-    100.0*hits.to_f64()/r.n.to_f64()
+    100.0*primary_correct(r).to_f64()/r.n.to_f64()
 }
 fn release_index(b:Book) -> u64 {
     for i in 0..b.post.len() {
@@ -172,6 +171,44 @@ fn shared_delta(a:f64,b:f64) -> str {
     let plus=if delta>0.0 {"+"}else{""}
     "$plus${fix(delta,2)} pp"
 }
+fn benchmark_history(b:Book,last:u64) -> str {
+    let count=0u64
+    for p in b.post {if p.state.stage=="bench" {count+=1}}
+    if count<2 {return ""}
+    let out="\n\n<details>\n<summary><strong>Earlier frozen comparisons</strong></summary>\n\n"
+    out.push("Each comparison uses one checkpoint on all eight tasks. The development curves and public tests use separate splits.\n")
+    for i in 0..last {
+        let q:view PostRecord=b.post[i]
+        if q.state.stage!="bench" {continue}
+        let origin=release_origin(b,q.state.id)
+        let budget=if origin==NONE {"Unavailable base"}else if b.post[origin].state.recipe==V1_TEXT {"20B eligible text targets"}else{"${b.post[origin].state.total/V1_HOUR} h control"}
+        out.push("\n**$budget** · Evaluation `${q.state.id}`")
+        if q.state.parent!="" {out.push(" · Checkpoint `${q.state.parent}`")}
+        out.push("\n\n| Task | Chrysalis 1 | SI 1 rerun | Gap |\n| --- | ---: | ---: | ---: |\n")
+        for k in 0..8u64 {
+            let x=observed(q.scores[k])
+            let y=if q.peer.len()==8 {observed(q.peer[k])}else{NAN}
+            let peer=if finite(y) {"${fix(y,2)}%"}else{"—"}
+            out.push("| ${PUBLIC_TASKS[k]} | ${fix(x,2)}% | $peer | ${shared_delta(x,y)} |\n")
+        }
+        out.push("\n| Additional samples | Chrysalis 1 | SI 1 rerun |\n| --- | ---: | ---: |\n")
+        for (k,name) in [(0u64,"GSM8K majority @ 8"),(1u64,"MATH-500 majority @ 4"),(2u64,"MATH-500 majority @ 8"),(3u64,"MATH-500 pass @ 8")] {
+            out.push("| $name")
+            for table in [q.scores.clone(),q.peer.clone()] {
+                out.push(" | ${draw_accuracy(table,k)}")
+            }
+            out.push(" |\n")
+        }
+    }
+    out.push("\n</details>")
+    out
+}
+fn draw_accuracy(table:Vec<Result>,i:u64) -> str {
+    if table.is_empty() {return "—"}
+    let item:view Result=table[if i==0 {0u64}else{1u64}]
+    let hits=if i==1 {item.vote4}else if i==3 {item.pass8}else{item.vote8}
+    percent_text(hits,item.n)
+}
 fn public_table(b:Book) -> str {
     let j=release_index(b)
     if j==NONE {return "The public comparison is pending. Development runs stay separate."}
@@ -195,10 +232,7 @@ fn public_table(b:Book) -> str {
     for (i,title,official) in [(0u64,"GSM8K majority @ 8","23.58%"),(1u64,"MATH-500 majority @ 4","6.80%"),(2u64,"MATH-500 majority @ 8","7.20%"),(3u64,"MATH-500 pass @ 8","19.00%")] {
         let row="| $title"
         for scores in [release.scores.clone(),release.peer.clone()] {
-            if scores.is_empty() {row.push(" | —");continue}
-            let item:view Result=scores[if i==0 {0u64}else{1u64}]
-            let hits=if i==1 {item.vote4}else if i==3 {item.pass8}else{item.vote8}
-            row.push(" | ${percent_text(hits,item.n)}")
+            row.push(" | ${draw_accuracy(scores,i)}")
         }
         out.push("$row | $official |\n")
     }
@@ -206,6 +240,13 @@ fn public_table(b:Book) -> str {
     if release.state.parent!="" {out.push(" · Frozen checkpoint `${release.state.parent}`")}
     let path=release_path(b)
     if path!="" {out.push("\n\nThe frozen model follows $path.")}
+    let origin=release_origin(b,release.state.id)
+    if origin!=NONE && b.post[origin].state.recipe==V1_TEXT {
+        let base:view TuneState=b.post[origin].state
+        out.push("\n\nPretraining used **20B eligible targets** across ${base.slots} raw slots and ${base.step*V1_BATCH} model positions. ")
+        out.push("Grouped targets share positions. The token budget alone does not establish equal training compute.")
+    }
+    out.push(benchmark_history(b,j))
     out
 }
 fn updated_readme(b:Book,s:str) -> str fails {Problem} {

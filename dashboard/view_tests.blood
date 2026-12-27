@@ -140,14 +140,16 @@ test "a live release replaces all historical cards, sources and warnings togethe
 }
 
 test "a live evaluation shows a denominator but cannot create a completed point" {
-    let j=std.json.Doc.parse(r#"{"post":[{"name":"t","state":{"id":"t","recipe":"trial","stage":"rl","seen":40,"total":100,"samples":320,"step":16,"finished":false,"evaluation":{"ordinal":2,"task":"sciq","done":32,"total":1000,"scores":[{"n":22,"hits":2}]}},"checks":[{"ordinal":1,"step":8,"at":125,"elapsed":2,"finished":true,"wiki":{"tokens":1000,"hits":300,"nll":2},"scores":[{"hits":9,"norm":12,"n":224},{"hits":10,"norm":13,"n":181},{"hits":11,"norm":14,"n":299},{"hits":12,"norm":15,"n":1000},{"hits":13,"norm":16,"n":570},{"hits":14,"norm":17,"n":1024},{"hits":15,"norm":18,"n":1024},{"hits":16,"norm":19,"n":1024}]}]}]}"#)?
+    let j=std.json.Doc.parse(r#"{"post":[{"name":"t","state":{"id":"t","recipe":"trial","stage":"rl","seen":40,"total":100,"samples":320,"step":16,"finished":false,"evaluation":{"ordinal":2,"task":"sciq","done":32,"total":1000,"scores":[{"n":22,"hits":2}]}},"checks":[{"ordinal":1,"step":8,"at":125,"elapsed":2,"finished":true,"diagnostics":[0.123456,1.22,1.33,1.44,1.55],"wiki":{"tokens":1000,"hits":300,"nll":2},"scores":[{"hits":9,"norm":12,"n":224},{"hits":10,"norm":13,"n":181},{"hits":11,"norm":14,"n":299},{"hits":12,"norm":15,"n":1000},{"hits":13,"norm":16,"n":570},{"hits":14,"norm":17,"n":1024},{"hits":15,"norm":18,"n":1024},{"hits":16,"norm":19,"n":1024}]}]}]}"#)?
     let page=Page {}
     post_page(mut page,j.root(),Options {stage_axis:"step"},[])
     assert std.text.contains(page.body,"Development check 2 of 4")
     assert std.text.contains(page.body,"22 graded")
-    assert page.plots.len()==10 && page.plots[0].lines[0].data.len()==1
-    assert page.plots[0].lines[0].data[0].x==1.0
-    assert std.f64.abs(page.plots[0].lines[0].data[0].y-900.0/224.0)<1e-10
+    assert page.plots.len()==15 && page.plots[0].lines[0].data.len()==1
+    assert page.plots[0].id=="CORE" && page.plots[0].lines[0].data[0].y==0.123456
+    assert page.plots[1].id=="GSM8K" && page.plots[1].lines[0].data[0].x==1.0
+    assert std.f64.abs(page.plots[1].lines[0].data[0].y-900.0/224.0)<1e-10
+    assert page.plots[14].lines[0].data[0].y==1.55
 }
 test "long development plots never inherit the one-hour x-axis" {
     let line=Line {id:"long",label:"label",rgb:1,data:[Pt{x:10.0,y:5.0},Pt{x:180.0,y:3.0}]}
@@ -176,7 +178,7 @@ test "development charts keep honest axes before measurement and the header neve
         assert render(mut m)
         assert std.text.contains(m.page.body,"data-option='cohort'")
         if tab!="Overview" {continue}
-        assert std.text.split(m.page.body,"Awaiting evaluation").len()==11
+        assert std.text.split(m.page.body,"Awaiting evaluation").len()==16
         for plot in m.page.plots {
             assert plot.lines.is_empty()
             let v=plot.clone()

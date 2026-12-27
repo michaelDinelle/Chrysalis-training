@@ -13,6 +13,8 @@ priv extern service CUDA {
     fn sample(@ptr ids:[i32],n:i32,@ptr cu:[i32],k:i32,@ptr seeds:[i32],temp:f32,@ptr mut out:[i32]) -> i32 = "ch_sample"
     fn score(@ptr ids:[u16],n:i32,@ptr cu:[i32],k:i32,@ptr rows:[i32],@ptr labels:[u16],nr:i32,@ptr mut loss:[f32]) -> i32 = "ch_score"
     fn diagnostics() -> i32 = "ch_evaluate"
+    fn refresh(part:i32,@ptr mut out:[f64]) -> i32 = "ch_refresh"
+    fn suite(@ptr mut out:[f64]) -> i32 = "ch_suite"
     fn measure(@ptr ids:[u16],n:i32,@ptr cu:[i32],k:i32,@ptr rows:[i32],@ptr labels:[u16],nr:i32,exact:i32,@ptr mut loss:[f32]) -> i32 = "ch_measure"
     fn rollout(@ptr ids:[i32],n:i32,@ptr cu:[i32],k:i32,@ptr seeds:[i32],temp:f32,@ptr mut out:[i32],@ptr mut entropy:[f32],@ptr mut behavior:[f32]) -> i32 = "ch_rollout"
     fn reference(@ptr ids:[u16],n:i32,@ptr cu:[i32],k:i32,@ptr rows:[i32],@ptr labels:[u16],nr:i32,@ptr mut loss:[f32]) -> i32 = "ch_reference"
@@ -50,6 +52,14 @@ priv layer Device:lab.Post needs {CUDA} {
         CUDA.score(ids,ids.len().to_i32(),cu,cu.len().to_i32()-1,rows,labels,rows.len().to_i32(),mut loss)
     }
     fn diagnostics() -> i32 {CUDA.diagnostics()}
+    fn refresh(part:i32,mut out:[f64]) -> i32 {
+        if out.len()!=6 {return -1}
+        CUDA.refresh(part,mut out)
+    }
+    fn suite(mut out:[f64]) -> i32 {
+        if out.len()!=6 {return -1}
+        CUDA.suite(mut out)
+    }
     fn hits(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32 {
         if cu.len()<2 || rows.len()!=labels.len() || loss.len()!=rows.len() {return -1}
         CUDA.measure(ids,ids.len().to_i32(),cu,cu.len().to_i32()-1,rows,labels,rows.len().to_i32(),1,mut loss)

@@ -136,3 +136,29 @@ copy (
 ) to 'prompts.tsv' (format csv,header false,delimiter '\t',quote '');
 -- Monitoring only, never a source of examples or gradients.
 copy (select text from 'raw/wiki-dev.parquet') to 'wiki-dev.jsonl' (format json);
+
+-- Additional development arms. Only supervised training files are eligible.
+-- Original questions are partitioned before constructing competing responses.
+copy (
+    with candidates as (
+        select question, choices.text options, list_position(choices.label,answerKey) correct
+        from read_parquet(['raw/easy.parquet','raw/challenge.parquet','raw/cs.parquet','raw/qasc.parquet'],union_by_name=true)
+    )
+    select qa(question) q,options choices,(correct-1)::varchar a
+    from candidates
+    where correct is not null and len(options) between 2 and 8 and list_unique(options)=len(options)
+      and key_of(question) not in (select k from blocked)
+      and key_of(qa(question)) not in (select k from blocked)
+    qualify row_number() over(partition by key_of(question) order by question,options,correct)=1
+    order by q,choices
+) to 'alternatives.jsonl' (format json);
+
+-- History is context only. Each follow-up supervises the next assistant turn.
+copy (
+    select distinct list_transform(messages[1:i-1], lambda m: m.content) history, messages[i].content a
+    from read_parquet(['raw/instructions.parquet','raw/chat.parquet'],union_by_name=true),
+         unnest(range(4,len(messages)+1,2)) follow(i)
+    where list_transform(messages[1:i], lambda m: m.role)=list_transform(range(1,i+1),lambda j: if(j%2=1,'user','assistant'))
+      and list_count(list_filter(messages[1:i],lambda m: len(strip(m.content))=0))=0
+    order by history,a
+) to 'dialogue.jsonl' (format json);

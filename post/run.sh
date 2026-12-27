@@ -2,7 +2,7 @@
 # Explicit operations only. No stage submits a successor or a public score.
 set -euo pipefail
 cd "$(dirname "$0")"/..
-usage() { echo 'usage: bash post/run.sh base scratch v1 20000000000 | resume ID | validate ID 100m|...|final | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
+usage() { echo 'usage: bash post/run.sh base scratch v1 20000000000 | resume ID | validate|measure ID 100m|...|final | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
 [[ -t 0 && -t 1 && $# -ge 2 ]] || usage
 stage=$1 parent=$2 recipe=${3:-}
 token_recipe() { sed 's/^CH_SECONDS=3600$/CH_TARGETS=20000000000/' post/base.env; }
@@ -27,7 +27,7 @@ if [[ $stage == resume ]];then
     cmp "$out/source/lib/libchcuda.so" lib/v1/libchcuda.so
     check_plan "$out/source/recipe.env"
     diff -qr "$out/source/v1" v1
-    for f in .cache/post/prompts.tsv .cache/post/audits/*.clean .cache/post/omissions/*/*.bin .cache/post/*.pack .cache/post/{rl,dev}.clean;do
+    for f in .cache/post/prompts.tsv .cache/post/audits/*.clean .cache/post/omissions/*/*.bin;do
         [[ -s $f && ! $f -nt $out/source/tune ]] || { echo 'Changed input since launch. Cannot resume.' >&2;exit 1; }
     done
     recover=1
@@ -42,27 +42,27 @@ else
     [[ $# == 3 ]] || usage
 fi
 case "$stage/$recipe" in
-    validate/*) [[ $recipe == final || $recipe =~ ^[1-9][0-9]{1,4}m?$ ]] || usage ;;
-    base/v1|base/v1-text|sft/broad|sft/concise|sft/practice|sft/balanced|sft/mixed|sft/transfer|rl/loo8|rl/long8|rl/focused8|dev/greedy|bench/frozen|check/parity) ;;
+    validate/*|measure/*) [[ $recipe == final || $recipe =~ ^[1-9][0-9]{1,4}m?$ ]] || usage ;;
+    base/v1|base/v1-text|sft/broad|sft/concise|sft/practice|sft/balanced|sft/mixed|sft/transfer|sft/joint|sft/rank|rl/loo8|rl/long8|rl/focused8|dev/greedy|bench/frozen|check/parity) ;;
     *) usage ;;
 esac
 if [[ $stage == base ]]; then [[ $parent == scratch ]] || usage
 else [[ $parent =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ ]] || usage; fi
-if [[ $stage == validate ]];then
+if [[ $stage == validate || $stage == measure ]];then
     dir="$PWD/runs/$parent"
     at=$recipe; tag=${recipe%m}
     if [[ $at == final ]];then at=;tag=0;fi
     [[ -d "$dir" && ! -L "$dir" && -s "$dir/source/v1/model.cuh" && -s "$dir/source/lib/libchcuda.so" ]]
     exec env -i PATH=/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin LC_ALL=C.UTF-8 HOME="$HOME" \
-      LD_LIBRARY_PATH="$PWD/lib/v1:/usr/local/cuda/lib64" CH_RESUME="$dir" CH_OUT="$dir" CH_AT="$at" \
-      .cache/app/tune validate "$parent" "$tag"
+      LD_LIBRARY_PATH="$PWD/lib/v1:/usr/local/cuda/lib64" CH_RESUME="$dir" CH_OUT="$dir" CH_AT="$at" CH_EVAL="$PWD/data/eval.bin" \
+      .cache/app/tune "$stage" "$parent" "$tag"
 fi
 env_args=()
 if [[ $stage == base ]]; then
     verify_worker
     test "$(find .cache/post/audits -name '*.clean' -type f -size +0c |wc -l)" == 20
     test "$(find .cache/post/omissions -name '*.bin' -type f |wc -l)" == 72
-    env_args+=("CH_DATA=$PWD/data/v4" "CH_EXCLUSIONS=$PWD/.cache/post/omissions")
+    env_args+=("CH_EVAL=$PWD/data/eval.bin" "CH_DATA=$PWD/data/v4" "CH_EXCLUSIONS=$PWD/.cache/post/omissions")
     if [[ $recipe == v1-text ]];then
         bash post/production.sh check "$recover"
         env_args+=("CH_STOCK=$PWD/.cache/production")
@@ -70,6 +70,7 @@ if [[ $stage == base ]]; then
 else
     base="$PWD/runs/$parent"
     [[ -d "$base" && ! -L "$base" ]]
+    if [[ $stage != check ]];then bash post/production.sh check-post;fi
     if [[ ! -f "$base/final/model.safetensors" && -f "$base/at-3600/model.safetensors" ]];then
         [[ $stage == check ]] || usage
         checkpoint="$base/at-3600"
@@ -87,7 +88,11 @@ else
         diff -qr "$base/source/v1" v1
         env_args+=("CH_RESUME=$checkpoint" CH_OBSERVATIONS=5)
         if [[ $stage == rl ]];then env_args+=("CH_POLICY_REF=$checkpoint");fi
-        if [[ $recipe == mixed ]];then ./lab verify;fi
+        if [[ $recipe == mixed || $recipe == joint ]];then ./lab verify;fi
+        # Account for the rolling pair and a third generation in staging.
+        # The final weights link to the last generation after validation.
+        free=$(df -PB1 . |awk 'END{print $4}')
+        (( free >= (recover ? 2900000000 : 7900000000) )) || { echo 'Insufficient space for durable post-training recovery' >&2;exit 1; }
     else
         env_args+=("CH_RESUME=$base")
     fi

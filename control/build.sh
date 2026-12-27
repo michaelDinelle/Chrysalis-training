@@ -57,6 +57,8 @@ sed '/^@export/d;s/^priv extern service Zlib/pub extern service Zlib/' "$root/pr
 mkdir -p pkg/{worker,lab,tune}/lib
 cp "$root/lib/libchcuda.so" pkg/worker/lib/
 cp "$root/lib/v1/libchcuda.so" pkg/tune/lib/
+g++ -std=c++17 -fPIC -O3 -I"$root/native" -x c++ -c "$root/post/worker/suite.cc" -o pkg/tune/lib/suite.o
+ar rcs pkg/tune/lib/libchsuite.a pkg/tune/lib/suite.o
 cp -L /lib/x86_64-linux-gnu/libzstd.so.1 pkg/lab/lib/libzstd.so
 
 # Supply the SDK's frame ABI intact, dispatching through our ui.App model.

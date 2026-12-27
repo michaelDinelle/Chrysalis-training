@@ -252,6 +252,11 @@ layer ReadOnlyFixture:Post {
     fn average(last:bool) -> i32 {-1}
     fn backup(meta:[u64]) -> i32 {if meta.len()==5 && meta[0]>0 {0i32}else{-1i32}}
     fn diagnostics() -> i32 {-1}
+    fn refresh(part:i32,mut out:[f64]) -> i32 {10i32+part}
+    fn suite(mut out:[f64]) -> i32 {
+        for i in 0..6u64 {out[i]=if i==1 {0.125}else{1.0}}
+        0
+    }
     fn hits(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32 {for i in 0..loss.len() {loss[i]=0.0f32};0}
     fn rollout(ids:[i32],cu:[i32],seeds:[i32],mut out:[i32],mut entropy:[f32],mut behavior:[f32]) -> i32 {-1}
     fn reference(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32 {-1}
@@ -288,6 +293,7 @@ test "all development checks complete without a weight update or an official ans
             assert records.len()==1 && next==2 && s.evaluation.is_none()
             let p:view Probe=records[0]
             assert p.scores.len()==8 && p.scores[0].n==224 && p.scores[1].n==181
+            assert p.diagnostics.len()==5 && p.diagnostics[0]==0.125
             assert p.wiki.nll==3.0 && p.wiki.hits==0 && p.wiki.tokens>100000
             assert s.step==200 && s.seen==500 && s.targets==810000 && s.samples==0
             assert !has("$path/measurements") && !has("$path/scores")
@@ -409,7 +415,7 @@ test "a full-size disposable comparison round trips both evidence formats with s
                     }
                 } else {
                     let y=PeerOutput {i:seq,responses:[],nll:[1.0,1.5]}
-                    let a=ChoiceAnswer {i:j,task:task.clone(),prediction:0,normalized:1,nll:[1.0,1.5]}
+                    let a=ChoiceAnswer {i:j,task:task.clone(),prediction:0,normalized:if k==5 {0u64}else{1u64},nll:[1.0,1.5]}
                     responses.push("${json(y)}\n")
                     choices[k].push("${json(a)}\n")
                 }
@@ -451,20 +457,20 @@ test "a rotating sweep preserves full denominators and counts a completed sequen
             let first=score_slice(mut w,t,10,1)?
             let exact=Validation {step:10,slots:1,at:10.0}
             heldout(raw.view_of(),mut exact)?
-            assert first.bpb>0.0 && first.nats==3.0 && first.dev.len()==10
+            assert first.bpb>0.0 && first.nats==3.0 && first.dev.len()==15 && first.dev[10]==0.125 && first.changed==32767
             assert first.dev[8]==3.0 && first.dev[9]==0.0 && first.generated==405
             let next=score_slice(mut w,t,12,1)?
-            assert next.generated==501 && next.changed==1023 && next.pinned==12 && next.oldest==10
+            assert next.generated==501 && next.changed==4095 && next.pinned==12 && next.oldest==10
             assert next.bpb==first.bpb && next.dev==first.dev
             assert w.hold.ids.len()==5120 && w.hold.stops.len()==20 && w.language.len()==64 && w.science.len()==256
             let third=score_slice(mut w,t,15,1)?
             assert third.generated==597 && third.dev==next.dev && third.tick==2
             let fourth=score_slice(mut w,t,16,4)?
-            assert fourth.generated==693 && fourth.changed==771 && fourth.period==4
+            assert fourth.generated==693 && fourth.changed==2819 && fourth.period==4
             let quiet=score_slice(mut w,t,17,4)?
             assert quiet.generated==693 && quiet.changed==0 && quiet.bpb==first.bpb
             let regular=score_slice(mut w,t,18,4)?
-            assert regular.generated==789 && regular.changed==255
+            assert regular.generated==789 && regular.changed==1279
             let none=score_slice(mut w,t,19,0)?
             assert none.dev.is_empty() && none.changed==0
         }
@@ -556,11 +562,11 @@ test "a V1 base, four complete development checks and full holdouts survive reco
 }}
 
 test "answer-length weighting changes only response mass" {
-    assert answer_mass("broad",1)==1.0f32 && answer_mass("practice",384)==1.0f32
-    assert answer_mass("balanced",1)==4.0f32 && answer_mass("balanced",96)==1.0f32
-    assert answer_mass("balanced",384)==0.5f32
+    assert answer_mass(sft_recipe("broad")?.balanced,1)==1.0f32 && answer_mass(sft_recipe("practice")?.balanced,384)==1.0f32
+    assert answer_mass(sft_recipe("balanced")?.balanced,1)==4.0f32 && answer_mass(sft_recipe("balanced")?.balanced,96)==1.0f32
+    assert answer_mass(sft_recipe("balanced")?.balanced,384)==0.5f32
     let b=TuneBatch {}
-    train_doc(mut b,[0u16,20,30,40,0],3,answer_mass("balanced",2))?
+    train_doc(mut b,[0u16,20,30,40,0],3,answer_mass(sft_recipe("balanced")?.balanced,2))?
     assert b.targets==2 && b.w[0]==0.0f32 && b.w[1]==0.0f32 && b.w[2]==4.0f32 && b.w[3]==4.0f32 && b.w[4]==0.0f32
     provide {std.sys.Host} {
         if std.sys.Env.var("CH_POST_DATA") is .Some(root) {
@@ -584,7 +590,7 @@ test "continuation training rejects consumed tails and never labels the precedin
     let b=TuneBatch {}
     train_doc(mut b,d.words.view_of(),d.order[0].response,1.0f32)?
     assert b.targets==97 && b.w[31]==0.0f32 && b.w[32]==1.0f32 && b.w[128]==1.0f32 && b.w[129]==0.0f32
-    assert answer_mass("balanced",200)==answer_mass("mixed",200)
+    assert answer_mass(sft_recipe("balanced")?.balanced,200)==answer_mass(sft_recipe("mixed")?.balanced,200)
 }
 test "check continuation screening and consume only verified unused rows when an archive is supplied" {
     provide {std.sys.Host} {
@@ -620,6 +626,10 @@ test "ten fresh target crossings round trip in the ledger, never change hour ran
         for j in 0..8u64 {
             item.scores.push(Result {task:SUITE[j].clone(),n:if j<2 {DEV_MATH[j]}else{DEV_N[j-2u64]},hits:11,norm:11})
         }
+        if i==2 || i==8 {
+            item.diagnostics=[if i==2 { -0.025f64 }else{0.0f64},1.12,1.22,1.23,0.72]
+            item.diagnostic_s=52.8
+        }
         validate_point(p,item)?
         remember_holdout(mut p,Validation {step,slots,at:when,duration:1.0,bpb:1.0,tokens:5,bytes:10,per_source:Vec.filled(20,1.0f64)})?
         p.checks.push(move item)
@@ -628,6 +638,9 @@ test "ten fresh target crossings round trip in the ledger, never change hour ran
     let rows=dump(b)
     let r=parse_table(rows)?
     assert r.post[0].checks.len()==10 && r.post[0].state.seen==TEXT_BUDGET && graph(r)==before && dump(r)==rows
+    assert r.post[0].checks[0].diagnostics.is_empty()
+    assert r.post[0].checks[2].diagnostics[0]== -0.025 && r.post[0].checks[8].diagnostics[0]==0.0
+    assert try {let _=parse_table(std.text.replace(rows,"\t1.12\t1.22\t","\t\t1.22\t"))?;false} catch {_=>true}
     assert replay_point(r.post[0],250)?.step==6900
     assert try {let _=replay_point(r.post[0],900)?;false} catch {_=>true}
     let wrong=r.clone()
@@ -699,4 +712,139 @@ test "release exposure and phase horizons require complete matching evidence" {
     assert combined_screen(.None,.Some(b.clone())).is_none()
     let .Some(c)=combined_screen(.Some(a),.Some(b)) else {assert false;return}
     assert c.matches==3 && c.segments==220 && c.targets==1300
+}
+
+test "the correct continuation gains credit without scoring the prompt or crossing a choice boundary" {
+    let q=Alternative {cut:2,answer:1,options:[[0u16,51,84,91],[0u16,51,18]]}
+    let b=TuneBatch {};let w=PreferenceBatch {}
+    pair_batch(mut b,mut w,q)?
+    assert w.rows==[1i32,2,5] && w.labels==[84u16,91,18]
+    assert b.cu==[0i32,4,7] && b.targets==3
+    apply_preferences(mut b,w,[1.0f32,3.0f32,2.0f32])?
+    assert b.w==[0.0f32,-8.0,-8.0,0.0,0.0,24.0,0.0]
+    assert try {apply_preferences(mut b,w,[1.0f32])?;false} catch {_=>true}
+    assert try {let _=preference_gradient([1.0f64,2.0f64],2)?;false} catch {_=>true}
+    let g=preference_gradient([1.0f64,4.0f64,2.0f64],1)?
+    assert g[1]>1.0 && g[0]<g[2] && g[2]<0.0
+    assert std.f64.abs(g[0]+g[1]+g[2]-0.25)<1e-8
+}
+test "dialogue supervision gives the new reply all history and never a subsequent turn" {
+    let d=std.json.Doc.parse(r#"{"history":["Hello","Hi","Name one river."],"a":"Nile."}"#)?
+    let (q,a)=followup(d.root())
+    assert q=="User: Hello\nAssistant: Hi\nUser: Name one river.\nAssistant:" && a==" Nile."
+    let wrong=std.json.Doc.parse(r#"{"history":["Hello","Hi"],"a":"Nile."}"#)?
+    let (u,_)=followup(wrong.root())
+    assert u==""
+}
+test "independently screened training groups fit the packed worker with identical choice prefixes" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_AUX_DATA") is .Some(root) {
+            let d=Collection {}
+            training_options(lexicon(root)?,"$root/.cache/post",mut d)?
+            assert d.order.len()==d.alternatives.len() && d.alternatives.len()>0
+            for r in d.order {
+                assert r.n>0 && r.n<=TUNE_BATCH
+                let q:view Alternative=d.alternatives[r.start]
+                let b=TuneBatch {}
+                let w=PreferenceBatch {}
+                pair_batch(mut b,mut w,q)?
+                assert b.x.len()==r.n && w.rows.len()==b.targets && w.limits[0]==q.options.len()
+            }
+            let a=training_data("$root/.cache/post","joint")?
+            assert a.order.len()>400755
+        }
+    }
+}
+
+test "a hand-edited choice cannot disagree with its raw measurements" {
+    let item=std.json.Doc.parse(r#"{"q":"animal","task":"arc_easy","choices":["cat","elephant"],"a":"0"}"#)?
+    let v=ChoiceAnswer {i:0,task:"arc_easy",prediction:1,normalized:1,nll:[1.0,1.5]}
+    let a=Result{task:"arc_easy"}
+    assert try {verify_choice(mut a,item.root(),v)?;false} catch {_=>true}
+    let b=Result{task:"arc_easy"}
+    v.prediction=0
+    verify_choice(mut b,item.root(),v)?
+    assert b.hits==1 && b.norm==0
+}
+test "saved private quarter checks reproduce from their recorded completions" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_RECHECK_DEV") is .Some(root) {
+            let b=ledger(root)?
+            let count=0u64
+            for event in b.post {
+                let dir="$root/runs/${event.state.id}"
+                for o in event.checks {verify_development(root,dir,o)?;count+=1}
+            }
+            assert count>0
+        }
+    }
+}
+test "temporary post-training recovery can never consume unverified or final weights" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("rolling-only")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let p=std.r#test.TempDir.path(td)
+        for name in ["resume","resume.prev"] {
+            make_path("$p/$name")?
+            for f in ["commit","host","meta.json","model.safetensors","optimizer"] {
+                fresh_text("$p/$name/$f","$name-$f")?
+            }
+        }
+        assert try {release_buffers(p)?;false} catch {_=>true}
+        assert has("$p/resume.prev/commit")
+        make_path("$p/final")?
+        for f in ["meta.json","model.safetensors"] {link_file("$p/resume/$f","$p/final/$f")?}
+        fresh_text("$p/resume.prev/sampler","base-only")?
+        assert try {release_buffers(p)?;false} catch {_=>true}
+        assert has("$p/resume/optimizer")
+        std.sys.Fs.remove("$p/resume.prev/sampler")?
+        release_buffers(p)?
+        assert !has("$p/resume") && !has("$p/resume.prev")
+        assert plain_text("$p/final/model.safetensors")?=="resume-model.safetensors"
+        assert plain_text("$p/final/meta.json")?=="resume-meta.json"
+    }
+}
+test "public grading closes one production family while preserving the independent control" {
+    let b=Book {}
+    let p=PostRecord {state:TuneState {id:rid(1),parent:"",stage:"base",recipe:"v1",started:0.0,
+        total:V1_HOUR,finished:true},rate:0.5}
+    b.post.push(p.clone())
+    p.state.id=rid(2);p.state.parent=rid(1);p.state.stage="bench";p.state.recipe="frozen"
+    for k in 0..8u64 {p.scores.push(Result {task:SUITE[k].clone(),n:EXAM_N[k],hits:1,norm:1})}
+    b.post.push(p.clone())
+    let base=PostRecord {state:TuneState {id:rid(3),parent:"",stage:"base",recipe:V1_TEXT,started:0.0,
+        total:TEXT_BUDGET,targets:TEXT_BUDGET,finished:true},rate:0.5}
+    b.post.push(base.clone())
+    let fit=base.clone()
+    fit.state.id=rid(4);fit.state.parent=rid(3);fit.state.stage="sft";fit.state.recipe="mixed"
+    fit.state.step=4;fit.state.total=100
+    for j in 1..5u64 {
+        let q=Probe {ordinal:j,step:j,at:j.to_f64(),slots:j*100u64,examples:j*25u64,finished:true}
+        for k in 0..8u64 {q.scores.push(Result {task:SUITE[k].clone(),n:if k<2 {DEV_MATH[k]}else{DEV_N[k-2u64]},hits:1,norm:1})}
+        fit.checks.push(q)
+        fit.validation.push(Validation {step:j,at:j.to_f64(),slots:j*100u64,bpb:1.0})
+    }
+    b.post.push(fit.clone())
+    assert try {ungraded_candidate(b,rid(4))?;false} catch {_=>true}
+    for i in 1..11u64 {b.post[2].checks.push(Probe{ordinal:i,step:i,at:1.0,slots:i,examples:i,finished:true})}
+    ungraded_candidate(b,rid(4))?
+    fit.state.id=rid(5);fit.state.parent=rid(4);fit.state.stage="rl";fit.state.recipe="loo8"
+    b.post.push(fit)
+    assert release_origin(b,rid(5))==2
+    assert private_pick(b,2)?==3
+    b.post[4].checks[0].scores[0].hits=100
+    b.post[4].checks[3].scores[2].hits=200
+    assert private_pick(b,2)?==3
+    b.post[4].checks[3].scores[2].norm=2
+    assert private_pick(b,2)?==4
+    ungraded_candidate(b,rid(5))?
+    p.state.parent=rid(5);p.state.id=rid(6)
+    b.post.push(p)
+    assert try {ungraded_candidate(b,rid(5))?;false} catch {_=>true}
+    assert release_origin(b,rid(6))==2 && release_origin(b,rid(2))==0
+    let doc=public_table(b)
+    assert std.text.contains(doc,"20B eligible targets") && std.text.contains(doc,"Earlier frozen comparisons")
+    assert std.text.contains(doc,rid(6)) && std.text.contains(doc,rid(2))
+    b.post[3].state.parent=""
+    assert release_origin(b,rid(5))==NONE
 }

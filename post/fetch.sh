@@ -2,7 +2,11 @@
 # Public, revision-pinned inputs. No credentials or executable dataset scripts.
 set -euo pipefail
 cd "$(dirname "$0")"/..
-mkdir -p .cache/post/raw
+mkdir -p .cache/post/raw logs
+exec 7<>logs/generation.lock;flock -nx 7
+exec 8<>logs/trial.lock;flock -nx 8
+: > logs/trial.lock
+# Download into the prepared-data workspace only when no stage is live.
 cd .cache/post
 get() {
     curl -qfsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 20 --max-time 900 "$1" -o "$2"
@@ -57,3 +61,4 @@ fetch wino-dev.parquet allenai/winogrande/resolve/01e74176c63542e6b0bcb004dcdea2
 cd ../..
 (cd .cache/post && ./duckdb -init /dev/null -batch -bail :memory: <../../post/data.sql)
 ./lab prepare-post
+bash post/production.sh verify-post

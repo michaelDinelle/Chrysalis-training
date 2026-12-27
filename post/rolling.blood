@@ -67,7 +67,7 @@ struct StreamEval {
     sample:Vec<Draw> = [],cursor:u64=0,generated:u64=0,pinned:u64=0
     wiki:Vec<Language>, totals:Vec<Result>
     ticks:u64=0,spent:f64=0.0
-    first:u64=0,reviewed:u64=0
+    first:u64=0,reviewed:u64=0,diagnostics:[f64;6]=[0.0f64;6]
 }
 fn live_panels(t:Lexicon,dir:str,data:[u8]) -> StreamEval needs {std.sys.Fs} fails {Problem} {
     let q=problems(t,"$dir/dev.clean",false)?
@@ -205,12 +205,21 @@ fn score_slice(mut w:StreamEval,t:Lexicon,step:u64,period:u64) -> Rolling needs 
                 lo=hi
             }
             w.reviewed+=w.math.len()
-            updated=1023
+            check(Post.suite(mut w.diagnostics)==0,"Full initial diagnostic evaluation failed")?
+            updated=32767
         } else {
             let j=i/period
-            if i%period==0 {refresh_choices(mut w,j%256u64)?;updated|=252u64}
+            if i%period==0 {
+                refresh_choices(mut w,j%256u64)?
+                let bit=Post.refresh(0,mut w.diagnostics)
+                check(bit==10,"Live task refresh failed")?
+                updated|=252u64|(1u64<<bit.to_u64())
+            }
             if i%period==period/2u64 {
-                w.wiki[j%64u64]=language_batch(w.language[j%64u64])?;updated|=768u64
+                w.wiki[j%64u64]=language_batch(w.language[j%64u64])?
+                let bit=Post.refresh(1,mut w.diagnostics)
+                check(bit>=11 && bit<15,"Live language refresh failed")?
+                updated|=768u64|(1u64<<bit.to_u64())
             }
         }
     }
@@ -229,6 +238,10 @@ fn score_slice(mut w:StreamEval,t:Lexicon,step:u64,period:u64) -> Rolling needs 
     check(lang.tokens>0,"No measured language targets")?
     stats.dev.push(lang.nll/lang.tokens.to_f64())
     stats.dev.push(100.0*lang.hits.to_f64()/lang.tokens.to_f64())
+    for k in 1..6u64 {
+        check(finite(w.diagnostics[k]),"Nonfinite live measurement")?
+        stats.dev.push(w.diagnostics[k])
+    }
     w.ticks+=1
     stats
 }

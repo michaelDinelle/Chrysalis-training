@@ -18,20 +18,13 @@ fn has_reserve(root:str,b:Book,key:str) -> bool needs {std.sys.Fs} {
     let id=if key==RELEASE {visible_stage(root)}else{key.clone()}
     if id=="" && !b.post.is_empty() {id=b.post[b.post.len()-1u64].state.id.clone()}
     if !run_id(id) {return false}
-    let i=tune_index(b,id)
-    if i==NONE {
-        if stage_tail("$root/runs/$id") is .Some(s) && s.id==id {
-            if s.stage=="base" {return s.recipe==V1_TEXT}
-            i=tune_index(b,s.parent)
-        }
-    }
-    for _ in 0..b.post.len() {
-        if i==NONE || i>=b.post.len() {break}
-        let s:view TuneState=b.post[i].state
+    let source=id.clone()
+    if tune_index(b,id)==NONE && stage_tail("$root/runs/$id") is .Some(s) && s.id==id {
         if s.stage=="base" {return s.recipe==V1_TEXT}
-        if s.parent=="" {break}
-        i=tune_index(b,s.parent)
+        source=s.parent.clone()
     }
+    let i=release_origin(b,source)
+    if i!=NONE {return b.post[i].state.recipe==V1_TEXT}
     std.text.trim(optional_text("$root/runs/$id/source/identity"))==V1_TEXT
 }
 fn combined_screen(base:Option<QuestionReport>,extra:Option<QuestionReport>) -> Option<QuestionReport> {

@@ -68,7 +68,7 @@ Both models answer the same [eight public splits](post/data.sql) without demonst
 | --- | --- | --- |
 | Checkpoint | One frozen release | Authors’ [F16 weights](https://huggingface.co/plasmova/Superintelligence-1-GGUF/tree/4d083ae48965e014b7b140615ef62cb32f1201ad) |
 | Parameters | 390,734,174 | 72,903,699 |
-| Pretraining | 60 timed minutes on screened inputs | 20B tokens reported |
+| Pretraining | Screened V1, 1 h for the control and 20B eligible text targets for production | [20B tokens reported](https://github.com/CyberTofue/Superintelligence-1/tree/078be52ccd99e4c573dd8d702293bd53bb841727) |
 | Inference | Native CUDA on an RTX 5090 | Authors’ [llama.cpp fork](https://github.com/CyberTofue/llama.cpp/tree/05b0251a47c0bfb660ed71246c789eb80cdaadfa) on CPU |
 | Math input | Question and answer prefix | [Medium-effort chat](https://huggingface.co/plasmova/Superintelligence-1/tree/70e467888ffab559bf556237a2fb77a65d3230b5) with the authors’ [boxed-answer instruction](https://github.com/CyberTofue/Superintelligence-1/blob/078be52ccd99e4c573dd8d702293bd53bb841727/sft.py) |
 
@@ -115,7 +115,15 @@ We split original math questions into supervised, reward and development sets be
 
 The [pinned preparation script](post/fetch.sh) uses GSM8K and MATH training solutions, MetaMathQA variants, Orca Math, SmolTalk, SQuAD, ARC and CommonsenseQA. The supervised material includes synthetic solutions. The optional practice recipe adds filtered [OpenMathInstruct-2](https://huggingface.co/datasets/nvidia/OpenMathInstruct-2) by Toshniwal et al. and [QASC](https://huggingface.co/datasets/allenai/qasc) by Khot et al., both under CC BY 4.0. We select compact worked solutions whose final answer agrees with the supplied answer and turn QASC training examples into short questions. This checks the answer without guaranteeing every reasoning step. Practice uses the first shard of `train_1M`. Transfer draws additional questions from the other two shards, removing duplicates across all three. It mixes them with a pass over the source solutions, conversation and QA examples, and science questions. The balanced variant keeps practice's examples, order and learning rate. It weights each response token by the inverse square root of the response length, with a floor of six tokens in the denominator. Each batch is normalized by its total weight.
 
+Two additional supervised experiments address conversation and choice behavior. `joint` includes the extra worked solutions, masked follow-up turns and screened continuations from unused source rows. `rank` uses labeled training alternatives from ARC, CommonsenseQA and QASC with a token-averaged log-likelihood ranking loss and a positive term on the correct continuation. It also retains math and conversation examples. All alternatives are screened before the answer index is used.
+
+`loo8` allows 256 response tokens. `long8` allows 512. A follow-up `focused8` round resamples mixed-reward training prompts plus an equally sized random set of previously unanswered prompts when available. The policy samples fresh responses. Truncations and contradictory answers earn no reward. The parent log-ratio is a measured diagnostic. The public answer parser stays fixed.
+
+The checkpoint grid also shows the original 22-task CORE, MMLU, GSM8K, MATH and HumanEval reference BPBs. These diagnostics use the research evaluator on fixed weights. They do not enter candidate selection. Missing results remain blank. The public comparison uses generated answers and the multiple-choice grader described above.
+
 Each supervised and reinforcement stage pauses for read-only development checks at the first complete batch crossing 25%, 50%, 75% and 100% of the examples. The diagnostic set contains 224 GSM8K and 181 MATH training questions reserved before augmentation, plus 4,941 multiple-choice items. Development uses greedy decoding. [WikiText-103](https://huggingface.co/datasets/Salesforce/wikitext) measures next-token accuracy and loss over a [131,072-position budget](https://github.com/CyberTofue/Superintelligence-1/blob/078be52ccd99e4c573dd8d702293bd53bb841727/data.py#L467-L487) with boundary masking. Token losses depend on tokenization.
+
+For the 20B release, the candidate is one complete checkpoint selected by the mean of eight final **development** accuracies with equal weight per task. Ties keep the earlier model. Public evaluation follows that choice once. The separate one-hour research ranking uses validation BPB alone.
 
 </details>
 
@@ -169,7 +177,8 @@ Run each step explicitly in an interactive terminal. Pass the emitted run ID to 
 
 | Operation | Explicit command |
 | --- | --- |
-| Prepare inputs | `bash post/fetch.sh` |
+| Prepare inputs and verify an independent rebuild | `bash post/fetch.sh` |
+| Recheck the protected supervised, reward and evaluation splits | `bash post/production.sh check-post` |
 | Screen each release pool and check the result | `bash post/screen.sh` |
 | Replay the four original V1 checkpoints on this host | `make verify-v1` |
 | Prepare and independently screen extended source reserves | `make production-data` |
@@ -179,18 +188,24 @@ Run each step explicitly in an interactive terminal. Pass the emitted run ID to 
 | Start one continuous V1 run on screened inputs | `bash post/run.sh base scratch v1 20000000000` |
 | Resume an interrupted stage from its committed state | `bash post/run.sh resume RUN_ID` |
 | Check a saved result against the live measurement | `bash post/run.sh validate MODEL_ID final` or replace `final` with a mark in millions, e.g. `250m` |
+| Fill missing measurements on an already saved checkpoint | `bash post/run.sh measure MODEL_ID 100m` or the corresponding snapshot key |
 | Compare packed and interactive scores | `bash post/run.sh check BASE_ID parity` |
 | Supervised fine-tuning | `bash post/run.sh sft BASE_ID broad` |
 | Concise reasoning pass | `bash post/run.sh sft SFT_ID concise` |
 | Additional practice | `bash post/run.sh sft SFT_ID practice` |
 | Answer-length ablation | `bash post/run.sh sft BASE_ID balanced` |
 | Balanced plus screened, unconsumed continuations | `bash post/run.sh sft BASE_ID mixed` |
+| Joint supervised mixture | `bash post/run.sh sft BASE_ID joint` |
+| Supervised alternative ranking | `bash post/run.sh sft SFT_ID rank` |
 | Additional supervised problems | `bash post/run.sh sft SFT_ID transfer` |
 | Held-out development check | `bash post/run.sh dev MODEL_ID greedy` |
 | Verifiable reinforcement learning | `bash post/run.sh rl SFT_ID loo8` |
 | Longer response limit or adaptive training prompt allocation | `bash post/run.sh rl SFT_ID long8` or `bash post/run.sh rl RL_ID focused8` |
 | Prepare the fixed external reference on CPU | `bash post/peer.sh` |
+| Select one complete checkpoint on private development results | `./lab candidate BASE_ID` |
 | Score the frozen model once | `bash post/run.sh bench MODEL_ID frozen` |
+
+After verifying an SFT or RL checkpoint with `validate` and `./lab audit`, `./lab retire-post RUN_ID` can free the completed stage’s rolling restart buffers. It preserves the final weights, measurements and answers. Base training snapshots and interrupted stages are ineligible.
 
 The optional [reference adapter](post/peer.cpp) builds the pinned CPU inference library with CMake and a C++17 compiler. Its input contains only prompts and options. It stores ungraded outputs on the host. Finish this step before the frozen evaluation to include the same-grader comparison. The public evaluation replays raw answers and option likelihoods before accepting results. In `results.tsv`, `val-point`, `dev-point` and `peer` rows belong to their stage. These rows do not create revisions.
 

@@ -17,6 +17,7 @@ struct Probe {
     ordinal:u64,step:u64,examples:u64,slots:u64,at:f64
     elapsed:f64=0.0,task:str="",done:u64=0,total:u64=0,finished:bool=false
     wiki:Language=Language {},scores:Vec<Result> = []
+    diagnostics:Vec<f64> = [],diagnostic_s:f64=0.0
 }
 
 // The public WikiText-103 validation stream is an external diagnostic.
@@ -121,6 +122,17 @@ fn probe_tick(out:str,mut st:TuneState,mut q:Probe,task:str,n:u64,total:u64)
     tune_log(out,mut st)?
     st.evaluation=.None
 }
+fn measure_suite(mut q:Probe) -> f64 needs {Post,std.sys.Clock} fails {Problem} {
+    let start=now()
+    let values=[0.0f64;6]
+    check(q.diagnostics.is_empty() && Post.suite(mut values)==0,"Checkpoint evaluation failed")?
+    for i in 0..6u64 {
+        check(finite(values[i]) && (i==1 || values[i]>0.0),"Incomplete checkpoint metrics")?
+        if i>0 {q.diagnostics.push(values[i])}
+    }
+    q.diagnostic_s=now()-start
+    values[0]
+}
 fn evaluation_pass(t:Lexicon,dir:str,out:str,exam:bool,mut st:TuneState,ordinal:u64)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     check(!exam || (st.stage=="bench" && ordinal==0),"Official split is reserved for frozen weights")?
@@ -144,6 +156,10 @@ fn evaluation_pass(t:Lexicon,dir:str,out:str,exam:bool,mut st:TuneState,ordinal:
             probe_tick(out,mut st,mut q,"Frozen diagnostics",0,6)?
             check(Post.diagnostics()==0,"Incomplete final six-metric suite")?
         }
+    }
+    if ordinal>0 {
+        probe_tick(out,mut st,mut q,"Checkpoint metrics",0,6)?
+        let _=measure_suite(mut q)?
     }
     q.finished=true
     probe_tick(out,mut st,mut q,"Complete",8,8)?

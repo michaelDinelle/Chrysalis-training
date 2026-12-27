@@ -3,8 +3,8 @@ Package {
     entry:"tune.main"
     deps:[Dep { name:"lab",allow_ffi:true,caps:[.Clock,.Fs,.Net,.Process,.Env,.Random,.Scheduler,.Stdio] }]
     ffi:Ffi {
-        symbols:["ch_init","ch_observe","ch_v1_dry","ch_v1_open","ch_v1_batch","ch_v1_average","ch_restore","ch_recovery_slot","ch_logits","ch_update","ch_score","ch_sample","ch_measure","ch_rollout","ch_reference","ch_evaluate","ch_checkpoint","ch_close","isatty"]
-        linux:Link {lib_dirs:["lib"],libs:["chcuda"]}
+        symbols:["ch_init","ch_observe","ch_v1_dry","ch_v1_open","ch_v1_batch","ch_v1_average","ch_restore","ch_recovery_slot","ch_logits","ch_update","ch_score","ch_sample","ch_measure","ch_rollout","ch_reference","ch_evaluate","ch_suite","ch_refresh","ch_checkpoint","ch_close","isatty"]
+        linux:Link {lib_dirs:["lib"],libs:["chsuite","chcuda","stdc++"]}
     }
     batches:[Batch {name:"tune",include:["pkg/tune/*.blood"]}]
 }

@@ -149,6 +149,11 @@ fn watch_chart(past:std.json.DocNode,mut page:Page,p:std.json.DocNode,rows:Vec<S
     card(mut page,move series,unit,desc,if train {smoothing(o)}else{""},"Waiting for a logged update.",false)
 }
 fn check_value(q:std.json.DocNode,i:u64) -> f64 {
+    if i>=10 {
+        let .Some(values)=q.get("diagnostics") else {return NULL}
+        let .Some(x)=values.at(i-10u64) else {return NULL}
+        return x.as_f64() ?? NULL
+    }
     if i>=8 {
         let .Some(w)=q.get("wiki") else {return NULL}
         if !(num(w,"tokens")>0.0) {return NULL}
@@ -160,18 +165,21 @@ fn check_value(q:std.json.DocNode,i:u64) -> f64 {
     if n<=0.0 {return NULL}
     100.0*num(x,if i==2 || i==6 {"norm"}else{"hits"})/n
 }
-const WATCH_NAMES:[str;10]=["GSM8K","MATH","ARC-Challenge","SciQ","ARC-Easy","WinoGrande","HellaSwag","PIQA","WikiText-103 loss","WikiText-103 token accuracy"]
+const WATCH_NAMES:[str;15]=["GSM8K","MATH","ARC-Challenge","SciQ","ARC-Easy","WinoGrande","HellaSwag","PIQA","WikiText-103 loss","WikiText-103 token accuracy","CORE","MMLU BPB","GSM8K BPB","MATH BPB","HumanEval BPB"]
+const DISPLAY_ORDER:[u64;15]=[10u64,0,1,2,3,4,5,6,7,8,9,11,12,13,14]
+fn metric_unit(i:u64) -> str {if i==8 {"nats / token"}else if i==10 {"centered"}else if i>10 {"BPB"}else{"%"}}
+fn metric_digits(i:u64) -> u64 {if i>=10 {5u64}else if i==8 {3u64}else{2u64}}
 // The x-axis counts completed checks along one parent chain. An unrelated
 // branch, a partial tally, or a frozen public result cannot enter this plot.
-struct DevMark {x:u64,name:str,values:[f64;10]=[NULL;10]}
+struct DevMark {x:u64,name:str,values:[f64;15]=[NULL;15]}
 struct DevHistory {marks:Vec<DevMark> = [],end:u64=4}
 fn add_dev(mut h:DevHistory,q:std.json.DocNode,x:u64,label:str) {
     if count(q,"scores")!=8 {return}
     if !h.marks.is_empty() && h.marks[h.marks.len()-1u64].x>=x {return}
     let sample=DevMark {x,name:label.clone()}
-    for j in 0..10u64 {
+    for j in DISPLAY_ORDER {
         let y=check_value(q,j)
-        if !ok(y) {return}
+        if j<10 && !ok(y) {return}
         sample.values[j]=y
     }
     h.marks.push(move sample)
@@ -245,7 +253,7 @@ fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<S
             else if n==0 {"Waiting for the first complete measurement"}
             else {"Completed checks · raw measurements · ${h.marks[n-1u64].name}"}
     let id=field(s,"id")
-    let live=if !rows.is_empty() && rows[rows.len()-1u64].rolling is .Some(t) {t.dev.len()==10}else{false}
+    let live=if !rows.is_empty() && rows[rows.len()-1u64].rolling is .Some(t) {t.dev.len()>=10}else{false}
     let online=live && !opt.snapshots
     let owner=if id!="" {"${text(s,"recipe")} · ${short_id(id)} · "}else{""}
     let proposal=if online {"$owner Latest answer per item · mixed snapshots"}else{"$owner$sub"}
@@ -255,18 +263,20 @@ fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<S
     }
     page.body.push("</div>")
     page.body.push("<section class='grid watch-grid eval-grid' aria-label='Development results'>")
-    for i in 0..10u64 {
+    for i in DISPLAY_ORDER {
+        let unit=metric_unit(i)
+        let stream=online && rows[rows.len()-1u64].rolling is .Some(current) && i<current.dev.len()
         let plot=Plot {id:WATCH_NAMES[i].clone(),axis:"check",link:"checks:$id",height:125.0,points:true,
             checks:h.end,stages:Vec.filled(h.end+1u64,"")}
-        let title=if online {"${field(s,"recipe")} · ${short_id(id)}"}else{stage_identity(state)}
+        let title=if stream {"${field(s,"recipe")} · ${short_id(id)}"}else{stage_identity(state)}
         let line=Line {id:id.clone(),label:title.clone(),rgb:PINK}
-        if online {
+        if stream {
             plot.axis=opt.stage_axis.clone()
             plot.until=observed_x(s,opt.stage_axis)
             plot.link="stream:$id:${plot.axis}"
             plot.points=false;plot.checks=0
             for r in rows {
-                if r.rolling is .Some(v) && v.dev.len()==10 {
+                if r.rolling is .Some(v) && i<v.dev.len() {
                     // No synthetic points between measurements.
                     if (v.changed & (1u64<<i))==0 {continue}
                     let pos=if plot.axis=="step" {r.step.to_f64()}else if plot.axis=="slots" {r.positions.to_f64()}else{r.minute}
@@ -276,26 +286,28 @@ fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<S
         } else {
             for q in h.marks {
                 plot.stages[q.x]=q.name.clone()
-                line.data.push(Pt{x:q.x.to_f64(),y:q.values[i]})
+                if ok(q.values[i]) {line.data.push(Pt{x:q.x.to_f64(),y:q.values[i]})}
             }
         }
-        let note=if i<2 {"Greedy accuracy"}else if i==2 || i==6 {"Length-normalized accuracy"}else if i==8 {"Lower is better"}else{"Accuracy"}
+        let note=if i<2 {"Greedy accuracy"}else if i==2 || i==6 {"Length-normalized accuracy"}else if i==10 {"22 tasks · higher is better"}else if i==8 || i>10 {"Lower is better"}else{"Accuracy"}
         if i<8 && state.get("taskPlan") is .Some(plan) && plan.at(i) is .Some(task) && num(task,"dev")>0.0 {
             note.push(" · ${group(num(task,"dev"))} questions")
         }
+        if online && !stream {note.push(" · checkpoints")}
         let count=line.data.len()
         if count>=2 {
             let d=line.data[count-1u64].y-line.data[count-2u64].y
-            note.push(" · ${if d>=0.0 {"+"}else{""}}${fixed(d,if i==8 {3u64}else{2u64})}${if i!=8 {" pp"}else{""}}")
+            note.push(" · ${if d>=0.0 {"+"}else{""}}${fixed(d,metric_digits(i))}${if unit=="%" {" pp"}else{""}}")
         }
         let top=if count==0 {"<span class='devmetric emptyvalue' aria-label='No result yet'>—</span>"}
-                else {"<span class='devmetric'>${fixed(line.data[count-1u64].y,if i==8 {3u64}else{2u64})}${if i==8 {""}else{"%"}}</span>"}
+                else {"<span class='devmetric'>${fixed(line.data[count-1u64].y,metric_digits(i))}${if unit=="%" {"%"}else{""}}</span>"}
         add(mut plot,move line)
-        card(mut page,move plot,if i==8 {"nats / token"}else{"%"},note,top,"Awaiting evaluation",false)
+        let missing=if n==0 {"Awaiting evaluation"}else if flag(s,"finished") {"No measurement at these checkpoints"}else{"Awaiting checkpoint scoring"}
+        card(mut page,move plot,unit,note,top,missing,false)
     }
     page.body.push("</section>")
     if online && rows[rows.len()-1u64].rolling is .Some(last) {
-        page.body.push("<p class='foot'>Each point replaces measured examples. Every ${group(last.period.to_f64())} reports we rescore 1/256 of the choice set and 1/64 of WikiText. Each math answer uses one fixed model. The oldest is from update ${group(last.oldest.to_f64())}. The table shows full checkpoint evaluations.</p>")
+        page.body.push("<p class='foot'>Each point replaces measured examples. Every ${group(last.period.to_f64())} reports we refresh a group of complete CORE questions, a reference packet, 1/256 of the choice set and 1/64 of WikiText. Each math answer uses one fixed model. The oldest is from update ${group(last.oldest.to_f64())}. The table shows full checkpoint evaluations.</p>")
     }
     check_table(mut page,h)
 }
@@ -329,7 +341,7 @@ fn sample_details(s:std.json.DocNode) -> str {
     let .Some(weights)=a.get("sources") else {return ""}
     let seen=num(s,"seen")
     if !(seen>0.0) || weights.len()!=4 {return ""}
-    let names=if rl {["GSM8K training","MATH training","",""]}else{["Original solutions","Variants","Conversation & QA",if field(s,"recipe")=="mixed" {"Fresh continuations"}else{"Explanations"}]}
+    let names=if rl {["GSM8K training","MATH training","",""]}else{["Original solutions","Variants","Conversation & QA",if field(s,"recipe")=="mixed" || field(s,"recipe")=="joint" {"Fresh continuations"}else if field(s,"recipe")=="rank" {"Answer groups"}else{"Explanations"}]}
     let colors=["#ec6799","#5da4f9","#4bcbad","#b098fd"]
     let parts=""
     let stats=""
@@ -405,13 +417,13 @@ fn validation_chart(past:std.json.DocNode,mut page:Page,p:std.json.DocNode,s:std
     card(mut page,move plot,"BPB","Full holdout · 640 rows · 20 sources","<b class='devmetric push'>$value</b>",empty,false)
 }
 fn check_table(mut page:Page,h:DevHistory) {
-    let t="<section class='panel results checktable'><div class='heading'><h3>Development results by checkpoint</h3><span class='caption push'>Accuracy in % · Wiki loss in nats</span></div><div class='scroll'><table><thead><tr><th>Checkpoint</th>"
-    for name in ["GSM8K","MATH","ARC-C","SciQ","ARC-E","WinoGrande","HellaSwag","PIQA","Wiki loss","Wiki top-1"] {t.push("<th>$name</th>")}
+    let t="<section class='panel results checktable'><div class='heading'><h3>Development results by checkpoint</h3><span class='caption push'>CORE centered · task accuracy in % · Wiki loss in nats</span></div><div class='scroll'><table><thead><tr><th>Checkpoint</th>"
+    for i in DISPLAY_ORDER {t.push("<th>${WATCH_NAMES[i]}</th>")}
     t.push("</tr></thead><tbody>")
-    if h.marks.is_empty() {t.push("<tr><td colspan='11'>No completed development evaluations yet.</td></tr>")}
+    if h.marks.is_empty() {t.push("<tr><td colspan='16'>No completed development evaluations yet.</td></tr>")}
     for q in h.marks {
         t.push("<tr><td>${q.x} · ${esc(q.name)}</td>")
-        for j in 0..10u64 {t.push("<td>${fixed(q.values[j],if j==8 {4u64}else{2u64})}</td>")}
+        for j in DISPLAY_ORDER {t.push("<td>${if ok(q.values[j]) {fixed(q.values[j],if j==8 {4u64}else{metric_digits(j)})}else{"—"}}</td>")}
         t.push("</tr>")
     }
     page.body.push("$t</tbody></table></div></section>")
@@ -425,7 +437,7 @@ fn stage_metrics(mut page:Page,state:std.json.DocNode,p:std.json.DocNode,s:std.j
     let time=if opt.stage_axis=="slots" {"positions"}else if opt.stage_axis=="step" {"updates"}else{"minutes"}
     let title=if rl {"Training loss · policy"}else{"Training loss"}
     let unit=if base {"nats / position"}else{"nats / target"}
-    let sub=if rl {"Signed policy objective · mixed-reward groups"}else if base && is_v1(field(s,"recipe")) {"Logged objective · see the measured phase below"}else if base {"Next token · full vocabulary · raw observations"}else{"Response tokens only · raw observations"}
+    let sub=if rl {"Signed policy objective · mixed-reward groups"}else if base && is_v1(field(s,"recipe")) {"Logged objective · see the measured phase below"}else if base {"Next token · full vocabulary · raw observations"}else if field(s,"recipe")=="rank" {"Signed choice updates and response loss"}else{"Response tokens only · raw observations"}
     page.body.push("<div class='section watchtitle'><h2>${if flag(p,"paused") {"Paused experiment"}else{stage_name(key)}}</h2><span>${text(s,"recipe")} · ${short_id(field(s,"id"))}</span>${stage_controls(past,state,opt)}</div>")
     if opt.compare_error {page.body.push("<p class='caution'>Saved comparison unavailable. Retry using Compare.</p>")}
     else if opt.comparison!="" {
@@ -509,7 +521,7 @@ fn eval_schedule(state:std.json.DocNode,s:std.json.DocNode) -> str {
     let title=if stage=="base" {"Evaluation schedule"}
               else if stage=="bench" {"Frozen evaluation protocol"}
               else {"Evaluation protocol"}
-    let out="<details class='panel portalplan'><summary>$title · 8 tasks and WikiText-103</summary>"
+    let out="<details class='panel portalplan'><summary>$title · 8 tasks, WikiText-103 and checkpoint metrics</summary>"
     if state.get("post") is .Some(rows) && rows.at(stage_index(state,true)) is .Some(p) &&
         p.get("state") is .Some(base) && is_v1(field(base,"recipe")) {
         let total=num(base,"total").to_u64()
@@ -519,7 +531,7 @@ fn eval_schedule(state:std.json.DocNode,s:std.json.DocNode) -> str {
         else {for b in BUDGETS {marks.push("${release_at(total,b)/60u64}")}}
         out.push("<p>V1 validation and development checks · ${std.text.join(marks,", ")} ${if prod {"text targets"}else{"timed minutes"}}.</p>")
     }
-    out.push("<p>Supervised and RL checks run at 25%, 50%, 75% and 100% of examples. Only development data is used until a model is frozen.</p><ul>")
+    out.push("<p>Supervised and RL checks run at 25%, 50%, 75% and 100% of examples. CORE and the four reference BPBs are recorded alongside development scores. Only a frozen model receives the public comparison.</p><ul>")
     for i in 0..8u64 {
         let .Some(row)=list.at(i) else {continue}
         out.push("<li><b>${WATCH_NAMES[i]}</b>${group(num(row,"dev"))} dev · ${group(num(row,"official"))} public</li>")

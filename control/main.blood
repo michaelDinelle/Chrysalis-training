@@ -82,7 +82,10 @@ fn dispatch(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.s
     if (a=="seal-stock" || a=="verify-stock") && n==1 {verify_stock(home,a=="seal-stock")?;return}
     if a=="peer-questions" && n==1 {peer_questions(home)?;return}
     if (a=="stock" || a=="audit-stock") && n==1 {stock_release(home,a=="audit-stock")?;return}
-    if a=="prepare-post" && n==1 { prepare_post(home)?;return }
+    if a=="prepare-post" && n==1 {
+        check(live_id(home)=="" && live_post(home)=="","Cannot replace inputs during a run")?
+        prepare_post(home)?;return
+    }
     if a=="stream" && n==1 {stream(home)?;return}
     if a=="check-original" && n==1 {check_original(home,"$home/data/train")?;return}
     if a=="original" && n==1 {prepare_original(home)?;return}
@@ -98,6 +101,8 @@ fn dispatch(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.s
         log_line(compact_number(usd))?;return
     }
     if a=="audit" && n==1 {audit_recordings(home)?;audit_post(home)?;check_pages(home,ledger(home)?)?;return}
+    if a=="candidate" && n==2 {print_candidate(home,args[1])?;return}
+    if a=="retire-post" && n==2 {check_terminal()?;retire_post(home,args[1])?;return}
     if a=="record-post" && n==2 {check_terminal()?;collect_post(home,args[1])?;return}
     if a=="chart" && n==2 {std.sys.Stdio.write_out(release_chart(ledger(home)?,args[1],plain_text("$home/dashboard/logo.svg")?)?)?;return}
     if a=="graph" && n==1 {std.sys.Stdio.write_out(graph(ledger(home)?))?;return}

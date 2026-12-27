@@ -12,6 +12,8 @@ pub service Post {
     fn average(last:bool) -> i32
     fn backup(meta:[u64]) -> i32
     fn diagnostics() -> i32
+    fn suite(mut out:[f64]) -> i32
+    fn refresh(part:i32,mut out:[f64]) -> i32
     fn hits(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32
     fn rollout(ids:[i32],cu:[i32],seeds:[i32],mut out:[i32],mut entropy:[f32],mut behavior:[f32]) -> i32
     fn reference(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32
@@ -30,7 +32,7 @@ pub service Post {
 
 const TUNE_BATCH:u64=16384
 struct TuneSample { source:u64, start:u64, response:u64, n:u64 }
-struct Collection { words:Vec<u16> = [], order:Vec<TuneSample> = [] }
+struct Collection { words:Vec<u16> = [], order:Vec<TuneSample> = [],alternatives:Vec<Alternative> = [] }
 fn read_pack(mut d:Collection,path:str,source:u64,repeats:u64) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     if repeats==0 {return}
     let ids=words_le(std.sys.Fs.read(path)?.view_of())?
@@ -47,23 +49,40 @@ fn read_pack(mut d:Collection,path:str,source:u64,repeats:u64) needs {std.sys.Fs
         i+=n
     }
 }
-fn training_data(dir:str,variant:str) -> Collection needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
-    let d=Collection {}
-    let counts=match variant {
-        "broad"=>[2u64,1u64,1u64,1u64]
-        "concise"=>[4u64,1u64,1u64,0u64]
-        "practice"|"balanced"=>[4u64,1u64,1u64,0u64]
-        "transfer"=>[1u64,0u64,1u64,0u64]
+// The loader, optimizer and launch checks share a single SFT recipe.
+// The first four counts refer to the original solutions, variants, general
+// QA and long explanations. Supplemental sets retain their original order.
+struct SftRecipe {
+    copies:[u64;4],peak:f64,steps:bool=false,transfer:bool=false,balanced:bool=false,
+    dialogue:bool=false,continuations:bool=false,rank:bool=false
+}
+fn sft_recipe(name:str) -> SftRecipe fails {Problem} {
+    let main=[4u64,1u64,1u64,0u64]
+    let fine=[1u64,0u64,1u64,0u64]
+    match name {
+        "broad"=>SftRecipe {copies:[2u64,1u64,1u64,1u64],peak:0.00018}
+        "concise"=>SftRecipe {copies:main,peak:0.0001}
+        "practice"|"balanced"|"mixed"|"joint"=>SftRecipe {copies:main,peak:0.000055,steps:true,balanced:name!="practice",
+            transfer:name=="joint",dialogue:name=="joint",continuations:name=="mixed" || name=="joint"}
+        "transfer"=>SftRecipe {copies:fine,peak:0.000025,transfer:true}
+        "rank"=>SftRecipe {copies:fine,peak:0.000016,balanced:true,rank:true,dialogue:true}
         _=>fail .Invalid {msg:"Unknown SFT mixture"}
     }
+}
+fn training_data(dir:str,variant:str) -> Collection needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let d=Collection {}
+    let p=sft_recipe(variant)?
     let names=["source","variants","conversation","explain"]
-    for i in 0..4u64 {read_pack(mut d,"$dir/${names[i]}.pack",i,counts[i])?}
-    if variant=="practice" || variant=="balanced" || variant=="transfer" {
-        let extra=variant=="transfer"
-        let pool=if extra {"transfer"}else{"steps"}
-        read_pack(mut d,"$dir/$pool.pack",1,1)?
-        read_pack(mut d,"$dir/science.pack",2,if extra {1u64}else{2u64})?
+    for i in 0..4u64 {read_pack(mut d,"$dir/${names[i]}.pack",i,p.copies[i])?}
+    if p.steps {
+        read_pack(mut d,"$dir/steps.pack",1,1)?
+        read_pack(mut d,"$dir/science.pack",2,2)?
     }
+    if p.transfer {
+        read_pack(mut d,"$dir/transfer.pack",1,1)?
+        if !p.steps {read_pack(mut d,"$dir/science.pack",2,1)?}
+    }
+    if p.dialogue {read_pack(mut d,"$dir/dialogue.pack",2,1)?}
     check(!d.order.is_empty(),"Empty post-training mix")?
     shuffle_tuning(mut d.order,d.words.len())
     d
@@ -209,16 +228,111 @@ fn learn(b:TuneBatch,mut st:TuneState,rate:f64) needs {Post} fails {Problem} {
 }
 // Keep the practice sample order, steps and LR fixed. Square-root weighting
 // reduces domination by long solutions without inflating one-token targets.
-fn answer_mass(recipe:str,length:u64) -> f32 {
-    if recipe!="balanced" && recipe!="mixed" {return 1.0f32}
+fn answer_mass(balanced:bool,length:u64) -> f32 {
+    if !balanced {return 1.0f32}
     (96.0/maxn(6,length).to_f64()).sqrt().to_f32()
+}
+
+// A signed response objective for labeled TRAINING alternatives only.
+// Average each continuation's NLL over its own tokens. Cross-entropy on
+// the resulting negative losses pushes the correct sequence above the
+// others. A positive NLL term keeps the correct answer grounded.
+struct Alternative {cut:u64,answer:u64,options:Vec<Vec<u16>> = []}
+struct PreferenceBatch {
+    rows:Vec<i32> = [],labels:Vec<u16> = [],stops:Vec<u64> = []
+    limits:Vec<u64> = [],answers:Vec<u64> = []
+}
+fn training_options(t:Lexicon,dir:str,mut d:Collection) needs {std.sys.Fs} fails {Problem} {
+    for line in json_lines("$dir/alternatives.clean")? {
+        let doc=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Unparseable training choice"}
+        let row=doc.root()
+        let .Some(choices)=row.get("choices") else {fail .Invalid {msg:"Missing training options"}}
+        let prompt=field(row,"q")
+        let prefix=encode_text(t,prompt)
+        let cut=prefix.len()
+        let correct=natural(field(row,"a"))?
+        check(cut>1 && correct<choices.len() && choices.len()>=2 && choices.len()<=8,"Bad private training choice")?
+        let q=Alternative {cut,answer:correct}
+        let slots=0u64
+        let options=choices.elems()
+        while options.next(choices) is .Some(x) {
+            let suffix=std.text.trim(x.as_str() ?? "")
+            let seq=encode_text(t,"$prompt $suffix")
+            check(suffix!="" && seq.len()>cut && seq.len()<=2048 && seq.slice(0,cut)==prefix,"Training prefix mismatch")?
+            slots+=seq.len()
+            q.options.push(move seq)
+        }
+        check(slots<=TUNE_BATCH,"Training choice does not fit a single update")?
+        d.order.push(TuneSample{source:3,start:d.alternatives.len(),response:0,n:slots})
+        d.alternatives.push(move q)
+    }
+    check(!d.alternatives.is_empty(),"Missing training alternatives")?
+}
+fn pair_batch(mut b:TuneBatch,mut weights:PreferenceBatch,q:Alternative) fails {Problem} {
+    for ids in q.options {
+        let start=b.x.len()
+        train_doc(mut b,ids.view_of(),q.cut,1.0f32)?
+        for k in q.cut..ids.len() {
+            weights.rows.push((start+k-1u64).to_i32())
+            weights.labels.push(ids[k])
+        }
+        weights.stops.push(weights.rows.len())
+    }
+    weights.limits.push(weights.stops.len())
+    weights.answers.push(q.answer)
+}
+fn preference_gradient(loss:[f64],gold:u64) -> Vec<f64> fails {Problem} {
+    check(loss.len()>=2 && gold<loss.len(),"Invalid preference group")?
+    let g:Vec<f64> = []
+    let denom=0.0f64
+    let low=loss[first_min(loss)]
+    for v in loss {
+        check(finite(v) && v>=0.0,"Invalid preference NLL")?
+        let w=(low-v).exp()
+        g.push(w);denom+=w
+    }
+    for j in 0..g.len() {g[j]=(if j==gold {1.25f64}else{0.0})-g[j]/denom}
+    g
+}
+fn apply_preferences(mut b:TuneBatch,w:PreferenceBatch,loss:[f32]) fails {Problem} {
+    check(loss.len()==w.rows.len() && w.limits.len()==w.answers.len(),"Wrong preference score count")?
+    let at=0u64;let item=0u64
+    for i in 0..w.limits.len() {
+        let start=at
+        let scores:Vec<f64> = []
+        for j in item..w.limits[i] {
+            let n=w.stops[j]-at
+            check(n>0 && w.stops[j]<=loss.len(),"Incomplete training score")?
+            let sum=0.0f64
+            while at<w.stops[j] {sum+=loss[at].to_f64();at+=1}
+            scores.push(sum/n.to_f64())
+        }
+        let grad=preference_gradient(scores.view_of(),w.answers[i])?
+        at=start
+        for j in item..w.limits[i] {
+            let credit=(32.0*grad[j-item]/(w.stops[j]-at).to_f64()).to_f32()
+            while at<w.stops[j] {b.w[w.rows[at].to_u64()]=credit;at+=1}
+        }
+        item=w.limits[i]
+    }
+    check(at==loss.len(),"Unconsumed training preferences")?
+}
+fn score_preferences(mut b:TuneBatch,w:PreferenceBatch) needs {Post} fails {Problem} {
+    let ids:Vec<u16> = []
+    for x in b.x {ids.push(x.to_u16())}
+    let n=w.rows.len()
+    let loss=Vec.filled(n,0.0f32)
+    check(n>0 && Post.score(ids.view_of(),b.cu.view_of(),w.rows.view_of(),w.labels.view_of(),mut loss.slice_mut(0,n))==0,
+        "Cannot score private training alternatives")?
+    apply_preferences(mut b,w,loss.view_of())?
 }
 fn supervised(root:str,dir:str,out:str,mut st:TuneState,mode:u64) needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let t=lexicon(root)?
-    let mixed=st.recipe=="mixed"
-    let d=training_data(dir,if mixed {"balanced"}else{st.recipe.clone()})?
-    if mixed {
-        add_continuations(root,st.parent,t,mut d)?
+    let plan=sft_recipe(st.recipe)?
+    let d=training_data(dir,st.recipe)?
+    if plan.rank || plan.continuations {
+        if plan.rank {training_options(t,dir,mut d)?}
+        else {add_continuations(root,st.parent,t,mut d)?}
         shuffle_tuning(mut d.order,d.words.len())
     }
     let validation=validation_prefix(root)?
@@ -226,20 +340,23 @@ fn supervised(root:str,dir:str,out:str,mut st:TuneState,mode:u64) needs {Post,st
     let next=st.resume_next
     check(st.total==0 || st.total==d.order.len(),"SFT data changed")?
     st.total=d.order.len()
-    let peak=if st.recipe=="broad" {0.00018}else if st.recipe=="practice" || st.recipe=="balanced" || mixed {0.000055}else if st.recipe=="transfer" {0.000025}else{0.00010}
+    let peak=plan.peak
     tune_log(out,mut st)?
     while st.seen<st.total {
         let b=TuneBatch {}
+        let preferences=PreferenceBatch {}
         while st.seen<st.total {
             let r:view TuneSample=d.order[st.seen]
             if b.x.len()+r.n>TUNE_BATCH {break}
-            train_doc(mut b,d.words.slice(r.start,r.start+r.n),r.response,answer_mass(st.recipe,r.n-r.response))?
+            if plan.rank && r.response==0 {pair_batch(mut b,mut preferences,d.alternatives[r.start])?}
+            else {train_doc(mut b,d.words.slice(r.start,r.start+r.n),r.response,answer_mass(plan.balanced,r.n-r.response))?}
             st.signal.sources[r.source]+=1
             st.seen+=1
         }
         let p=st.seen.to_f64()/st.total.to_f64()
         let lr=peak*minf(1.0,0.02+p/0.035)*(1.0-0.9*maxf(0.0,(p-0.35)/0.65))
         let started=now()
+        if !preferences.rows.is_empty() {score_preferences(mut b,preferences)?}
         learn(b,mut st,lr)?
         st.signal.train_s+=now()-started
         if mode>0 {monitor_update(mut panels,t,mut st,mode)?}
@@ -283,8 +400,8 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     if args.len()==1 && args[0]=="reserve" {estimate_reserve(root_dir()?)?;return}
     if args.len()==1 && args[0]=="dry-run" {rehearse_base(root_dir()?)?;return}
     check(Post.terminal(),"An interactive rental terminal is required")?
-    if args.len()==3 && args[0]=="validate" {
-        inspect_snapshot(root_dir()?,args[1],natural(args[2])?)?
+    if args.len()==3 && (args[0]=="validate" || args[0]=="measure") {
+        inspect_snapshot(root_dir()?,args[1],natural(args[2])?,args[0]=="measure")?
         return
     }
     check(args.len()==4 && run_id(args[1]) && (run_id(args[2]) || ((args[0]=="base" || args[0]=="resume") && args[2]=="scratch")) && recipe_name(args[3]),"Expected STAGE ID PARENT RECIPE")?

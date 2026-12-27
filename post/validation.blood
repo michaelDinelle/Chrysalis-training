@@ -153,8 +153,30 @@ fn replay_point(p:PostRecord,h:u64) -> Validation fails {Problem} {
     }
     fail .Invalid {msg:"No full holdout at the requested horizon"}
 }
-fn inspect_snapshot(root:str,id:str,h:u64)
-    needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env} fails {Problem,std.sys.IoError} {
+fn observation_path(dir:str,s:TuneState,q:Probe) -> str {
+    if q.step==s.step && q.ordinal==checks_for(s.recipe) {return "$dir/final"}
+    if s.stage!="base" || q.ordinal==0 || q.ordinal>=checks_for(s.recipe) {return ""}
+    let key=snapshot_tag(s.recipe,s.total,q.ordinal-1u64)
+    "$dir/at-$key${if s.recipe==V1_TEXT {"m"}else{""}}"
+}
+// A recovered observation carries the same raw six values as an original
+// research snapshot. Only the ledger row projects into live and saved views.
+fn attach_observation(path:str,mut q:Probe,points:Vec<Validation>) needs {std.sys.Fs} fails {Problem} {
+    let meta=object(plain_text("$path/meta.json")?)
+    check(num(meta.root(),"step")==q.step.to_f64() && num(meta.root(),"tokens_seen")==q.slots.to_f64(),
+        "Saved metrics have a different checkpoint")?
+    let a=score_fields(path)?
+    let matches=false
+    for v in points {
+        if v.step==q.step && v.slots==q.slots && std.f64.abs(decimal(a[0])-v.bpb)<=1e-6 {matches=true}
+    }
+    check(matches && q.diagnostics.is_empty(),"Mismatched holdout or duplicate evaluation")?
+    for i in 1..6u64 {q.diagnostics.push(decimal(a[i]))}
+    q.diagnostic_s=decimal(plain_text("$path/eval.seconds")?)
+    check(finite(q.diagnostic_s) && q.diagnostic_s>0.0,"Missing evaluation time")?
+}
+fn inspect_snapshot(root:str,id:str,h:u64,measure:bool)
+    needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.sys.Process} fails {Problem,std.sys.IoError} {
     check(run_id(id),"Invalid release ID")?
     let dir="$root/runs/$id"
     check((std.sys.Env.var("CH_RESUME") ?? "")==dir && (std.sys.Env.var("CH_OUT") ?? "")==dir,"Wrong checkpoint")?
@@ -184,4 +206,30 @@ fn inspect_snapshot(root:str,id:str,h:u64)
     let gap=std.f64.abs(v.bpb-expected.bpb)
     log_line("$id update ${v.step} · saved ${v.bpb} BPB · recorded ${expected.bpb} BPB · delta $gap")?
     check(v.tokens==expected.tokens && gap<=1e-6,"Stored weights did not reproduce validation BPB")?
+    if !measure {return}
+    let point=NONE
+    let path=if h==0 {"$dir/final"}else{"$dir/at-$at"}
+    for i in 0..book.post[k].checks.len() {
+        let q:view Probe=book.post[k].checks[i]
+        if q.step==v.step && q.slots==v.slots && observation_path(dir,book.post[k].state,q)==path {point=i}
+    }
+    check(point!=NONE,"Cannot attach scores to a different or unavailable observation")?
+    if !book.post[k].checks[point].diagnostics.is_empty() {return}
+    if !has("$path/scores") {
+        let q=book.post[k].checks[point].clone()
+        let bp=measure_suite(mut q)?
+        check(std.f64.abs(bp-expected.bpb)<=1e-6,"Full evaluator disagrees with saved checkpoint")?
+        let fields:Vec<str> = [compact_number(bp)]
+        for n in q.diagnostics {fields.push(compact_number(n))}
+        std.sys.Fs.write_atomic("$path/eval.seconds",compact_number(q.diagnostic_s))?
+        std.sys.Fs.write_atomic("$path/scores",std.text.join(fields,"\t"))?
+    }
+    let lock=write_lock(root)?
+    defer {std.sys.Fs.close(move lock) ?? ()}
+    let current=ledger(root)?
+    check(current.key==book.key,"Results changed while evaluating. Retry using the recorded output")?
+    let scores=book.post[k].validation.clone()
+    attach_observation(path,mut book.post[k].checks[point],scores)?
+    install(root,book,"")?
+    log_line("Recorded $id · update ${v.step} · ${json(book.post[k].checks[point].diagnostics)}")?
 }
