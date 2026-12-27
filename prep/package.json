@@ -1,8 +1,0 @@
-{
-  "name": "chrysalis-inputs",
-  "dependencies": {
-    "hyparquet": "1.35.3",
-    "tokenizers": "1.0.1"
-  },
-  "private": true
-}

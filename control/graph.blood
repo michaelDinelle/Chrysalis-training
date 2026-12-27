@@ -1,0 +1,269 @@
+namespace lab
+
+// The README is a projection of the very same decision used by the services.
+const INK:str="#142c42"
+const AXIS:str="#486071"
+const GRID:str="#dbe4e9"
+const HUE:[str;4]=["#c16112","#2266bf","#8a49ae","#00775f"]
+struct Dot { x:f64,y:f64,n:u64,raw:str,id:str,rev:str,h:u64,title:str,rad:f64=0.0 }
+struct Curve { key:str, color:str, dotted:bool=false,pts:Vec<Dot> = [] }
+struct Area { left:f64,top:f64,right:f64,bot:f64,time:bool=false,small:bool=false }
+struct Tail { k:u64, y:f64 }
+
+fn coord(x:f64) -> str {
+    if x==0.0 { return "0" }
+    let n=minf(15.0,maxf(0.0,5.0-x.abs().log10().floor())).to_u64()
+    let raw=fix(x,n)
+    let j=raw.len()
+    if n>0 {
+        while j>0 && std.text.byte(raw,j-1u64)=='0' { j-=1 }
+        if j>0 && std.text.byte(raw,j-1u64)=='.' { j-=1 }
+    }
+    raw[0..j].clone()
+}
+fn stext(mut svg:str,x:f64,y:f64,text:str,size:f64,color:str,position:str,weight:u64,attr:str) {
+    svg.push("<text x=\"${coord(x)}\" y=\"${coord(y)}\" fill=\"$color\" font-size=\"${coord(size)}\" text-anchor=\"$position\" font-weight=\"$weight\" $attr>${html.escape_text(text)}</text>\n")
+}
+fn ruled(mut svg:str,x:f64,y:f64,end:f64,bottom:f64,color:str,width:f64) {
+    svg.push("<line x1=\"${coord(x)}\" y1=\"${coord(y)}\" x2=\"${coord(end)}\" y2=\"${coord(bottom)}\" stroke=\"$color\" stroke-width=\"${coord(width)}\" />\n")
+}
+fn tick_label(v:f64,n:u64) -> str {
+    let s=fix(v,n)
+    if std.text.starts_with(s,"-0.") && decimal(s)==0.0 { s[1..s.len()].clone() } else { s }
+}
+fn ticks(w:f64,n:u64) -> Vec<u64> {
+    if n<=1 { return [1u64] }
+    if w<200.0 && n>2 { return [1u64,(n+1u64)/2u64,n] }
+    let span=(n-1u64).to_f64()
+    let gap:f64=if w<200.0 { 49.0 } else if n>=100 { 67.0 } else { 61.0 }
+    let stride=(gap*span/w).ceil().to_u64()
+    for s in [1u64,2,5,10,20,25,50,100,200,250,500,1000,2000,5000,10000] {
+        if s.to_f64()*w/span>=gap { stride=s;break }
+    }
+    let out:Vec<u64> = [1u64]
+    let j=stride
+    while j<n {
+        if (j-out[out.len()-1u64]).to_f64()*w/span>=gap && (n-j).to_f64()*w/span>=gap { out.push(j) }
+        j+=stride
+    }
+    out.push(n)
+    out
+}
+fn limits(lo:f64,hi:f64,count:u64) -> Vec<f64> {
+    let span=maxf(1e-6,maxf(hi-lo,maxf(0.01,hi.abs())*0.004))
+    let goal=span*1.12/(count-1u64).to_f64()
+    let unit=std.f64.pow(10.0,goal.log10().floor())
+    let step=unit
+    for k in [1.0f64,1.2,1.5,2.0,2.5,3.0,3.5,4.0,5.0,6.0,7.0,8.0,9.0,10.0] {
+        if k*unit>=goal { step=k*unit;break }
+    }
+    let digits=maxf(0.0,minf(7.0,(-step.log10()).ceil()+1.0))
+    let quantum=std.f64.pow(10.0,-digits)
+    let base=((lo+hi-step*(count-1u64).to_f64())/(2.0*quantum)+0.5).floor()*quantum
+    let ys:Vec<f64> = []
+    for i in 0..count { ys.push(base+i.to_f64()*step) }
+    ys
+}
+fn xp(a:Area,x:f64,last:f64,end:f64) -> f64 {
+    let dx=if a.time { (x-5.0)/(end-5.0) } else if last==1.0 { 0.5 } else { (x-1.0)/(last-1.0) }
+    a.left+(a.right-a.left)*dx
+}
+fn yp(a:Area,y:f64,lo:f64,hi:f64) -> f64 { a.bot-(a.bot-a.top)*(y-lo)/(hi-lo) }
+fn score_text(r:Row,index:u64) -> str {
+    match index {
+        0=>r.val_bpb.clone()
+        1=>r.core.clone()
+        2=>r.mmlu_bpb.clone()
+        3=>r.gsm8k_bpb.clone()
+        4=>r.math_bpb.clone()
+        _=>r.humaneval_bpb.clone()
+    }
+}
+fn push_point(mut line:Curve,r:Row,metric:u64,n:u64,time:bool) {
+    let raw=score_text(r,metric)
+    let y=decimal(raw)
+    if !finite(y) { return }
+    let label=if is_reference(r) { "nanochat d6" } else { r.revision.clone() }
+    let h=integer(r.target_s)
+    let title="$label · ${h/60} min · $raw · ${r.geometry}"
+    line.pts.push(Dot {x:if time { decimal(r.seconds)/60.0 } else { n.to_f64() },y,n,raw:move raw,
+        id:r.run.clone(),rev:r.revision.clone(),h,title:move title})
+}
+fn series_for(b:Book,d:Decision,metric:u64,time:bool) -> Vec<Curve> {
+    let series:Vec<Curve> = []
+    if time {
+        let n=d.leaders.len()
+        let prev=if n>=2 { d.leaders[n-2] } else { NONE }
+        for (i,color) in [(d.reference,"#656c77"),(prev,"#8c9db2"),(d.best[3],"#1744b2")] {
+            if i==NONE { continue }
+            let g:view Series=b.series[i]
+            let line=Curve {key:g.rows[0].revision.clone(),color:color.clone(),dotted:i==d.reference}
+            for row in g.rows {
+                for j in 0..4u64 { if integer(row.target_s)==H[j] { push_point(mut line,row,metric,j+1u64,true) } }
+            }
+            if line.pts.len()>0 { series.push(move line) }
+        }
+    } else {
+        for i in 0..4u64 {
+            let line=Curve { key:"${H[i]/60}m",color:HUE[i].clone() }
+            for index in d.ordered {
+                for r in b.series[index].rows {
+                    if integer(r.target_s)==H[i] { push_point(mut line,r,metric,revision(r.revision),false) }
+                }
+            }
+            series.push(move line)
+        }
+    }
+    series
+}
+fn reflow(mut ends:Vec<Tail>,a:Area) {
+    let gap:f64=if a.time { 46.0 } else { 24.0 }
+    ends.sort_by({x,y=>x.y.cmp(y.y)})
+    let pen=a.top+12.0-gap
+    for i in 0..ends.len() { ends[i].y=maxf(ends[i].y,pen+gap);pen=ends[i].y }
+    pen=a.bot-(if a.time {17.0}else{2.0})+gap
+    for k in 0..ends.len() {
+        let i=ends.len()-k-1
+        ends[i].y=minf(ends[i].y,pen-gap)
+        pen=ends[i].y
+    }
+    ends.sort_by({x,y=>x.k.cmp(y.k)})
+}
+struct Ring { i:u64,j:u64,rad:f64 }
+fn axis_ticks(mut svg:str,a:Area,ys:Vec<f64>,last:u64,end:f64) {
+    let lo=ys[0]
+    let hi=ys[ys.len()-1]
+    let precision:u64=if a.small { 2 } else { 3 }
+    while precision<7 {
+        let equal=false
+        for i in 1..ys.len() { if tick_label(ys[i],precision)==tick_label(ys[i-1],precision) { equal=true } }
+        if !equal { break }
+        precision+=1
+    }
+    for t in ys {
+        let y=yp(a,t,lo,hi)
+        ruled(mut svg,a.left,y,a.right,y,GRID,1.0)
+        stext(mut svg,a.left-9.0,y+5.0,tick_label(t,precision),if a.small {13.5}else{14.0},AXIS,"end",500,"data-tick=\"y\"")
+    }
+    let xs:Vec<u64> = if a.time { [5u64,15,30,60] } else { ticks(a.right-a.left,last) }
+    for j in xs {
+        let x=xp(a,j.to_f64(),last.to_f64(),end)
+        ruled(mut svg,x,a.top,x,a.bot,"#eff3f6",1.0)
+        let label=if a.time { "${j}m" } else { "V$j" }
+        stext(mut svg,x,a.bot+27.0,label,14.0,AXIS,"middle",500,"data-tick=\"x\"")
+    }
+}
+fn plot(mut svg:str,b:Book,d:Decision,a:Area,metric:u64) {
+    let last:u64=1
+    for k in d.ordered { last=maxn(last,revision(b.series[k].rows[0].revision)) }
+    let leader=if d.best[3]!=NONE { b.series[d.best[3]].rows[0].revision.clone() } else { "" }
+    let series=series_for(b,d,metric,a.time)
+    let end:f64=60.0;let lower:f64=1e300;let upper:f64=-1e300
+    for l in series {
+        for p in l.pts { lower=minf(lower,p.y);upper=maxf(upper,p.y);if a.time { end=maxf(end,p.x) } }
+    }
+    if upper<lower {
+        stext(mut svg,(a.left+a.right)/2.0,(a.top+a.bot)/2.0,"No matched scores",14.0,AXIS,"middle",500,"")
+        return
+    }
+    let ys=limits(lower,upper,if a.small {3}else{5})
+    axis_ticks(mut svg,a,ys,last,end)
+    let lo=ys[0]
+    let hi=ys[ys.len()-1u64]
+    let pitch=(a.right-a.left)/maxf(1.0,last.to_f64()-1.0)
+    let r=if a.time { 3.6 } else { minf(if a.small {2.9}else{4.0},maxf(0.55,pitch*0.26)) }
+    let ends:Vec<Tail> = []
+    let rings:Vec<Ring> = []
+    for i in 0..series.len() {
+        let line:view Curve=series[i]
+        let path=""
+        let prev:u64=0
+        for j in 0..line.pts.len() {
+            let p:view Dot=line.pts[j]
+            let op=if prev!=0 && prev+1u64==p.n { "L" } else { "M" }
+            let y=yp(a,p.y,lo,hi)
+            path.push("$op${coord(xp(a,p.x,last.to_f64(),end))} ${coord(y)}")
+            prev=p.n
+            let near:u64=0;let ring:u64=0
+            for k in 0..series.len() {
+                for other in series[k].pts {
+                    if other.n==p.n && (yp(a,other.y,lo,hi)-y).abs()<2.0*r {
+                        near+=1; if k>i { ring+=1 };break
+                    }
+                }
+            }
+            let rad=if near>1 { minf(if a.time {7.0}else{maxf(r,pitch*0.42)},r*(0.62+0.46*ring.to_f64())) } else { r }
+            rings.push(Ring { i,j,rad })
+            if j+1u64==line.pts.len() { ends.push(Tail { k:i,y }) }
+        }
+        let thick:f64=if a.small { if pitch<5.0 {1.2}else{1.9} } else if line.key==leader || line.key=="60m" { 3.0 } else { 2.3 }
+        let dash=if line.dotted { " stroke-dasharray=\"1 6\"" } else { "" }
+        if std.text.contains(path,"L") {
+            svg.push("<path data-series=\"${line.key}\" d=\"$path\" fill=\"none\" stroke=\"${line.color}\" stroke-width=\"${coord(thick)}\" stroke-linejoin=\"round\" stroke-linecap=\"round\"$dash/>\n")
+        }
+    }
+    rings.sort_by({x,y=>y.rad.cmp(x.rad)})
+    for dot in rings {
+        let line:view Curve=series[dot.i]
+        let p:view Dot=line.pts[dot.j]
+        let x=coord(xp(a,p.x,last.to_f64(),end))
+        let y=coord(yp(a,p.y,lo,hi))
+        let sw=if dot.rad<1.6 { "0" } else { "0.7" }
+        svg.push("<circle cx=\"$x\" cy=\"$y\" r=\"${coord(dot.rad)}\" fill=\"${line.color}\" stroke=\"white\" stroke-width=\"$sw\" data-run=\"${p.id}\" data-revision=\"${p.rev}\" data-horizon=\"${p.h}\" data-value=\"${p.raw}\"><title>${html.escape_text(p.title)}</title></circle>\n")
+    }
+    if a.small {return}
+    reflow(mut ends,a)
+    for tail in ends {
+        let l:view Curve=series[tail.k]
+        let p:view Dot=l.pts[l.pts.len()-1u64]
+        if !a.time && p.n!=last {continue}
+        let x=xp(a,p.x,last.to_f64(),end)
+        let y=yp(a,p.y,lo,hi)
+        let name=if a.time && p.h!=3600 { "${l.key}*" } else { l.key.clone() }
+        svg.push("<path d=\"M${coord(x+3.0)} ${coord(y)} L${coord(a.right+14.0)} ${coord(tail.y)} H${coord(a.right+20.0)}\" fill=\"none\" stroke=\"${l.color}\" stroke-width=\"1.2\"/>\n")
+        if a.time {
+            let suffix=if name=="nanochat" { "" } else if l.key==leader { " · best" } else { " · prior" }
+            stext(mut svg,a.right+23.0,tail.y-4.0,"$name$suffix",14.0,if l.color=="#8c9db2" {"#536983"}else{l.color},"start",650,"data-series-label=\"model\"")
+            stext(mut svg,a.right+23.0,tail.y+16.0,tick_label(p.y,5),14.0,INK,"start",550,"")
+        } else {
+            stext(mut svg,a.right+24.0,tail.y+5.0,tick_label(p.y,5),15.0,l.color,"start",650,"data-series-label=\"horizon\"")
+        }
+    }
+}
+fn graph(b:Book) -> str {
+    let d=decide(b,cohort(b))
+    let out="<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1200\" height=\"566\" viewBox=\"0 0 1200 566\" role=\"img\" aria-labelledby=\"title desc\">\n"
+    out.push("<title id=\"title\">Chrysalis · matched training trajectories</title>\n")
+    out.push("<desc id=\"desc\">Each revision trained once from scratch on a continuous one-hour schedule. Each color shows a separate timed horizon. The scaling panel compares measured models by elapsed training time. Lower validation bits per byte at sixty minutes selects the champion. The five diagnostic panels do not select models.</desc>\n")
+    out.push("<rect width=\"1200\" height=\"566\" fill=\"#fff\" rx=\"12\"/><g font-family=\"Inter,Segoe UI,Helvetica,Arial,sans-serif\" font-variant-numeric=\"tabular-nums\">\n")
+    let divider="#d9e3eb"
+    ruled(mut out,767.0,19.0,767.0,332.0,divider,1.0)
+    ruled(mut out,20.0,348.0,1180.0,348.0,divider,1.0)
+    stext(mut out,24.0,35.0,"Validation BPB ↓",22.0,INK,"start",700,"")
+    stext(mut out,236.0,35.0,"by revision",16.0,AXIS,"start",500,"")
+    for i in 0..4u64 {
+        let x:f64=403.0+i.to_f64()*87.0
+        ruled(mut out,x,30.0,x+19.0,30.0,HUE[i],2.9)
+        stext(mut out,x+27.0,35.0,"${H[i]/60}m",15.0,HUE[i],"start",650,"")
+    }
+    out.push("<g id=\"metric-0\">\n")
+    plot(mut out,b,d,Area {left:77.0,top:72.0,right:647.0,bot:299.0},0)
+    out.push("</g>\n")
+    stext(mut out,795.0,35.0,"Scaling",22.0,INK,"start",700,"")
+    stext(mut out,907.0,35.0,"BPB ↓   ·   training time",15.0,AXIS,"start",500,"")
+    out.push("<g id=\"scaling\">\n")
+    plot(mut out,b,d,Area {left:846.0,top:72.0,right:1078.0,bot:299.0,time:true},0)
+    out.push("</g>\n")
+    let names=["CORE","MMLU","GSM8K","MATH","HumanEval"]
+    for i in 0..5u64 {
+        let x:f64=8.0+237.0*i.to_f64()
+        if i>0 { ruled(mut out,x,370.0,x,550.0,divider,1.0) }
+        stext(mut out,x+14.0,386.0,names[i],17.5,INK,"start",690,"")
+        stext(mut out,x+218.0,386.0,if i==0 {"adjusted ↑"}else{"BPB ↓"},14.0,AXIS,"end",550,"")
+        out.push("<g id=\"metric-${i+1u64}\">\n")
+        plot(mut out,b,d,Area {left:x+64.0,top:413.0,right:x+211.0,bot:514.0,small:true},i+1u64)
+        out.push("</g>\n")
+    }
+    out.push("</g></svg>\n")
+    out
+}

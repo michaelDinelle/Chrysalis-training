@@ -1,0 +1,361 @@
+namespace lab
+
+// Identical integer seeding, rejection sampling and shuffle to the reference.
+struct MT { words:[u32;624]=[0u32;624], k:u64=624 }
+@overflow(wrap)
+fn seeded(seed:u32) -> MT {
+    let mt=MT {}
+    mt.words[0]=19650218u32
+    for i in 1..624u64 {
+        let p=mt.words[i-1]
+        mt.words[i]=(p^(p>>30u32))*1812433253u32+i.to_u32()
+    }
+    let i:u64=1
+    for mult in [1664525u32,1566083941u32] {
+        let n=if mult==1664525u32 {624u64}else{623u64}
+        for _ in 0..n {
+            let p=mt.words[i-1]
+            mt.words[i]=(mt.words[i]^((p^(p>>30u32))*mult))+(if n==624 {seed}else{0u32-i.to_u32()})
+            i+=1
+            if i==624 {mt.words[0]=mt.words[623];i=1}
+        }
+    }
+    mt.words[0]=0x80000000u32
+    mt
+}
+@overflow(wrap)
+fn word(mut mt:MT) -> u32 {
+    if mt.k==624 {
+        for j in 0..624u64 {
+            let v=(mt.words[j]&0x80000000u32)|(mt.words[(j+1u64)%624u64]&0x7fffffffu32)
+            mt.words[j]=mt.words[(j+397u64)%624u64]^(v>>1u32)^(if (v&1u32)!=0u32 {0x9908b0dfu32}else{0u32})
+        }
+        mt.k=0
+    }
+    let y=mt.words[mt.k];mt.k+=1
+    y=y^(y>>11u32);y=y^((y<<7u32)&0x9d2c5680u32);y=y^((y<<15u32)&0xefc60000u32)
+    y^(y>>18u32)
+}
+fn below(mut mt:MT,n:u64) -> u64 {
+    let shift:u32=31
+    while shift>0 && (n>>(31u32-shift).to_u64())>1 {shift-=1}
+    loop {let x=(word(mut mt)>>shift).to_u64();if x<n {return x}}
+}
+fn shuffle_index(n:u64) -> Vec<u64> {
+    let mt=seeded(1337)
+    let xs:Vec<u64> = []
+    for i in 0..n {xs.push(i)}
+    for k in 1..n {let i=n-k;xs.swap(i,below(mut mt,i+1u64))}
+    xs
+}
+fn demos(n:u64,i:u64,k:u64) -> Vec<u64> {
+    let picked:Vec<u64> = []
+    if k==0 {return picked}
+    let mt=seeded(1234u32+i.to_u32())
+    let count=n-1u64
+    let threshold:u64=if k>5 {1}else{0}
+    if k>5 {while threshold<3u64*k {threshold*=4}}
+    if count<=21+threshold {
+        let pool:Vec<u64> = []
+        for j in 0..count {pool.push(j)}
+        for a in 0..k {
+            let j=below(mut mt,count-a)
+            picked.push(pool[j]);pool[j]=pool[count-a-1u64]
+        }
+    } else {
+        while picked.len()<k {
+            let j=below(mut mt,count)
+            if !picked.contains(j) {picked.push(j)}
+        }
+    }
+    for j in 0..k {if picked[j]>=i {picked[j]+=1}}
+    picked
+}
+
+const PACK_LIMIT:u64=16384
+struct Pack {
+    data:std.bytes.Bytes=std.bytes.Bytes.new()
+    header:u64=0,count:u64=0,items:u64=0,packs:u64=0,bytes:u64=0,groups:u64=0,examples:u64=0
+    ids:Vec<u16> = [],targets:Vec<u16> = [],cu:Vec<u64> = [0u64],rows:Vec<u64> = [],segments:Vec<u64> = []
+}
+fn group_start(mut p:Pack,kind:u32,n:u64,base:f64) {
+    p.header=p.data.len()
+    p.count=n;p.items=0;p.packs=0;p.bytes=0
+    p.data.resize(p.header+24u64,0)
+    p.data.put_u32_le(p.header,kind)
+    p.data.put_u32_le(p.header+4u64,n.to_u32())
+    p.data.put_u64_le(p.header+16u64,base.to_bits())
+}
+fn flush_pack(mut p:Pack) fails {Problem} {
+    if p.ids.is_empty() {return}
+    check(p.ids.len()<=PACK_LIMIT && p.targets.len()<=PACK_LIMIT && p.rows.len()==p.targets.len() && p.segments.len()%3==0,"Invalid score pack")?
+    p.data.push_u32_le(p.ids.len().to_u32())
+    p.data.push_u32_le((p.cu.len()-1u64).to_u32())
+    p.data.push_u32_le(p.targets.len().to_u32())
+    p.data.push_u32_le((p.segments.len()/3u64).to_u32())
+    for id in p.ids {p.data.push_u16_le(id)}
+    for id in p.targets {p.data.push_u16_le(id)}
+    if p.data.len()%4!=0 {p.data.push_u16_le(0)}
+    for n in p.cu {p.data.push_u32_le(n.to_u32())}
+    for n in p.rows {p.data.push_u32_le(n.to_u32())}
+    for n in p.segments {p.data.push_u32_le(n.to_u32())}
+    p.packs+=1;p.ids.clear();p.targets.clear();p.cu.clear();p.cu.push(0);p.rows.clear();p.segments.clear()
+}
+fn finish_group(mut p:Pack) fails {Problem} {
+    flush_pack(mut p)?
+    check(p.items==p.count && p.count>0 && p.packs>0,"Evaluation group size mismatch")?
+    p.data.put_u32_le(p.header+8u64,p.packs.to_u32())
+    p.data.put_u32_le(p.header+12u64,p.bytes.to_u32())
+    p.groups+=1;p.examples+=p.items
+}
+fn option_row(mut p:Pack,t:Vec<u16>,start:u64,i:u64,total:u64,gold:u64,share:bool,mut origin:u64) fails {Problem} {
+    check(start>0 && start<=t.len() && gold<total && t.len()<=PACK_LIMIT,"Malformed scored option")?
+    if !share || i==0 {
+        if p.ids.len()+t.len()>PACK_LIMIT { flush_pack(mut p)? }
+        origin=p.ids.len()
+        p.ids.append_copy(t)
+        p.cu.push(p.ids.len())
+    }
+    for j in start..t.len() {
+        p.rows.push(origin+j-1u64);p.targets.push(t[j])
+    }
+    p.segments.push(t.len()-start)
+    p.segments.push(if i==0 {total}else{0})
+    p.segments.push(gold)
+    if i==0 {p.items+=1}
+}
+fn validation_groups(root:str,t:Lexicon,mut p:Pack) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let sources=listing("$root/data/train")?
+    check(sources.len()==20,"Validation requires 20 sources")?
+    for key in sources {
+        let input=std.sys.Fs.read("$root/data/train/$key/val.bin")?
+        check(input.len()==32u64*2049u64*2u64,"Invalid held-out input $key")?
+        group_start(mut p,0,32,0.0)
+        for row in 0..32u64 {
+            if p.ids.len()+2048u64>PACK_LIMIT {flush_pack(mut p)?}
+            let base=p.ids.len()
+            let before=p.targets.len()
+            let meta:i64=0
+            for j in 0..2049u64 {
+                let id=std.bytes.load_u16_le(input.view_of(),2u64*(row*2049u64+j))
+                if id==3 {meta+=1}
+                if id==4 {meta-=1}
+                if j<2048 {
+                    if j>0 && id==0 {p.cu.push(p.ids.len())}
+                    p.ids.push(id)
+                }
+                if j>0 && meta<=0 && id!=4 && id!=2 {
+                    p.rows.push(base+j-1u64);p.targets.push(id)
+                    if id>=16 {p.bytes+=token_bytes(t,id).len()}
+                }
+            }
+            p.cu.push(p.ids.len())
+            check(p.targets.len()>before,"Empty validation row")?
+            p.segments.push(p.targets.len()-before);p.segments.push(1);p.segments.push(0)
+            p.items+=1
+        }
+        finish_group(mut p)?
+    }
+}
+
+// Match the Unicode and C0 trimming convention in the original source reader.
+fn clean(t:Lexicon,s:str) -> str {
+    let start=s.len();let end:u64=0
+    let i:u64=0
+    while i<s.len() {
+        let r=rune(t,s,i)
+        let ch=std.text.byte(s,i)
+        if r.category<3 && !(ch>=28 && ch<=31) {start=minn(start,i);end=r.next}
+        i=r.next
+    }
+    if end==0 { "" } else { s[start..end].clone() }
+}
+fn common(tokens:Vec<Vec<u16>>,right:bool) -> u64 {
+    if tokens.is_empty() {return 0}
+    let n=tokens[0].len()
+    for s in tokens {n=minn(n,s.len())}
+    for i in 0..n {
+        let v=tokens[0][if right {tokens[0].len()-1u64-i}else{i}]
+        for s in tokens {if s[if right {s.len()-1u64-i}else{i}]!=v {return i}}
+    }
+    n
+}
+fn json_lines(file:str) -> Vec<str> needs {std.sys.Fs} fails {Problem} {
+    std.text.split(std.text.trim_end(exact_text(file)?),"\n")
+}
+const BUNDLE:str="data/eval_bundle"
+struct Task { key:str,uri:str,sep:str,few:u64,language:bool,right:bool,base:f64 }
+fn task_value(entry:str,key:str) -> str {
+    for line in std.text.split(entry,"\n") {
+        let text=std.text.trim(line)
+        if std.text.starts_with(text,"$key: ") { return std.text.trim(text[key.len()+2u64..text.len()]) }
+    }
+    ""
+}
+fn tasks(root:str) -> Vec<Task> needs {std.sys.Fs} fails {Problem} {
+    let yaml=exact_text("$root/$BUNDLE/core.yaml")?
+    let metadata=std.text.split(exact_text("$root/$BUNDLE/eval_meta_data.csv")?,"\n")
+    let entries=std.text.split(std.text.replace(yaml,"\r\n","\n"),"\n-\n")
+    check(entries.len()==23 && entries[0]=="icl_tasks:","Expected 22 CORE tasks")?
+    let out:Vec<Task> = []
+    let seen:Vec<str> = []
+    for i in 1..entries.len() {
+        let item=entries[i]
+        let name=task_value(item,"label")
+        let uri=task_value(item,"dataset_uri")
+        let kind=task_value(item,"icl_task_type")
+        let delim=task_value(item,"continuation_delimiter")
+        let few=std.json.decode<Vec<u64>>(task_value(item,"num_fewshot")) ?? fail .Invalid {msg:"Invalid few-shot count"}
+        let sep=if delim=="" {" "}else{std.json.decode<str>(delim) ?? fail .Invalid {msg:"Invalid separator"}}
+        check(name!="" && !seen.contains(name) && uri!="" && !std.text.contains(uri,"..") && !std.text.starts_with(uri,"/") &&
+            few.len()==1 && (kind=="language_modeling" || kind=="schema" || kind=="multiple_choice"),"Unknown task")?
+        let base=NAN
+        for row in metadata {
+            if std.text.starts_with(row,"$name,") {
+                let cells=std.text.split(row,",")
+                check(cells.len()>=6,"Missing CORE baseline")?
+                base=decimal(cells[5])*0.01
+            }
+        }
+        check(finite(base) && base>=0.0 && base<1.0,"Invalid calibration for $name")?
+        seen.push(name.clone())
+        out.push(Task {key:move name,uri:move uri,sep:move sep,few:few[0],language:kind=="language_modeling",right:kind=="schema",base})
+    }
+    out
+}
+struct Example { answers:Vec<Vec<u16>> = [], gold:u64=0, demo:Vec<u16> = [] }
+fn question(t:Lexicon,task:Task,raw:str) -> Example fails {Problem} {
+    let doc=std.json.Doc.parse(raw) ?? fail .Invalid {msg:"Malformed CORE item"}
+    let row=doc.root()
+    let opts:Vec<str> = []
+    let ex=Example {}
+    if task.language {
+        let context="${clean(t,field(row,"context"))}${task.sep}"
+        opts.push(clean(t,context))
+        opts.push("$context${field(row,"continuation")}")
+    } else {
+        let .Some(values)=row.get(if task.right {"context_options"}else{"choices"}) else {fail .Invalid {msg:"Missing choices"}}
+        let it=values.elems()
+        while it.next(values) is .Some(v) {
+            let choice=v.as_str() ?? fail .Invalid {msg:"Invalid CORE choice"}
+            opts.push(if task.right { "$choice${task.sep}${field(row,"continuation")}" } else { "${field(row,"query")}${task.sep}$choice" })
+        }
+        check(finite(num(row,"gold")) && uint(row,"gold")<opts.len(),"Invalid gold label")?
+        ex.gold=uint(row,"gold")
+    }
+    if task.few>0 {
+        let demo=opts[if task.language {1u64}else{ex.gold}]
+        ex.demo=encode_text(t,"$demo\n\n")
+    }
+    for s in opts {ex.answers.push(encode_text(t,s))}
+    ex
+}
+fn append_question(mut p:Pack,examples:Vec<Example>,task:Task,i:u64) fails {Problem} {
+    let item:view Example=examples[i]
+    let opts:view Vec<Vec<u16>> = item.answers
+    let m=common(opts,task.right)
+    if task.language {check(m==opts[0].len() && m<opts[1].len(),"Inconsistent continuation")?}
+    let one=!task.language && !task.right
+    for z in 0..opts.len() {if opts[z].len()!=m+1u64 {one=false}}
+    let prefix:Vec<u16> = [0u16]
+    for index in demos(examples.len(),i,task.few) {
+        let demo:view Vec<u16> = examples[index].demo
+        for j in 1..demo.len() {prefix.push(demo[j])}
+    }
+    let origin:u64=0
+    let total=if task.language {1u64}else{opts.len()}
+    for j in 0..total {
+        let option:view Vec<u16> = opts[if task.language {1u64}else{j}]
+        let start=if task.right {option.len()-m}else{m}
+        let x=prefix.clone()
+        for k in 1..option.len() {x.push(option[k])}
+        option_row(mut p,x,prefix.len()-1u64+start,j,total,item.gold,one,mut origin)?
+    }
+}
+fn core_groups(root:str,t:Lexicon,mut p:Pack) needs {std.sys.Fs} fails {Problem} {
+    let questions:u64=0
+    for task in tasks(root)? {
+        let data=json_lines("$root/$BUNDLE/eval_data/${task.uri}")?
+        let n=data.len()
+        check(n>task.few,"Not enough exemplars")?
+        let batch:Vec<Example> = []
+        for i in shuffle_index(n) {batch.push(question(t,task,data[i])?)}
+        group_start(mut p,if task.language {2u32}else{1u32},n,task.base)
+        for i in 0..n {append_question(mut p,batch,task,i)?}
+        finish_group(mut p)?
+        questions+=n
+    }
+    check(questions==91037,"Incomplete CORE suite")?
+}
+fn append_bpb(t:Lexicon,mut p:Pack,ids:Vec<u16>,start:u64) fails {Problem} {
+    let omit=tail_from(ids.len(),4096)
+    check(start>omit && start<ids.len(),"Invalid reference continuation")?
+    let doc=ids.slice(omit,ids.len())
+    let at:u64=0
+    option_row(mut p,doc,start-omit,0,1,0,false,mut at)?
+    p.bytes+=decoded(t,ids.view_of()[start..ids.len()],true).len()
+}
+fn extras(root:str,t:Lexicon,mut p:Pack) needs {std.sys.Fs} fails {Problem} {
+    let d="$root/$BUNDLE/eval_data"
+    let mmlu=json_lines("$d/world_knowledge/mmlu.jsonl")?
+    check(mmlu.len()>=1000,"Missing MMLU cases")?
+    let order=shuffle_index(mmlu.len())
+    group_start(mut p,3,1000,0.0)
+    for i in 0..1000u64 {
+        let doc=object(mmlu[order[i]])
+        check(!doc.is_empty(),"Invalid MMLU")?
+        let parts=std.text.split(field(doc.root(),"query"),"\nChoices\n")
+        check(parts.len()==2,"Invalid MMLU format")?
+        let options:Vec<Vec<u16>> = []
+        for answer in std.text.split(parts[1],"\n") {
+            let off:u64=0
+            for _ in 0..3u64 {off=rune(t,answer,off).next}
+            options.push(encode_text(t,"${parts[0]}\nAnswer: ${answer[off..answer.len()]}"))
+        }
+        let gold=uint(doc.root(),"gold")
+        check(gold<options.len() && finite(num(doc.root(),"gold")),"Invalid MMLU answer")?
+        append_bpb(t,mut p,options[gold],common(options,false))?
+    }
+    finish_group(mut p)?
+    for which in ["symbolic_problem_solving/gsm8k","symbolic_problem_solving/math","programming/human_eval"] {
+        let rows=json_lines("$d/$which.jsonl")?
+        let human=which=="programming/human_eval"
+        let n=if human {164u64}else{500u64}
+        check(rows.len()>=n && (!human || rows.len()==n),"Incomplete evaluation: $which")?
+        let indexes=shuffle_index(rows.len())
+        group_start(mut p,3,n,0.0)
+        for j in 0..n {
+            let doc=object(rows[if human {j}else{indexes[j]}])
+            check(!doc.is_empty(),"Bad $which row")?
+            let row=doc.root()
+            let (prefix,rest)=if human {(field(row,"prompt"),field(row,"canonical_solution"))}
+                else if which=="symbolic_problem_solving/math" {("Problem: ${field(row,"context")}\nSolution: "," ${field(row,"chain_of_thought")}")}
+                else {("Question: ${field(row,"context")}\nAnswer: "," ${field(row,"chain_of_thought")}\n#### ${field(row,"answer")}")}
+            let ids=encode_text(t,"$prefix$rest")
+            let at:u64=0
+            let first:u64=1
+            while at<prefix.len() && first<ids.len() {
+                if ids[first]>=16 { at+=token_bytes(t,ids[first]).len() }
+                first+=1
+            }
+            append_bpb(t,mut p,ids,first)?
+        }
+        finish_group(mut p)?
+    }
+}
+fn pack_evaluation(root:str,dest:str) needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let t=lexicon(root)?
+    let p=Pack {}
+    p.data.push_u32_le(0x33455643u32)
+    p.data.push_u32_le(46)
+    validation_groups(root,t,mut p)?
+    core_groups(root,t,mut p)?
+    extras(root,t,mut p)?
+    check(p.groups==46 && p.examples==640+91037+1000+500+500+164,"Incomplete validation or diagnostics")?
+    let tmp="$dest.tmp-${std.sys.Process.pid()}"
+    let fd=std.sys.Fs.open(tmp,.CreateNew)?
+    defer { std.sys.Fs.close(move fd) ?? ();std.sys.Fs.remove(tmp) ?? () }
+    std.sys.Fs.write_all(fd,p.data.view_of())?
+    std.sys.Fs.sync(fd,.Stable)?
+    link_file(tmp,dest)?
+}

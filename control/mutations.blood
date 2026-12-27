@@ -1,0 +1,175 @@
+namespace lab
+
+fn fresh_text(p:str,s:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let fd=std.sys.Fs.open(p,.CreateNew)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    std.sys.Fs.write_all(fd,s)?
+    std.sys.Fs.sync(fd,.Stable)?
+}
+fn sync_dir(p:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(p))?
+}
+fn make_path(p:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    std.sys.Fs.make_dir_all(p)?
+    directory(p)?
+}
+fn trial_file(root:str) -> std.os.Fd from {} needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    directory(root)?
+    make_path("$root/logs")?
+    let f=std.sys.Fs.open("$root/logs/trial.lock",.ReadWriteCreateNoFollow)?
+    let valid=try {
+        let st=std.sys.Fs.stat_fd(f)?
+        st.kind==.File && st.nlink==1
+    } catch { _=>false }
+    if !valid { std.sys.Fs.close(move f)?;fail .Invalid {msg:"Invalid trial lock"} }
+    f
+}
+fn write_lock(root:str) -> std.os.Fd from {} needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    directory(root)?
+    let lock=std.sys.Fs.open(root,.ReadNonBlockNoFollow)?
+    try { std.sys.Fs.lock(lock,.Exclusive)? } catch { err=>{std.sys.Fs.close(move lock) ?? ();fail err} }
+    lock
+}
+
+fn inspect_path(path:str,top:bool) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let entries=std.sys.Fs.list_lossless(path)?
+    check(entries.invalid.len()==0,"Unsupported path encoding")?
+    for entry in entries.entries {
+        let p="$path/${entry.name}"
+        let st=std.sys.Fs.stat(p)?
+        if st.kind==.Dir { inspect_path(p,false)? }
+        else if st.kind==.Symlink {
+            check(top && (entry.name=="data" || entry.name=="tokenizer") && std.sys.Fs.read_link(p)?=="../../${entry.name}","Unexpected link in run")?
+        } else { check(st.kind==.File,"Unexpected object in run")? }
+    }
+}
+fn inspect_run(dir:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    directory(dir)?
+    let mounts=std.sys.Fs.read_text("/proc/self/mountinfo") ?? fail .Invalid {msg:"Cannot verify mounts"}
+    check(mounts!="","Cannot verify mounts")?
+    for line in std.text.split(std.text.trim(mounts),"\n") {
+        let cols=std.text.split(line," ")
+        check(cols.len()>4,"Malformed mount entry")?
+        let m=std.text.replace(std.text.replace(std.text.replace(std.text.replace(cols[4],"\\040"," "),"\\011","\t"),"\\012","\n"),"\\134","\\")
+        check(m!=dir && !std.text.starts_with(m,"$dir/"),"Mounted run subtree")?
+    }
+    inspect_path(dir,true)?
+}
+
+fn key_of(p:str) -> str needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    if !has(p) { return "" }
+    let st=std.sys.Fs.stat(p)?
+    check(st.kind==.File,"Not a regular file")?
+    "record-${st.inode}"
+}
+fn same_object(path:str,fd:std.os.Fd) -> bool needs {std.sys.Fs} fails {std.sys.IoError} {
+    let a=std.sys.Fs.stat(path)?
+    let b=std.sys.Fs.stat_fd(fd)?
+    a.kind==.Dir && b.kind==.Dir && a.inode==b.inode && a.dev==b.dev
+}
+
+// Serialize through the project directory. Keep the undo material until
+// both renames succeed. A failed restore must leave the staged run intact.
+fn install(root:str,book:Book,drop:str) needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let body=dump(book)
+    let checked=parse_table(body)?
+    let drawing=graph(checked)
+    let tsv="$root/results.tsv"
+    let svg="$root/progress.svg"
+    let stage="$root/.series-${std.sys.Process.pid()}"
+    std.sys.Fs.create_dir_mode(stage,448u32)?
+    let saved="$stage/run"
+    let moved=false;let graph_swapped=false;let complete=false
+    let backup=has(svg)
+    let unchanged=backup && optional_text(svg)==drawing
+    defer {
+        if !complete {
+            if moved { std.sys.Fs.rename(saved,drop) ?? () }
+            if graph_swapped {
+                if backup { std.sys.Fs.rename("$stage/old.svg",svg) ?? () }
+                else { std.sys.Fs.remove(svg) ?? () }
+            }
+        }
+        if complete || (!folder(saved) && !(graph_swapped && has("$stage/old.svg"))) {
+            std.sys.Fs.remove_tree(stage) ?? ()
+        }
+    }
+    fresh_text("$stage/results.tsv",body)?
+    if backup { check(std.sys.Fs.stat(svg)?.kind==.File,"Unsafe graph")? }
+    if !unchanged {
+        fresh_text("$stage/progress.svg",drawing)?
+        if backup { link_file(svg,"$stage/old.svg")? }
+    }
+    check(key_of(tsv)?==book.key,"History changed")?
+    if drop!="" {
+        let handle=std.sys.Fs.open(drop,.ReadNonBlockNoFollow)?
+        defer { std.sys.Fs.close(move handle) ?? () }
+        std.sys.Fs.rename(drop,saved)?
+        moved=true
+        check(same_object(saved,handle)?,"Run changed")?
+        inspect_run(saved)?
+    }
+    if !unchanged {
+        std.sys.Fs.rename("$stage/progress.svg",svg)?
+        graph_swapped=true
+    }
+    std.sys.Fs.rename("$stage/results.tsv",tsv)?
+    complete=true
+    sync_dir(root)?
+}
+fn remove_entry(mut b:Book,id:str) {
+    if b.matched {
+        let saved:Vec<Series> = []
+        for g in b.series {
+            if g.rows[0].run==id { continue }
+            let copy=g.clone()
+            for i in 0..copy.rows.len() { if copy.rows[i].parent==id { copy.rows[i].parent="" } }
+            saved.push(move copy)
+        }
+        b.series=move saved
+    } else {
+        let saved:Vec<Row> = []
+        for r in b.legacy {
+            if r.run==id { continue }
+            let c=r.clone()
+            if c.parent==id { c.parent="" }
+            saved.push(move c)
+        }
+        b.legacy=move saved
+    }
+}
+fn delete_run(root:str,id:str,token:str) needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    check(run_id(id) && token!="","Invalid run")?
+    directory(root)?
+    if has("$root/runs") { directory("$root/runs")? }
+    let path="$root/runs/$id"
+    let missing=std.text.starts_with(token,"record-")
+    let active=live_id(root)==id
+    let handle=std.sys.Fs.open(if missing {root}else{path},.ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close(move handle) ?? () }
+    if !missing {
+        check(identity(path)==token && same_object(path,handle)?,"Stale confirmation")?
+        inspect_run(path)?
+        std.sys.Fs.lock(handle,.ExclusiveNonBlocking)?
+    }
+    let guard=trial_file(root)?
+    defer { std.sys.Fs.close(move guard) ?? () }
+    // A controller holding the same run notices the exclusive directory
+    // lock, stops its own child and releases the training lock.
+    if active { std.sys.Fs.lock(guard,.Exclusive)? }
+    else {
+        // A distinct live job is independent of this committed revision.
+        // Never request cancellation on an unrelated directory.
+        let peer=live_id(root)
+        if peer=="" || peer==id { std.sys.Fs.lock(guard,.SharedNonBlocking)? }
+    }
+    let writer=write_lock(root)?
+    defer { std.sys.Fs.close(move writer) ?? () }
+    let b=ledger(root)?
+    let known=if b.matched { index_of(b,id)!=NONE } else { original_index(b,id)!=NONE }
+    check(known || (active && !missing && regular_len("$path/log.jsonl")>0),"Unknown run")?
+    if missing { check(!has(path) && b.key==token,"Stale confirmation")? }
+    else { check(same_object(path,handle)?,"Run changed")?;inspect_run(path)? }
+    remove_entry(mut b,id)
+    install(root,b,if missing { "" } else { path })?
+}

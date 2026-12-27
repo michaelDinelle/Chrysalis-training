@@ -1,0 +1,117 @@
+namespace lab
+
+fn median(mut xs:Vec<f64>) -> f64 {
+    if xs.is_empty() { return 0.0 }
+    xs.sort()
+    let mid=xs.len()/2u64
+    if xs.len()%2u64==0 { (xs[mid-1]+xs[mid])*0.5 } else { xs[mid] }
+}
+fn speed(t:Vec<Point>,start:u64,end:u64) -> f64 {
+    let xs:Vec<f64> = []
+    for i in start..end {
+        let p=t[i]
+        if p.step>0 && p.tokS>0.0 { xs.push(p.tokS) }
+    }
+    median(mut xs)
+}
+fn alert(mut ns:Vec<Notice>,id:str,t:f64,level:str,move msg:str) {
+    ns.push(Notice { time:iff(t,0.0),run:id.clone(),level:level.clone(),text:move msg })
+}
+fn parameter_name(x:f64) -> str {
+    if x>=1e9 { "${fix(x/1e9,1)}B" } else { "${fix(x/1e6,0)}M" }
+}
+fn event_notice(mut ns:Vec<Notice>,id:str,r:std.json.DocNode,event:str) {
+    if event=="" { return }
+    let step=comma(num(r,"step"))
+    let level=if event=="skip" { "alert" } else { "info" }
+    let msg=match event {
+        "start"=>"${uint(r,"budget_seconds")} seconds of timed training"
+        "inner"=>"Step ${uint(r,"step")} · timed training began · ${uint(r,"updates")} optimizer updates per batch"
+        "loop"=>"Step $step · loop ×${uint(r,"passes")} began on layers ${uint(r,"first")}–${uint(r,"last")}"
+        "decay_mix"=>"step $step: learning-rate decay began and the data mix switched to the decay phase"
+        "grow"=>"step $step: depth grew to ${uint(r,"layers")} layers (${parameter_name(num(r,"params"))} parameters)"
+        "tst_end"=>"step $step: the bag phase ended; plain next-token training from here"
+        "skip"=>"step $step: update skipped (${field(r,"reason")})"
+        "done"=>"training finished at step $step, ${fix(num(r,"tokens_seen")/1e9,2)}B tokens"
+        _=>return
+    }
+    alert(mut ns,id,num(r,"time"),level,move msg)
+}
+fn spans(ts:Vec<Transition>,lo:u64,hi:u64) -> bool {
+    for t in ts { if t.step>=lo && t.step<=hi { return true } }
+    false
+}
+fn alerts(mut ns:Vec<Notice>,run:Run) {
+    let t:view Vec<Point> = run.train
+    let losses:Vec<f64> = []
+    for i in 20u64..t.len() {
+        losses.clear()
+        for j in i-20u64..i { if finite(t[j].loss) { losses.push(t[j].loss) } }
+        let mid=median(mut losses)
+        for j in 0..losses.len() { losses[j]=(losses[j]-mid).abs() }
+        let mad=median(mut losses)
+        let x=t[i].loss
+        if !finite(x) { alert(mut ns,run.name,t[i].t,"alert","step ${comma(t[i].step.to_f64())}: non-finite loss") }
+        else if x>mid+6.0*(if mad>0.0 { mad } else { 0.001 }) && x>mid*1.05 {
+            alert(mut ns,run.name,t[i].t,"alert","step ${comma(t[i].step.to_f64())}: loss spike ${fix(x,3)} (recent median ${fix(mid,3)})")
+        }
+    }
+    let k:u64=13
+    while k<t.len() {
+        let last=t[k].step
+        if last<=20 || spans(run.transitions,t[k-13].step,last) { k+=1;continue }
+        let base=speed(t,k-13,k-1)
+        let limit=0.8*base
+        if !(t[k-1].tokS<limit && t[k].tokS<limit) { k+=1;continue }
+        let j=k
+        while j+1u64<t.len() && t[j+1u64].tokS<limit && !spans(run.transitions,last+1u64,t[j+1u64].step) { j+=1 }
+        let mean:f64=0.0
+        for q in k-1u64..j+1u64 { mean+=t[q].tokS }
+        mean/=(j+2u64-k).to_f64()
+        alert(mut ns,run.name,t[k-1].t,"warn","steps ${comma(t[k-1].step.to_f64())}–${comma(t[j].step.to_f64())}: ${fix(mean/1000.0,0)}k tok/s, ${fix(mean*100.0/base,0)}% of the rate before")
+        k=j+13u64
+    }
+    if run.status=="stopped" { alert(mut ns,run.name,run.last,"alert","Trial failed") }
+}
+fn marker_names(r:std.json.DocNode,sch:Schedule,width:u64,has_phase:bool) -> (str,str) {
+    let step=uint(r,"step")
+    let kind=field(r,"event")
+    if kind=="loop" {
+        let flag=if flag(r,"estimated") { " (estimated start)" } else { "" }
+        let approx=if flag!="" { "~" } else { "" }
+        let n=uint(r,"passes")
+        return ("Loop ×$n · layers ${uint(r,"first")}–${uint(r,"last")}$flag","Loop $approx×$n")
+    }
+    if kind=="precision" { return ("${field(r,"mode")} finish","BF16") }
+    if kind=="untie" { return ("Loop weights separated","Untied") }
+    if kind=="grow" { return ("Depth · ${uint(r,"layers")} layers","Depth") }
+    if kind=="width" && step>0 && !has_phase {
+        let w=uint(r,"width")
+        if w==1 { return ("Next token","Token") }
+        return ("Bags of $w","×$w")
+    }
+    if kind!="phase" { return ("","") }
+    for w in sch.widths { if w.step==step && w.width>1 { return ("Bags of ${w.width}","Bags ×${w.width}") } }
+    match field(r,"phase") {
+        "bag"=>if width>1 { ("bag phase · bags of $width","Bags") } else { ("Initial tokens","Start") }
+        "tok"=>("Next token","Token")
+        "decay_meta"=>("Data mix change","Mix")
+        "decay"=>("Untagged text","No tags")
+        _=>("","")
+    }
+}
+fn markers(mut out:Run,log:std.json.DocNode,width:u64,phases:Vec<u64>) {
+    let it=log.elems()
+    while it.next(log) is .Some(r) {
+        if !r.get("event").is_some() || !finite(num(r,"step")) || !finite(num(r,"time")) { continue }
+        let step=uint(r,"step")
+        let (title,short)=marker_names(r,out.schedule,width,phases.contains(step))
+        if title=="" { continue }
+        let tokens=token_slots(out.schedule,0,step)
+        for p in out.train {
+            if p.step>=step { break }
+            if finite(p.tokens) { tokens=p.tokens.to_u64()+token_slots(out.schedule,p.step+1u64,step) }
+        }
+        out.transitions.push(Transition {step,t: num(r,"time"),tokens,elapsed:num(r,"elapsed"),phase:field(r,"phase"),label:move title,short:move short})
+    }
+}

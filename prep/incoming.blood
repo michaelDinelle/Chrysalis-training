@@ -1,0 +1,169 @@
+namespace lab
+
+struct Shard { file:str,size:u64,url:str }
+struct Incoming {
+    files:Vec<Shard>,next:u64=0,folder:str,path:str="",format:str,name:str
+    idx:parquet.Index=parquet.Index {leaves:[],groups:[],rows:0}
+    group:u64=0,row:u64=0,columns:Vec<Column> = []
+    offset:u64=0,decoder:std.compress.zstd.Decoder=std.compress.zstd.Decoder.new()
+    text:Vec<u8> = [],paused:bool=false
+}
+fn pull(url:str,tmp:str,limit:u64) needs {std.sys.Process} fails {Problem,std.sys.IoError} {
+    let _=command("curl",["-qfsSL","--proto","=https","--proto-redir","=https","--connect-timeout","18",
+        "--retry","4","--max-time","600","--max-filesize","$limit","-o",tmp.clone(),"--",url.clone()],"")?
+}
+fn catalog(root:str,source:Source) -> str needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let pin=revision_id(source.repo)
+    check(pin!="","No source revision")?
+    let dir="$root/.cache/v4/catalog"
+    make_path(dir)?
+    let path="$dir/$pin"
+    if has(path) {return plain_text(path)?}
+    let tmp="$path.partial"
+    defer {std.sys.Fs.remove(tmp) ?? ()}
+    pull("https://huggingface.co/api/datasets/${source.repo}/revision/$pin?blobs=true",tmp,134217728)?
+    let d=object(plain_text(tmp)?)
+    check(!d.is_empty() && field(d.root(),"sha")==pin,"Wrong dataset revision")?
+    let .Some(files)=d.root().get("siblings") else {fail .Invalid {msg:"Invalid source listing"}}
+    let it=files.elems()
+    let rows:Vec<str> = []
+    while it.next(files) is .Some(f) {
+        rows.push("[${json(field(f,"rfilename"))},${uint(f,"size")}]")
+    }
+    let body="[${std.text.join(rows,",")}]"
+    std.sys.Fs.write_atomic(path,body)?
+    body
+}
+fn allowed_prefixes(source:Source) -> Vec<str> {
+    if source.name=="dclm" {return ["global-shard_"]}
+    if source.name=="reason_omi2" {return ["data/train-"]}
+    if source.name=="tpt" {return ["math-thinking-qwen/math_qwen_no_think_dataset_filtered."]}
+    if source.field=="message" {
+        let bits=std.text.split(source.files[0],"-")
+        return ["${bits[0]}-"]
+    }
+    let prefixes:Vec<str> = []
+    for f in source.files {
+        let end=std.text.rfind(f,"/") ?? NONE
+        let dir=if end==NONE {""}else{f[0..end+1u64].clone()}
+        if !prefixes.contains(dir) {prefixes.push(move dir)}
+    }
+    prefixes
+}
+fn ordered(source:Source,index:str,validation:bool,fresh:bool) -> Vec<Shard> fails {Problem} {
+    let doc=object(index)
+    check(!doc.is_empty() && doc.root().is_array(),"Missing shard catalog")?
+    let files=doc.root()
+    let it=files.elems()
+    let sizes=std.Map.new<str,u64>()
+    let extra:Vec<str> = []
+    let prefix=allowed_prefixes(source)
+    let ext=if source.name=="dclm" {".jsonl.zst"}else{".parquet"}
+    while it.next(files) is .Some(entry) {
+        let .Some(raw)=entry.at(0) else {continue}
+        let .Some(count)=entry.at(1) else {continue}
+        let f=raw.as_str() ?? ""
+        if std.text.contains(f,"..") || !std.text.ends_with(f,ext) || std.text.starts_with(f,"/") {continue}
+        let allowed=false
+        for p in prefix {if std.text.starts_with(f,p) {allowed=true}}
+        if !allowed {continue}
+        let n=count.as_u64() ?? 0u64
+        check(n>0 && !sizes.lookup(f).is_some(),"Bad source entry $f")?
+        if !source.files.contains(f) {extra.push(f.clone())}
+        sizes.insert(move f,n)
+    }
+    let chosen:Vec<str> = []
+    for i in 0..source.files.len() {
+        let f=source.files[i]
+        check(sizes.lookup(f).is_some(),"Missing pinned file $f")?
+        if source.files.len()==1 || (i==0)==validation {chosen.push(f.clone())}
+    }
+    if fresh && !validation {extra.sort();chosen.append_cloned(extra)}
+    let result:Vec<Shard> = []
+    let pin=revision_id(source.repo)
+    for name in chosen {
+        result.push(Shard {file:name.clone(),size:sizes.get(name) ?? 0u64,url:"https://huggingface.co/datasets/${source.repo}/resolve/$pin/$name"})
+    }
+    result
+}
+fn fetch_shard(s:Shard,path:str) needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    if has(path) {check(plain_file(path)?.len==s.size,"Truncated cached shard")?;return}
+    let tmp="$path.part"
+    defer {std.sys.Fs.remove(tmp) ?? ()}
+    pull("${s.url}?download=true",tmp,s.size)?
+    check(plain_file(tmp)?.len==s.size,"Incomplete shard ${s.file}")?
+    std.sys.Fs.rename(tmp,path)?
+}
+fn input_stream(root:str,source:Source,validation:bool,fresh:bool) -> Incoming needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let dir="$root/.cache/v4/inbox"
+    make_path(dir)?
+    let files=ordered(source,catalog(root,source)?,validation,fresh)?
+    Incoming {files:move files,folder:dir,format:source.field.clone(),name:source.name.clone()}
+}
+fn release_input(mut r:Incoming) needs {std.sys.Fs} fails {std.sys.IoError} {
+    if r.path!="" {std.sys.Fs.remove(r.path)?;r.path=""}
+    r.idx=parquet.Index {leaves:[],groups:[],rows:0}
+    r.row=0;r.columns.clear();r.group=0
+    r.text.clear();r.offset=0;r.paused=false
+}
+fn next_input(mut r:Incoming) -> bool needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    release_input(mut r)?
+    if r.next>=r.files.len() {return false}
+    let f:view Shard=r.files[r.next]
+    let filename="${r.folder}/${r.name}_${std.hash.xxh64(f.file,0)}"
+    fetch_shard(f,filename)?
+    if std.text.ends_with(f.file,".parquet") {r.idx=load_index(filename)?}
+    else {
+        r.decoder=std.compress.zstd.Decoder.with_options(std.compress.zstd.DecodeOptions {max_out:34359738368u64,max_window:134217728u64})
+    }
+    r.path=move filename
+    r.next+=1
+    true
+}
+fn dclm_line(mut r:Incoming) -> Option<Document> needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let size=r.files[r.next-1u64].size
+    loop {
+        let end=r.row
+        while end<r.text.len() && r.text[end]!=10 {end+=1}
+        if end<r.text.len() || (r.paused && end>r.row) {
+            let start=r.row
+            r.row=end+1u64
+            if start==end {continue}
+            let d=std.json.Doc.parse_bytes(r.text.view_of()[start..end]) ?? fail .Invalid {msg:"Invalid DCLM line"}
+            let s=field(d.root(),"text")
+            return .Some(document(move s,authority(field(d.root(),"url"))))
+        }
+        if r.paused {return .None}
+        r.text=r.text.slice(r.row,r.text.len());r.row=0
+        if r.offset==size {
+            let _=r.decoder.finish_reuse(mut r.text) ?? fail .Invalid {msg:"Truncated Zstd input"}
+            r.paused=true
+        } else {
+            let n=minn(size-r.offset,1048576)
+            let fd=std.sys.Fs.open(r.path,.ReadNonBlockNoFollow)?
+            defer {std.sys.Fs.close(move fd) ?? ()}
+            let input=std.bytes.Bytes.new()
+            exactly(fd,r.offset,n,mut input)?
+            r.decoder.push(input.view_of(),mut r.text) ?? fail .Invalid {msg:"Bad DCLM data"}
+            r.offset+=n
+        }
+    }
+}
+fn next_document(mut r:Incoming,t:Lexicon) -> Option<Document> needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    loop {
+        if r.path=="" && !next_input(mut r)? {return .None}
+        let doc=if r.name=="dclm" {
+            let .Some(value)=dclm_line(mut r)? else {release_input(mut r)?;continue}
+            value
+        } else {
+            if r.group==0 || r.row>=r.idx.groups[r.group-1].num_rows.to_u64() {
+                if r.group==r.idx.groups.len() {release_input(mut r)?;continue}
+                r.columns=projected(r.path,r.format,r.idx,r.group)?
+                r.group+=1;r.row=0
+            }
+            let d=extract(t,r.columns,r.row,r.format)?
+            r.row+=1;d
+        }
+        if doc.chars>40 && doc.chars<200000 {return .Some(move doc)}
+    }
+}

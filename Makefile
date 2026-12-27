@@ -10,8 +10,8 @@ DEPS ?= .cache/fa2
 NVCC := $(CUDA)/bin/nvcc
 NV := -std=c++17 -O3 --use_fast_math -lineinfo -Xcompiler=-fPIC,-pthread
 KERNELS := $(patsubst native/%.cu,$(OBJ)/%.o,$(wildcard native/*.cu))
-.PHONY: all test verify stream lib/libchcuda.so
-all: chrysalis lib/libeval.so
+.PHONY: all test verify stream app lib/libchcuda.so
+all: chrysalis lib/libeval.so app
 
 # Isolate Blood from weights, dependency links and live experiment directories.
 HOST := .cache/controller
@@ -53,25 +53,26 @@ chrysalis: $(HOST)/main.blood lib/libchcuda.so
 $(OBJ)/stream-test: native/data.cu native/data.h | $(OBJ)
 	$(NVCC) $(NV) -arch=sm_$(SM) -DCH_CHECK_STREAM $< -o $@
 
-.cache/pack.so: prep/packing/pack.blood prep/packing/package.blood
-	mkdir -p .cache
-	cd prep/packing && blood build packing --emit cdylib --release -o ../../.cache/pack.so
+# Both servers, the measurement CLI and the browser clients share one
+# pinned workspace. The CUDA library is linked only by the inference child.
+app: lib/libchcuda.so
+	bash control/build.sh
 
-stream: .cache/pack.so $(OBJ)/stream-test lib/libeval.so
+stream: $(OBJ)/stream-test lib/libeval.so app
 	mkdir -p .cache/v4
-	CH_STREAM_CHECK=$(OBJ)/stream-test flock -n .cache/v4/builder.lock dashboard/bun prep/stream.mjs --prepare
+	CH_STREAM_CHECK=$(abspath $(OBJ)/stream-test) flock -n .cache/v4/builder.lock ./lab stream
 
-test: $(HOST)/main.blood $(OBJ)/stream-test .cache/pack.so
+test: $(HOST)/main.blood $(OBJ)/stream-test app
 	$(OBJ)/stream-test data/train 80 120 100 50
 	cd $(HOST) && blood test --engine vm
-	cd prep/packing && blood test
-	cd dashboard && ./bun run typecheck
-	cd playground && ../dashboard/bun run typecheck
-	dashboard/bun test dashboard/src prep/stream.test.mjs
+	bash control/build.sh test
+	bash control/check.sh
+
 verify: test
-	dashboard/bun prep/build.mjs --verify
+	./lab check-original
+	./lab check-holdout
 	test -s data/eval.bin
 	test -x ./chrysalis
 	test -s lib/libeval.so
-	dashboard/bun dashboard/src/trial.ts verify
+	./lab verify
 	ldd lib/libchcuda.so | (! grep -E 'not found|libtorch|libpython')

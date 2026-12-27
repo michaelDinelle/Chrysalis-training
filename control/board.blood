@@ -1,0 +1,141 @@
+namespace lab
+
+@derive(std.Json)
+struct History { experiment:u64,bpb:f64 }
+@derive(std.Json)
+struct Board {
+    protocol:str, choices:Vec<str> = [], verifying:bool=false
+    champion:Option<str> = .None, records:std.json.Value, history:Vec<History> = []
+    datasets:Vec<Dataset> = [], now:f64, gpu:str, price:f64, rental:Option<Quote>
+    runs:Vec<Run> = [], notices:Vec<Notice> = [], telemetry:Vec<Sample> = []
+}
+fn options(book:Book) -> Vec<str> {
+    let output:Vec<str> = []
+    for proto in [FRESH,OLD] {
+        for g in book.series { if g.rows[0].protocol==proto && g.rows[0].gpu==GPU { output.push(proto.clone());break } }
+    }
+    for r in book.legacy { if !is_reference(r) { output.push(LEGACY.clone());break } }
+    output
+}
+fn selected_protocol(choices:Vec<str>,key:str,book:Book) -> str {
+    if key==LEGACY || !book.matched { return LEGACY.clone() }
+    if key==FRESH || key==OLD { return key.clone() }
+    if choices.contains(FRESH) { return FRESH.clone() }
+    OLD.clone()
+}
+fn board_ref(book:Book) -> bool {
+    if book.legacy.len()<2 || !is_reference(book.legacy[0]) { return false }
+    for r in book.legacy {
+        if !is_reference(r) && r.val_bpb!="" && (r.gpu!=book.legacy[0].gpu || decimal(r.seconds).floor()!=decimal(book.legacy[0].seconds).floor()) { return false }
+    }
+    true
+}
+fn readings(mut result:Board,root:str) needs {std.sys.Fs} {
+    let stats=object(log_array(last_lines("$root/runs/telemetry.jsonl",192000)))
+    let samples=stats.root()
+    let first=tail_from(samples.len(),360)
+    let idx:u64=0
+    let it=samples.elems()
+    while it.next(samples) is .Some(v) {
+        idx+=1
+        if idx<=first || !finite(num(v,"time")) { continue }
+        let gpu=field(v,"gpu")
+        if gpu!="" { result.gpu=gpu.clone() }
+        result.telemetry.push(Sample {
+            time:num(v,"time"),power:num(v,"power"),powerLimit:num(v,"powerLimit"),smClock:num(v,"smClock"),
+            smClockMax:num(v,"smClockMax"),temp:num(v,"temp"),util:num(v,"util"),memUsed:num(v,"memUsed"),
+            memTotal:num(v,"memTotal"),powerCapped:flag(v,"powerCapped"),gpu:move gpu
+        })
+    }
+}
+fn project(root:str,book:Book,key:str,live:str,t:f64,override:str) -> Board needs {std.sys.Fs} fails { Problem } {
+    let choices=options(book)
+    let proto=selected_protocol(choices,key,book)
+    let q=quote(root,t)
+    let rate=price(q,override)?
+    let gpu=if q is .Some(qt) { qt.gpu.clone() } else { "?" }
+    let out=Board {protocol:proto.clone(),choices:move choices,now:t,gpu:move gpu,price:rate,rental:move q,records:std.json.object().finish()}
+    let ns:Vec<Notice> = []
+    if run_id(live) && index_of(book,live)==NONE && original_index(book,live)==NONE && folder("$root/runs/$live") {
+        out.runs.push(make_run(root,live,[],book,rate,t,false,mut ns))
+    }
+    if proto==LEGACY {
+        let champion=legacy_winner(book)
+        if champion!=NONE { out.champion=.Some(book.legacy[champion].run.clone()) }
+        let reference=board_ref(book)
+        for i in 0..book.legacy.len() {
+            let r:view Row=book.legacy[i]
+            let ref=is_reference(r)
+            if ref && !reference { continue }
+            out.runs.push(make_run(root,r.run,book.legacy.slice(i,i+1u64),book,rate,t,ref || out.choices.len()>1,mut ns))
+            if !ref && r.val_bpb!="" {
+                out.history.push(History { experiment:out.history.len()+1u64,bpb:decimal(r.val_bpb) })
+            }
+        }
+    } else {
+        let d=decide(book,Cohort { protocol:proto.clone() })
+        out.verifying=d.queued
+        let records=std.json.object()
+        for i in 0..4u64 {
+            if d.best[i]!=NONE {
+                let id=book.series[d.best[i]].rows[0].run.clone()
+                records.push("${H[i]}",node_text(id))
+                if i==3 { out.champion=.Some(move id) }
+            }
+        }
+        out.records=records.finish()
+        if d.reference!=NONE {
+            let rows:view Vec<Row> = book.series[d.reference].rows
+            out.runs.push(make_run(root,rows[0].run,rows,book,rate,t,false,mut ns))
+        }
+        for i in d.ordered {
+            let rows:view Vec<Row> = book.series[i].rows
+            out.history.push(History {experiment:revision(rows[0].revision),bpb:decimal(rows[3].val_bpb)})
+            out.runs.push(make_run(root,rows[0].run,rows,book,rate,t,false,mut ns))
+        }
+    }
+    ns.sort_by({ a,b => b.time.cmp(a.time) })
+    out.notices=ns.slice(0,minn(ns.len(),100))
+    out.datasets=datasets(root)
+    readings(mut out,root)
+    out
+}
+
+fn state_tag(root:str,protocol:str,live:str,b:Book) -> str needs {std.sys.Fs} {
+    let tag="W/\"${b.key}-$protocol-$live"
+    for p in ["results.tsv","runs/telemetry.jsonl",".cache/rental.json",".cache/v4/logs/independent-v4",".cache/v4/logs/independent-original"] {
+        tag.push("-${snapshot_file("$root/$p")}")
+    }
+    let ids:Vec<str> = []
+    if run_id(live) { ids.push(live.clone()) }
+    if protocol==LEGACY { for r in b.legacy { ids.push(r.run.clone()) } }
+    else { for g in b.series { if g.rows[0].protocol==protocol { ids.push(g.rows[0].run.clone()) } } }
+    for id in ids {
+        let path="$root/runs/$id"
+        tag.push("-${identity(path)}-${snapshot_file("$path/log.jsonl")}-${snapshot_file("$path/notices.jsonl")}")
+        if live==id {
+            for h in H { tag.push("-${snapshot_file("$path/at-$h/scores")}-${snapshot_file("$path/at-$h/eval.seconds")}") }
+        }
+    }
+    // Bound the conditional request header even with hundreds of revisions.
+    "W/\"${std.hash.xxh64(tag,0)}\""
+}
+fn state_reply(root:str,req:http.Request) -> http.Response needs {std.sys.Fs,std.sys.Clock,std.sys.Env} fails {Problem} {
+    let query=std.bytes.to_str(req.query()) ?? ""
+    let key=std.text.strip_prefix(query,"cohort=") ?? ""
+    let b=ledger(root)?
+    let protocol=selected_protocol(options(b),key,b)
+    let live=live_id(root)
+    let tag=state_tag(root,protocol,live,b)
+    if (req.header("if-none-match") ?? "")==tag {
+        return http.Response.bytes(304,[]).with_header("ETag",tag).with_header("Cache-Control","no-store").with_header("Vary","Accept-Encoding")
+    }
+    let board=project(root,b,protocol,live,now(),std.sys.Env.var("HOURLY_USD") ?? "")?
+    if std.sys.Env.var("CH_DEVICE") is .Some(device) { if device!="" { board.gpu=device.clone() } }
+    let body=json(board)
+    let compressed=std.text.contains(req.header("accept-encoding") ?? "","gzip")
+    let reply=if compressed {
+        http.Response.bytes(200,std.compress.gzip.compress_level(body,1)).with_header("Content-Encoding","gzip")
+    } else { http.Response.text(200,move body) }
+    reply.with_header("Cache-Control","no-store").with_header("Vary","Accept-Encoding").with_header("ETag",tag).with_content_type("application/json")
+}

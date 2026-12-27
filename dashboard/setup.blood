@@ -1,0 +1,58 @@
+namespace board
+
+fn pair(mut s:str,name:str,val:str) {
+    if val!="" { s.push("<div><dt>$name</dt><dd>$val</dd></div>") }
+}
+fn setup(mut page:Page,runs:std.json.DocNode,sel:Selection) {
+    let s="<div class='section'><h2>Run setup</h2><span>Recorded settings and geometry</span></div>"
+    for i in 0..runs.len() {
+        let .Some(r)=runs.at(i) else { continue }
+        s.push("<section class='panel setup' data-key='${text(r,"name")}'><h3>${marker(sel.colors[i],flag(r,"reference"))}${text(r,"title")}</h3><dl>")
+        pair(mut s,"Run",text(r,"name"))
+        pair(mut s,"Dataset",dataset(field(r,"protocol")))
+        pair(mut s,"Started",local(num(r,"started")))
+        let desc=text(r,"geometry")
+        if desc=="" && num(r,"params")>0.0 { desc="${params(num(r,"params"))} stored" }
+        pair(mut s,"Model",desc)
+        pair(mut s,"Timed training","${stamp(num(r,"elapsed"))} · ${group(num(r,"step"))} updates")
+        if r.get("schedule") is .Some(sch) {
+            if num(sch,"batch")>0.0 { pair(mut s,"Batch","${group(num(sch,"batch"))} positions") }
+        }
+        if num(r,"active")>0.0 { pair(mut s,"Blocks","${params(num(r,"active"))} active per token, including shared passes") }
+        if r.get("config") is .Some(c) {
+            if num(c,"moe_experts")>0.0 { pair(mut s,"Experts","${fixed(num(c,"moe_topk"),0)} of ${fixed(num(c,"moe_experts"),0)} per routed layer") }
+        }
+        if r.get("blockUse") is .Some(b) {
+            if b.is_object() { pair(mut s,"Memory","${params(num(b,"lookups"))} lookup parameters · ${params(num(b,"output"))} output") }
+        }
+        if r.get("args") is .Some(args) {
+            if args.get("recipe") is .Some(v) {
+                if num(v,"CH_LOOPS")>1.0 { pair(mut s,"Recurrent pass","×${fixed(num(v,"CH_LOOPS"),0)} · layers ${fixed(num(v,"CH_FROM")+1.0,0)}–${fixed(num(v,"CH_TO"),0)} · starts at ${fixed(100.0*num(v,"CH_LOOP_START"),0)}%") }
+                if num(v,"CH_FP4")==3.0 { pair(mut s,"Precision","NVFP4 wide projections · BF16 backward and evaluation") }
+                if num(v,"CH_LR")>0.0 { pair(mut s,"Learning rate","Peak ${short(num(v,"CH_LR"),7)}") }
+                if num(v,"CH_INNER")>0.0 { pair(mut s,"Optimizer","${fixed(num(v,"CH_INNER"),0)} dense updates per timed batch · weight decay ${short(num(v,"CH_WD"),7)}") }
+            }
+        }
+        if r.get("transitions") is .Some(ts) {
+            let it=ts.elems()
+            let t=""
+            while it.next(ts) is .Some(row) {
+                if t!="" { t.push(" · ") }
+                t.push("${text(row,"label")} at update ${group(num(row,"step"))}")
+            }
+            pair(mut s,"Phases",t)
+        }
+        pair(mut s,"Evaluation",if num(r,"budget")>350.0 { "Checkpoints at 5, 15, 30 and 60 min. All scored after the training hour." } else { "Standalone final checkpoint" })
+        s.push("</dl>")
+        if r.get("config") is .Some(c) {
+            if c.len()>0 && r.get("args") is .Some(a) {
+                let cfg="{\"config\":${c.encode()},\"args\":${a.encode()}}"
+                let pretty=std.json.format_pretty(cfg) ?? cfg.clone()
+                s.push("<details><summary>Recorded configuration</summary><pre>${esc(pretty)}</pre></details>")
+            }
+        }
+        s.push("</section>")
+    }
+    s.push("<p class='foot'>Each point is an evaluated checkpoint. Validation is the equal mean of 20 held-out source BPBs. The lowest unrounded 60-minute score among eligible Chrysalis models selects the champion. Each shorter budget keeps its own record. Nanochat is a measured reference. CORE reports chance-adjusted accuracy over 22 tasks. Text diagnostics use bits per byte.</p>")
+    page.body.push(s)
+}

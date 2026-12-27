@@ -1,0 +1,173 @@
+// Add a narrow BYTE_ARRAY reader to the pinned SDK's Parquet package.
+// Reuse its bounded Thrift decoder and page codecs. We only materialize
+// projected text leaves, with one repeated level (messages and rollouts).
+namespace parquet
+
+pub struct Leaf {
+    pub path:str, pub rep:u64, pub def:u64
+}
+pub struct Index {pub leaves:Vec<Leaf>,pub groups:Vec<RowGroup>,pub rows:u64}
+fn flatten(nodes:Vec<SchemaElement>,mut k:u64,mut leaves:Vec<Leaf>,path:str,depth:u64,rep:u64,def:u64) fails { Error } {
+    if k>=nodes.len() || depth>32 || def>31 {fail .InvalidThrift}
+    let i=k;k+=1
+    let s:view SchemaElement=nodes[i]
+    let label=if depth==0 {""}else if depth==1 {s.name.clone()}else{"$path.${s.name}"}
+    let mode=s.repetition ?? RepetitionType.Required
+    let d=if mode==.Required {def}else{def+1u64}
+    let r=if mode==.Repeated {rep+1u64}else{rep}
+    let n=s.num_children ?? 0i32
+    if n==0 {
+        leaves.push(Leaf {path:label,rep:r,def:d})
+        return
+    }
+    if n<0 || n.to_u64()>nodes.len()-k {fail .InvalidThrift}
+    for _ in 0..n.to_u64() {flatten(nodes,mut k,mut leaves,label,depth+1u64,r,d)?}
+}
+pub fn text_index(data:[u8]) -> Index fails { Error } {
+    if data.len()>MAX_FOOTER_BYTES {fail .SizeLimit}
+    let cur=ThriftCursor.new(0,data.len())
+    let last:i16=0
+    let nodes:Vec<SchemaElement> = []
+    let leaves:Vec<Leaf> = []
+    let groups:Vec<RowGroup> = []
+    let rows:i64=0
+    loop {
+        let h=thrift_read_field_header(data,mut cur,mut last)?
+        if h.wire_type==CT_STOP {break}
+        if h.field_id==2 && h.wire_type==CT_LIST {
+            let (typ,n)=thrift_read_list_header(data,mut cur)?
+            if typ!=CT_STRUCT || n>MAX_SCHEMA_ELEMENTS || nodes.len()>0 {fail .InvalidThrift}
+            for _ in 0..n { nodes.push(decode_schema_element(data,mut cur,1)?) }
+            let k:u64=0
+            flatten(nodes,mut k,mut leaves,"",0,0,0)?
+            if k!=n {fail .InvalidThrift}
+        } else if h.field_id==3 && h.wire_type==CT_I64 {
+            rows=thrift_read_i64(data,mut cur)?
+        } else if h.field_id==4 && h.wire_type==CT_LIST {
+            let (typ,n)=thrift_read_list_header(data,mut cur)?
+            if typ!=CT_STRUCT || n>MAX_ROW_GROUPS || groups.len()>0 {fail .InvalidThrift}
+            for _ in 0..n {groups.push(decode_row_group(data,mut cur,1)?)}
+        } else if h.field_id==8 || h.field_id==9 {fail .InvalidThrift}
+        else {thrift_skip_field(data,mut cur,h.wire_type,1)?}
+    }
+    let observed:u64=0
+    for g in groups {
+        if g.num_rows<0 || g.num_rows.to_u64()>MAX_RG_ROWS || g.columns.len()!=leaves.len() {fail .InvalidThrift}
+        observed+=g.num_rows.to_u64()
+    }
+    if rows<=0 || observed!=rows.to_u64() {fail .InvalidThrift}
+    Index {leaves:move leaves,groups:move groups,rows:observed}
+}
+
+pub struct TextColumn { pub begin:Vec<u64> = [], pub values:Vec<str> = [] }
+pub fn text_interval(chunk:ColumnChunk,size:u64) -> (u64,u64) fails {Error} {
+    if chunk.file_path.is_some() {fail .InvalidThrift}
+    let .Some(m)=chunk.meta_data else {fail .InvalidThrift}
+    if m.phys_type!=.ByteArray {fail .InvalidPage}
+    let lo=m.dictionary_page_offset ?? m.data_page_offset
+    if lo<4 || m.total_compressed_size<1 || lo.to_u64()>=size || m.total_compressed_size.to_u64()>size-lo.to_u64() {fail .InvalidPage}
+    (lo.to_u64(),m.total_compressed_size.to_u64())
+}
+fn levels(data:[u8],mut pos:u64,level:u64,spec:i32,n:u64) -> Vec<u32> fails {Error} {
+    let out:Vec<u32> = []
+    if level==0 {return out}
+    let len:u64=0
+    if spec<0 {
+        if pos+4u64>data.len() {fail .Truncated}
+        len=std.bytes.load_u32_le(data,pos).to_u64()
+        pos+=4
+    } else {len=spec.to_u64()}
+    if pos+len>data.len() {fail .Truncated}
+    let bits=64u64-level.leading_zeros()
+    let _=decode_rle_u32(data[pos..pos+len],bits,n,mut out)?
+    pos+=len
+    out
+}
+fn string_at(data:[u8],mut pos:u64) -> str fails { Error } {
+    if pos+4u64>data.len() {fail .Truncated}
+    let n=std.bytes.load_u32_le(data,pos).to_u64()
+    pos+=4
+    if pos+n>data.len() {fail .Truncated}
+    let field=std.bytes.to_str(data[pos..pos+n]) ?? fail .InvalidPage
+    pos+=n
+    field
+}
+fn read_page(mut col:TextColumn,mut dict:Vec<str>,leaf:Leaf,h:PageHeader,data:[u8]) fails {Error} {
+    let pos:u64=0
+    if h.dictionary is .Some(d) {
+        if d.num_values<0 || d.num_values.to_u64()>MAX_PAGE_VALUES || dict.len()>0 {fail .InvalidDictionary}
+        for _ in 0..d.num_values.to_u64() {dict.push(string_at(data,mut pos)?)}
+        return
+    }
+    let (count,enc,r,d)=if h.data_v1 is .Some(a) {
+        (a.num_values,a.encoding,-1i32,-1i32)
+    } else if h.data_v2 is .Some(b) {
+        (b.num_values,b.encoding,b.rep_levels_byte_length,b.def_levels_byte_length)
+    } else {return}
+    if count<0 || count.to_u64()>MAX_PAGE_VALUES || leaf.rep>1 {fail .InvalidPage}
+    let n=count.to_u64()
+    let rep=levels(data,mut pos,leaf.rep,r,n)?
+    let def=levels(data,mut pos,leaf.def,d,n)?
+    let codes:Vec<u32> = []
+    if enc==.RleDictionary || enc==.PlainDictionary {
+        let full=if leaf.def==0 { n } else { 0u64 }
+        for i in 0..def.len() { if def[i].to_u64()==leaf.def {full+=1} }
+        if full>0 {
+            if pos>=data.len() {fail .InvalidDictionary}
+            let _=decode_rle_u32(data[pos+1u64..data.len()],data[pos].to_u64(),full,mut codes)?
+        }
+    } else if enc!=.Plain {fail .UnsupportedEncoding {code:encoding_code(enc)}}
+    let k:u64=0
+    for j in 0..n {
+        if leaf.rep==0 || rep[j]==0 {col.begin.push(col.values.len())}
+        if leaf.def>0 && def[j].to_u64()!=leaf.def {
+            if def[j].to_u64()>leaf.def {fail .InvalidPage}
+            col.values.push("")
+        } else if enc==.Plain {
+            col.values.push(string_at(data,mut pos)?)
+        } else {
+            if k>=codes.len() || codes[k].to_u64()>=dict.len() {fail .InvalidDictionary}
+            col.values.push(dict[codes[k].to_u64()].clone());k+=1
+        }
+    }
+}
+pub fn text_column(leaf:Leaf,chunk:ColumnChunk,n:u64,data:[u8]) -> TextColumn fails {Error} {
+    let .Some(meta)=chunk.meta_data else {fail .InvalidThrift}
+    if std.text.join(meta.path_in_schema,".")!=leaf.path || meta.phys_type!=.ByteArray {fail .InvalidPage}
+    let scratch=std.compress.zstd.DecompressScratch.new()
+    let buf:Vec<u8> = []
+    let dict:Vec<str> = []
+    let col=TextColumn {}
+    let off:u64=0
+    while off<data.len() {
+        let (h,body)=parse_page_header(data,off)?
+        let stop=body+h.compressed_page_size.to_u64()
+        if stop>data.len() || stop<=off {fail .InvalidPage}
+        let size=h.uncompressed_page_size.to_u64()
+        let skip:u64=0
+        let compressed=meta.codec!=.Uncompressed
+        if h.data_v2 is .Some(b) {
+            if b.rep_levels_byte_length<0 || b.def_levels_byte_length<0 {fail .InvalidPage}
+            skip=b.rep_levels_byte_length.to_u64()+b.def_levels_byte_length.to_u64()
+            if !b.is_compressed {compressed=false}
+        }
+        if !compressed {
+            if size!=stop-body {fail .InvalidPage}
+            read_page(mut col,mut dict,leaf,h,data[body..stop])?
+        } else {
+            if body+skip>stop || skip>size {fail .InvalidPage}
+            decompress_page_into(meta.codec,data[body+skip..stop],size-skip,mut scratch,mut buf)?
+            if skip==0 { read_page(mut col,mut dict,leaf,h,buf.view_of())? }
+            else {
+                let page:Vec<u8> = []
+                page.push_bytes(data[body..body+skip])
+                page.append_copy(buf)
+                read_page(mut col,mut dict,leaf,h,page.view_of())?
+            }
+        }
+        off=stop
+    }
+    if col.begin.len()!=n || col.values.len()!=meta.num_values.to_u64() {fail .InvalidPage}
+    col.begin.push(col.values.len())
+    col
+}

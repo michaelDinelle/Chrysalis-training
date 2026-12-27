@@ -1,0 +1,289 @@
+namespace lab
+
+@derive(std.Json)
+struct Point {
+    step:u64, t:f64, elapsed:f64, tokens:f64, loss:f64, lr:f64, gnorm:f64, tokS:f64, mfu:f64,mem:f64,moe:f64
+}
+@derive(std.Json)
+struct Evaluation {
+    horizon:u64,seconds:f64,step:u64,tokens:u64,t:f64,bench:std.json.Value,diagnostics:Option<str>
+}
+@derive(std.Json)
+struct Width { step:u64,width:u64 }
+@derive(std.Json)
+struct Schedule {
+    steps:u64=0, batch:u64=0, bag:u64=1, bagEnd:u64=0,widths:Vec<Width> = []
+}
+@derive(std.Json)
+struct Transition {
+    step:u64,tokens:u64,t:f64,elapsed:f64,phase:str,label:str,short:str
+}
+@derive(std.Json)
+struct Notice { time:f64,level:str,text:str,run:str }
+@derive(std.Json)
+struct Progress { step:u64,started:f64,scored:u64 }
+@derive(std.Json)
+struct Blocks { base:f64,extra:f64,passes:f64,output:f64,lookups:f64,copy:f64,group:f64,share:f64 }
+@derive(std.Json)
+struct Run {
+    name:str,reference:bool=false,label:str="",title:str="",revision:str="",protocol:str="",geometry:str=""
+    elapsed:f64=NAN, observed:f64=NAN,budget:u64=0,saved:Vec<u64> = []
+    step:u64=0,steps:u64=0,tokens:u64=0,tokS:f64=0.0,status:str="",deletionKey:str=""
+    started:f64=NAN,last:f64=NAN,gpuHours:f64=0.0,rate:f64=NAN,cost:f64=NAN
+    params:f64=NAN,active:f64=NAN,blockUse:Option<Blocks> = .None
+    schedule:Schedule=Schedule {},transitions:Vec<Transition> = [],train:Vec<Point> = [],evals:Vec<Evaluation> = []
+    evaluating:Option<Progress> = .None,config:std.json.Value = .Null,args:std.json.Value = .Null
+}
+struct Inspect {
+    bag:bool=false, bag_done:bool=false, finished:bool=false, done_at:f64=NAN
+    passes:f64=1.0,group:f64=NAN,latents:f64=NAN,second:f64=NAN
+    config:str="{}",args:str="{}",batch:u64=0,width:u64=1
+}
+fn point(row:std.json.DocNode) -> Point {
+    Point {step:uint(row,"step"), t:num(row,"time"), elapsed:num(row,"elapsed"), tokens:num(row,"tokens_seen"),loss:num(row,"loss"),
+        lr:num(row,"lr"),gnorm:num(row,"gnorm"),tokS:num(row,"tok_s"),mfu:num(row,"mfu"),mem:num(row,"mem_gb"),moe:num(row,"moe_max_load")}
+}
+fn token_slots(s:Schedule,lo:u64,hi:u64) -> u64 {
+    if lo>=hi { return 0 }
+    let n:u64=0
+    if s.widths.len()==0 {
+        n=hi-lo
+        if s.bag>1 && s.bagEnd>lo { n+=(s.bag-1)*(minn(s.bagEnd,hi)-lo) }
+    } else {
+        for i in 0..s.widths.len() {
+            let end=if i+1u64<s.widths.len() { minn(hi,s.widths[i+1u64].step) } else { hi }
+            let start=maxn(lo,s.widths[i].step)
+            if end>start { n+=(end-start)*s.widths[i].width }
+        }
+    }
+    n*s.batch
+}
+
+fn recipe_map(input:str) -> str {
+    let kv=std.json.object()
+    for line in std.text.split(std.text.trim(input),"\n") {
+        let parts=std.text.split(std.text.trim(line),"=")
+        if parts.len()!=2 { continue }
+        let key=parts[0]
+        let x=decimal(parts[1])
+        if finite(x) && (std.text.starts_with(key,"CH_") || key=="V3_BAG") { kv.push(key,number(x)) }
+    }
+    kv.finish().encode()
+}
+fn switches(v:std.json.DocNode,k:str) -> bool { iff(num(v,k),0.0)!=0.0 }
+fn block_use(v:std.json.DocNode,stored:f64,m:Inspect) -> Option<Blocks> {
+    if !finite(stored) || stored==0.0 || switches(v,"CH_GROW") || switches(v,"CH_PKEY") || switches(v,"CH_ADAPTIVE") { return .None }
+    let d=num(v,"CH_WIDTH")
+    let layers=num(v,"CH_LAYERS")
+    let split=num(v,"CH_SPLIT")==1.0
+    let grouped=switches(v,"CH_GROUP")
+    let cut=if grouped { layers-2.0 } else { (layers/2.0).floor() }
+    let g=iff(m.group,iff(num(v,"CH_GROUP"),1.0))
+    let codec=if grouped { (1.0+num(v,"CH_GROUP"))*d*d } else { 0.0 }
+    let router=if switches(v,"CH_ADAPT_DEPTH") { d } else { 0.0 }
+    let share=if router>0.0 && m.latents>0.0 { m.second/m.latents } else { 1.0 }
+    let e=iff(num(v,"CH_EXPERTS"),0.0)
+    let k=iff(num(v,"CH_MOE_K"),1.0)
+    let w=iff(num(v,"CH_MOE_WIDTH"),384.0)
+    let every=iff(num(v,"CH_MOE_EVERY"),1.0)
+    let passes=m.passes
+    for a in [d,layers,e,k,w,every,passes] { if !finite(a) || a.floor()!=a { return .None } }
+    if d<=0.0 || layers<1.0 || layers>48.0 || every<1.0 || (e>0.0 && (k>e || k<1.0)) || passes<1.0 || passes>iff(num(v,"CH_LOOPS"),1.0) || g<=0.0 { return .None }
+    let left=iff(num(v,"CH_FROM"),1.0)
+    let right=iff(num(v,"CH_TO"),layers-1.0)
+    let n=iff(num(v,"CH_SENSE"),0.0)
+    let rank=iff(num(v,"CH_VRANK"),0.0)
+    let lex=if switches(v,"CH_LEX_BITS") { std.f64.pow(2.0,num(v,"CH_LEX_BITS")) } else { 0.0 }
+    let lookups=65536.0*d*(if split { 2.0 } else { 1.0 })+128.0*(lex+65536.0*n)
+    let output=if rank>0.0 { rank*(65536.0+d)+4096.0*d } else { 65536.0*d }
+    let copy:f64=(if switches(v,"CH_COPY") { 128.0*d } else { 0.0 })+(if switches(v,"CH_COPY") || switches(v,"CH_MEMORY") { d+8.0 } else { 0.0 })
+    let base:f64=if n>0.0 { (n+128.0)*d } else { 0.0 }
+    if switches(v,"CH_BRIDGE") { base+=d*d }
+    if switches(v,"CH_BOUNDARY") { base+=2.0*d }
+    let extra:f64=0.0
+    let inactive:f64=0.0
+    let trunk=codec
+    for i in 0..layers.to_u64() {
+        let ix=i.to_f64()
+        let routed=e>0.0 && (i+1u64)%every.to_u64()==0
+        let ff=if routed { e*(d+1.0)+2.0*d*w*k } else { 2.0*d*iff(num(v,"CH_FF"),3.0*d) }
+        let block=4.0*d*d+ff+(if switches(v,"CH_PLE") { 256.0*d } else { 0.0 })
+        base+=block
+        if ix<cut { trunk+=block }
+        if routed { inactive+=2.0*d*w*(e-k) }
+        if ix>=left && ix<right {
+            let cached=if split && ix>=cut { 2.0*d*d } else { 0.0 }
+            extra+=(passes-1.0)*(block-cached)/(if ix<cut { g } else { 1.0 })
+        }
+    }
+    if base+codec+router+inactive+output+copy+lookups!=stored { return .None }
+    base+=codec-trunk+(trunk+(if passes>1.0 { router } else { 0.0 }))/g
+    .Some(Blocks { base,extra:extra*share,passes,output,lookups,copy,group:g,share })
+}
+
+// Model inspection can fill in training traces, never final scores, from
+// the log. A control file referenced by a live lock is the only extra run.
+fn inspect_header(mut out:Run,mut m:Inspect,e:std.json.DocNode) {
+    if e.get("config") is .Some(c) { m.config=c.encode() }
+    if e.get("args") is .Some(a) { m.args=a.encode() }
+    if e.get("schedule") is .Some(s) {
+        m.batch=uint(s,"batch_tokens")
+        if uint(s,"tst_bag")>0 { m.width=uint(s,"tst_bag") }
+    }
+    if finite(num(e,"params")) { out.params=num(e,"params") }
+    if finite(num(e,"budget_seconds")) { out.budget=uint(e,"budget_seconds") }
+    if finite(num(e,"active_non_embed")) { out.active=num(e,"active_non_embed") }
+    if field(e,"protocol")!="" { out.protocol=field(e,"protocol") }
+}
+fn inspect(mut out:Run, mut ns:Vec<Notice>,dir:str,recipe:str) -> Inspect needs {std.sys.Fs} {
+    let m=Inspect {}
+    let cfg=object(optional_text("$dir/settings.json"))
+    if !cfg.is_empty() { inspect_header(mut out,mut m,cfg.root()) }
+    let doc=object(log_array(optional_text("$dir/log.jsonl")))
+    let log=doc.root()
+    let phases:Vec<u64> = []
+    let it=log.elems()
+    while it.next(log) is .Some(e) {
+        let event=field(e,"event")
+        event_notice(mut ns,out.name,e,event)
+        let t=num(e,"time")
+        if !finite(out.started) { out.started=t }
+        out.last=t
+        if event=="start" || event=="resume" || event=="long_start" { inspect_header(mut out,mut m,e) }
+        if event=="phase" {
+            phases.push(uint(e,"step"))
+            if field(e,"phase")=="tok" && !m.bag_done { out.schedule.bagEnd=uint(e,"step");m.bag_done=true }
+            if field(e,"phase")=="bag" { m.bag=true }
+        }
+        if event=="grow" { out.params=num(e,"params") }
+        if event=="width" { out.schedule.widths.push(Width {step:uint(e,"step"),width:uint(e,"width")}) }
+        if event=="loop" { m.passes=num(e,"passes") }
+        if num(e,"group")>0.0 { m.group=num(e,"group");m.latents=num(e,"latents");m.second=num(e,"second_pass") }
+        if event=="done" || event=="long_done" {
+            out.step=uint(e,"step")
+            out.tokens=uint(e,"tokens_seen")
+            m.finished=true;m.done_at=t
+            if !m.bag_done && finite(num(e,"bag_updates")) { out.schedule.bagEnd=uint(e,"bag_updates");m.bag_done=true }
+        }
+        if event=="crossing" { out.saved.push(uint(e,"target")) }
+        if finite(num(e,"elapsed")) { out.elapsed=num(e,"elapsed");out.observed=t }
+        if e.get("loss").is_some() && e.get("tok_s").is_some() { out.train.push(point(e)) }
+    }
+    if out.train.len()>0 {
+        let last:view Point=out.train[out.train.len()-1u64]
+        if !m.finished { out.tokens=iff(last.tokens,0.0).to_u64();out.step=last.step+1u64 }
+        out.tokS=speed(out.train,tail_from(out.train.len(),12),out.train.len())
+    }
+    let recipe_doc=object(recipe_map(recipe))
+    let vars=recipe_doc.root()
+    let args=object(m.args)
+    if !args.is_empty() {
+        let a=args.root()
+        if uint(a,"batch_tokens")>0 { m.batch=uint(a,"batch_tokens") }
+        if uint(a,"tst_bag")>0 { m.width=uint(a,"tst_bag") }
+        let map=std.json.object()
+        let fields=a.fields()
+        while fields.next(a) is .Some(v) {
+            if !v.key_eq("recipe") || !(num(vars,"CH_WIDTH")>0.0) { map.push(v.key_str(),v.value.to_value()) }
+        }
+        if num(vars,"CH_WIDTH")>0.0 { map.push("recipe",vars.to_value()) }
+        out.args=map.finish()
+    }
+    out.config=std.json.Value.parse(m.config) ?? .Null
+    if !m.bag_done && m.bag { out.schedule.bagEnd=out.step }
+    out.schedule.batch=m.batch
+    out.schedule.bag=if out.schedule.widths.len()>0 { out.schedule.widths[0].width } else if out.schedule.bagEnd>0 { m.width } else { 1u64 }
+    out.blockUse=block_use(vars,out.params,m)
+    if out.blockUse is .Some(b) { out.active=b.base+b.extra }
+    markers(mut out,log,m.width,phases)
+    let notices=object(log_array(optional_text("$dir/notices.jsonl")))
+    let entries=notices.root()
+    let iter=entries.elems()
+    while iter.next(entries) is .Some(n) {
+        let level=field(n,"level")
+        if field(n,"text")!="" { alert(mut ns,out.name,num(n,"time"),if level!="" { level } else { "note" },field(n,"text")) }
+    }
+    m
+}
+fn evaluation(row:Row,start:f64) -> Evaluation {
+    let scores=std.json.object()
+    let vals=measures(row)
+    for i in 0..6u64 { if finite(vals[i]) { scores.push(SCORE[i],number(vals[i])) } }
+    let secs=decimal(row.seconds)
+    Evaluation {
+        horizon:if row.target_s=="" { 300u64 } else { integer(row.target_s) }
+        seconds:secs, step:integer(row.steps), tokens:integer(row.tokens), t:start+secs,
+        bench:scores.finish(), diagnostics:if row.protocol=="" { .None } else { .Some(row.diag_state.clone()) }
+    }
+}
+fn archived(mut out:Run,rows:Vec<Row>,now_s:f64) {
+    let r:view Row=rows[rows.len()-1u64]
+    let legacy=r.protocol==""
+    out.status=if r.status=="failed" { "stopped" } else { "done" }
+    out.protocol=if legacy { LEGACY.clone() } else { r.protocol.clone() }
+    out.reference=is_reference(r)
+    out.geometry=r.geometry.clone()
+    out.revision=if out.reference { "nanochat d6" } else { r.revision.clone() }
+    out.started=timestamp(r.run)
+    out.elapsed=decimal(r.seconds)
+    let wall=iff(decimal(r.wall_s),0.0)
+    out.last=if finite(out.started) { out.started+wall } else { now_s }
+    out.rate=decimal(r.usd_h)
+    out.tokens=integer(r.tokens)
+    out.step=integer(r.steps)
+    if out.budget==0 { out.budget=if legacy { 300u64 } else { 3600u64 } }
+    let seconds=wall
+    for r in rows {
+        if r.val_bpb!="" { out.evals.push(evaluation(r,out.started)) }
+        seconds+=iff(decimal(r.diag_s),0.0)
+    }
+    out.gpuHours=if legacy && out.reference { 0.0 } else { seconds/3600.0 }
+}
+fn recipe_field(s:str,key:str) -> str {
+    let prefix="$key="
+    for line in std.text.split(s,"\n") {
+        if std.text.starts_with(line,prefix) { return std.text.trim(line[prefix.len()..line.len()]) }
+    }
+    ""
+}
+fn make_run(root:str,id:str,rows:Vec<Row>,book:Book,rate:f64,t:f64,read_only:bool,mut ns:Vec<Notice>) -> Run needs {std.sys.Fs} {
+    let dir="$root/runs/$id"
+    let key=identity(dir)
+    let out=Run {name:id.clone()}
+    let saved=rows.len()>0
+    let recipe=if key!="" { optional_text("$dir/source/recipe.env") } else { "" }
+    if key=="" { out.args=std.json.object().finish();out.config=std.json.object().finish() }
+    let m=if key!="" { inspect(mut out,mut ns,dir,recipe) } else { Inspect {} }
+    let engine=recipe_field(recipe,"ENGINE")
+    let label=recipe_field(recipe,"RECIPE")
+    if saved {
+        archived(mut out,rows,t)
+        if rows[0].engine!="" { engine=rows[0].engine.clone() }
+        if out.revision!="" { label=out.revision.clone() }
+    } else {
+        for g in book.series { if g.rows[0].recipe==label { label=g.rows[0].revision.clone();break } }
+        out.reference=engine=="nanochat-d6"
+        out.status=if m.finished { "scoring" } else { "running" }
+        out.last=iff(out.last,t)
+        out.gpuHours=if finite(out.started) { maxf(t-out.started,0.0)/3600.0 } else { 0.0 }
+        out.rate=clocked_rate("$dir/usd_h",rate)
+        if m.finished {
+            let c=Cohort {protocol:out.protocol.clone()}
+            let partial=read_results(root,id,label,"",c,true) ?? Series {}
+            for row in partial.rows {out.evals.push(evaluation(row,out.started))}
+            let scored=out.evals.len()
+            out.evaluating=.Some(Progress { step:out.step,started:m.done_at,scored })
+        }
+    }
+    out.label=if out.reference { "nanochat d6" } else if engine=="historical-v2" { "V2 stabilized" }
+        else if engine=="historical-v1" { "V1" } else if label!="" { label.clone() }
+        else if !saved { "Preparing" } else if finite(out.params) { parameter_name(out.params) }
+        else { id[id.len()-6u64..id.len()].clone() }
+    out.title=if out.reference || (engine=="" && !saved) { out.label.clone() } else { "Chrysalis ${out.label}" }
+    out.steps=out.step;out.schedule.steps=out.step
+    if !(out.rate>0.0) { out.rate=NAN }
+    if out.gpuHours>0.0 { out.cost=out.gpuHours*out.rate }
+    if !read_only { out.deletionKey=if key!="" { key.clone() } else { book.key.clone() } }
+    alerts(mut ns,out)
+    out
+}

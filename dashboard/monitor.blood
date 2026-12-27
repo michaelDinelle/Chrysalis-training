@@ -1,0 +1,133 @@
+namespace board
+
+fn header(state: std.json.DocNode, runs: std.json.DocNode, sel: Selection,opt: Options) -> str {
+    let s="<header><div class='shell'><div class='brand'>Chrysalis <span>pretraining</span></div><nav>"
+    for tab in ["Overview","Data","Hardware","Setup"] { s.push(button(tab,tab,tab==opt.tab)) }
+    let gpu=std.text.replace(std.text.replace(field(state,"gpu"),"NVIDIA ",""),"GeForce ","")
+    let device=if gpu=="" || gpu=="?" { "GPU" } else { esc(gpu) }
+    let rate=hourly(num(state,"price"))
+    let status=if !opt.online { "Offline" } else if runs.at(sel.live) is .Some(live) { text(live,"status") } else { "idle" }
+    let cls=if opt.online { "dot" } else { "dot offline" }
+    s.push("</nav><time class='clock' data-preserve></time><button class='rental' title='Hardware and pricing' data-action='Hardware'><i class='$cls'></i>$device · $status")
+    if rate!="" { s.push("<span> · $rate</span>") }
+    s.push("</button><button class='theme' data-action='theme' aria-label='Change color theme'><svg viewBox='0 0 24 24' width='17' height='17' fill='none' stroke='currentColor' stroke-width='1.8' stroke-linecap='round'>")
+    if opt.theme=="dark" { s.push("<circle cx='12' cy='12' r='4'/><path d='M12 2v2m10 8h-2m-8 10v-2M2 12h2M5 5l1.5 1.5m13-1.5L18 6.5m0 11.5 1.5 1.5m-13-1.5L5 19.5'/>") }
+    else { s.push("<path d='M21 13a9 9 0 0 1-10-10A9 9 0 1 0 21 13Z'/>") }
+    s.push("</svg></button></div></header><main class='shell'>")
+    s
+}
+
+fn trash(r: std.json.DocNode, champion: bool) -> str {
+    let key=text(r,"deletionKey")
+    if key=="" { return "" }
+    let id=text(r,"name")
+    let desc="${text(r,"title")} · $id"
+    let msg="Delete $desc?\n\n"
+    if active(r) { msg.push("This stops the active workload. ") }
+    if champion { msg.push("This is the champion. The playground will use the next eligible model, if available. ") }
+    if flag(r,"reference") { msg.push("This removes the measured reference. ") }
+    msg.push("Deletes the run’s scores, logs, source snapshot and weights on the rental. Shared data stays. This cannot be undone.")
+    "<button class='trash' aria-label='Delete $desc' data-delete='$id' data-version='$key' data-confirm='$msg'><svg width='16' height='16' viewBox='0 0 24 24' stroke='currentColor' stroke-width='1.6' fill='none' stroke-linecap='round' stroke-linejoin='round'><path d='M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7'/></svg></button>"
+}
+fn vital(label: str,value: str) -> str { "<div><small>$label</small><strong>$value</strong></div>" }
+fn monitor(r: std.json.DocNode,verified: bool,c: Clock,online: bool) -> str {
+    let v=reading(c,0.0,online)
+    let id=text(r,"name")
+    let brief=field(r,"protocol")=="standalone"
+    let n=if brief { 1u64 } else { 4u64 }
+    let status=if !c.live { if flag(r,"reference") { "Reference" } else if verified { "Verified" } else { "Champion" } }
+        else if c.scoring { "Scoring" } else if !ok(c.elapsed) { "Preparing" } else if c.elapsed==0.0 { "Warm-up" } else { "Training" }
+    let place=if c.live { "Active run" } else if status=="Champion" { "Selected champion" } else { status.clone() }
+    let s="<section class='hero' aria-label='$place'><section class='panel summary'><div class='heading'><span class='signal'><i class='dot'></i>$status</span><span class='caption'>${dataset(field(r,"protocol"))}</span>"
+    if c.live { s.push(trash(r,false)) }
+    let title=if field(r,"title")=="Preparing" { "Checking inputs" } else { text(r,"title") }
+    let stored=params(num(r,"params"))
+    let active_n=params(num(r,"active"))
+    let size=if stored=="—" { "Reading recipe" } else { "$stored stored" }
+    let use=if active_n=="—" { "" } else { " · $active_n active in blocks" }
+    let suffix=if id.len()>=6 { id[id.len()-6u64..id.len()].clone() } else { id.clone() }
+    s.push("</div><h1 title='$id'>$title</h1><div class='runid' title='$id'>$size$use · $suffix</div>")
+    if c.live {
+        s.push("<div class='meter' title='${v.title}'><b>${v.time}</b><span>/ ${stamp(c.budget)}</span><span class='push'>${v.remaining}</span></div><div class='track'><i style='width:${v.pct}'></i></div>")
+    } else {
+        let final=score_at(r,BUDGETS[n-1u64])
+        s.push("<div class='meter'><b>${fmt(final,6)}</b><span>validation BPB</span></div>")
+    }
+    s.push("<div class='vitals'>")
+    if c.live {
+        let loss=NULL
+        if r.get("train") is .Some(ts) {
+            if ts.len()>0 && ts.at(ts.len()-1u64) is .Some(last) { loss=num(last,"loss") }
+        }
+        let rate=num(r,"tokS")
+        s.push(vital("Last loss",fmt(loss,4)))
+        s.push(vital("Slots / s",if rate>0.0 { fmt(rate,3) } else { "—" }))
+    } else {
+        s.push(vital("Stored",stored)); s.push(vital("Active¹",active_n))
+    }
+    s.push(vital("Updates",group(num(r,"step"))))
+    s.push("</div>")
+    if c.live && ok(c.observed) {
+        let tick=if v.stale { "ticknote worse" } else { "ticknote" }
+        s.push("<div class='$tick'>${v.note}</div>")
+    }
+    let saved=count(r,"saved")
+    let legend=if c.live { "$saved / $n saved" } else { "Measured BPB" }
+    s.push("</section><div class='flight' aria-hidden='true'></div><section class='panel savedpoints'><div class='heading'><h3>Checkpoints</h3><span class='caption push'>$legend</span></div><div class='checkpointlist'>")
+    for i in 0..n {
+        let h=BUDGETS[i]
+        let avail=saved_at(r,h)
+        let text=if !c.live { "Unavailable" } else if c.scoring && i<c.scored { "Scored" } else if avail { "Saved" } else if i==saved { "Next" } else { "Scheduled" }
+        let step=""
+        if at(r,h) is .Some(e) { step="${group(e.step)} updates"; text=fmt(e.score,6) }
+        let cl=if avail || step!="" { "measured" } else { "" }
+        s.push("<div class='$cl'><i></i><b>${h/60} min</b><span>$step</span><code>$text</code></div>")
+    }
+    let note=if c.live { v.status.clone() } else { "BPB at each saved checkpoint · lower is better" }
+    let slots=num(r,"tokens")
+    let total=if slots>0.0 { fmt(slots,3) } else { "—" }
+    let price=if ok(c.rate) && c.rate>0.0 { "USD ${fixed(c.rate,6)}/h · elapsed rental time only" } else { "No rate recorded" }
+    s.push("</div><div class='caption'>$note</div><div class='ledgerline'><span title='${group(slots)}'>$total raw slots</span><span title='$price'>${v.price}</span></div></section></section>")
+    s
+}
+
+fn results(mut page: Page,runs: std.json.DocNode,state: std.json.DocNode,sel: Selection) {
+    let brief=field(state,"protocol")=="standalone"
+    let n=if brief { 1u64 } else { 4u64 }
+    let caption=if brief { "Standalone runs" } else { "BPB at 30 min minus BPB at 15 min · lower is better" }
+    let s="<section class='panel results'><div class='heading'><h3>Validation by checkpoint</h3><span class='unit'>BPB</span><span class='caption push'>$caption</span></div><div class='scroll'><table><thead><tr><th>Model</th><th>Stored</th><th>Active¹</th><th>Updates</th>"
+    for i in 0..n { s.push("<th>${BUDGETS[i]/60} min</th>") }
+    if !brief { s.push("<th>Δ 30m − 15m</th>") }
+    s.push("<th>USD</th><th></th></tr></thead><tbody>")
+    for i in sel.measured {
+        let .Some(r)=runs.at(i) else { continue }
+        let id=field(r,"name")
+        let champ=field(state,"champion")==id
+        let ref=flag(r,"reference")
+        s.push("<tr title='${esc(id)} · ${text(r,"geometry")}' data-key='${esc(id)}'><td>${marker(sel.colors[i],ref)}${text(r,"title")}")
+        if active(r) {s.push("<span class='tag gray'>Scoring</span>")}
+        if champ { s.push("<span class='tag'>Champion</span>") }
+        if ref { s.push("<span class='tag gray'>Reference</span>") }
+        s.push("</td><td>${params(num(r,"params"))}</td><td>${params(num(r,"active"))}</td><td>${group(num(r,"step"))}</td>")
+        for j in 0..n {
+            let h=BUDGETS[j]
+            let best=if state.get("records") is .Some(rec) { field(rec,"$h")==id } else { false }
+            let cls=if best { "record" } else { "" }
+            let tip=if at(r,h) is .Some(e) { "${fixed(e.elapsed,3)} s · ${group(e.step)} updates · ${e.score} BPB" } else { "Awaiting score" }
+            s.push("<td class='$cls' title='$tip'>${fmt(score_at(r,h),6)}</td>")
+        }
+        if !brief {
+            let d=change(r)
+            let cls=if d>0.0 { "worse" } else if d<0.0 { "record" } else { "" }
+            let sign=if d>0.0 { "+" } else { "" }
+            s.push("<td class='$cls'>$sign${fmt(d,6)}</td>")
+        }
+        let rate=num(r,"rate")
+        let price=if ok(rate) && rate>0.0 { "USD ${fixed(rate,6)}/h × ${fixed(num(r,"gpuHours"),4)} h" } else { "Rate unavailable" }
+        s.push("<td title='$price'>${money(num(r,"cost"))}</td><td>${if active(r) {""} else {trash(r,champ)}}</td></tr>")
+    }
+    s.push("</tbody></table></div><p class='foot'>¹ Active block work per token includes repeated passes and excludes lookups and the output head. ")
+    if !brief && !flag(state,"verifying") { s.push("Green scores mark Chrysalis records. The lowest 60-minute BPB selects the champion. ") }
+    s.push("Estimated USD includes evaluation when recorded. Transfer fees and idle time are excluded.</p></section>")
+    page.body.push(s)
+}

@@ -1,0 +1,138 @@
+namespace lab
+
+// Only this projection crosses the dashboard API. Provider credentials never
+// belong on a rented machine. A quote is usable only on the instance it prices.
+@derive(std.Json)
+struct FX { cad:f64, date:str }
+@derive(std.Json)
+struct Quote {
+    provider:str, hourly:f64, captured:f64, compute:f64, storage:f64
+    inbound:f64, outbound:f64, disk:f64, gpu:str, count:f64, vram:f64
+    cpu:str, cores:f64, ram:f64, driver:str, since:f64, until:f64, fx:Option<FX>
+}
+fn label(j:std.json.DocNode,k:str) -> str {
+    let v=std.text.trim(field(j,k))
+    if v.len()<=100 { v } else { "" }
+}
+fn rate_part(j:std.json.DocNode,k:str) -> f64 {
+    let v=num(j,k)
+    if v>=0.0 && finite(v) { v } else { NAN }
+}
+fn normalize(j:std.json.DocNode,at:f64) -> Quote fails { Problem } {
+    let provider=label(j,"provider")
+    let hourly=rate_part(j,"hourly")
+    let compute=rate_part(j,"compute")
+    let storage=rate_part(j,"storage")
+    check(provider!="" && hourly>0.0,"Expected provider and positive USD per hour")?
+    if finite(compute) && finite(storage) { check((hourly-compute-storage).abs()<=1e-5,"Rental rates do not reconcile")? }
+    let cad=rate_part(j,"cad")
+    let date=label(j,"fxDate")
+    let fx:Option<FX> = .None
+    if cad>0.0 && date.len()==10 {
+        try { let _=std.time.parse_date(date)?;fx=.Some(FX { cad,date:date.clone() }) } catch { _=>() }
+    }
+    if j.get("fx") is .Some(value) {
+        let d=label(value,"date")
+        if num(value,"cad")>0.0 && d.len()==10 {
+            try { let _=std.time.parse_date(d)?;fx=.Some(FX {cad:num(value,"cad"),date:move d}) } catch { _=>() }
+        }
+    }
+    Quote {
+        provider:move provider,hourly,captured:at,compute,storage
+        inbound:rate_part(j,"inbound"),outbound:rate_part(j,"outbound"),disk:rate_part(j,"disk")
+        gpu:label(j,"gpu"),count:rate_part(j,"count"),vram:rate_part(j,"vram")
+        cpu:label(j,"cpu"),cores:rate_part(j,"cores"),ram:rate_part(j,"ram"),driver:label(j,"driver")
+        since:rate_part(j,"since"),until:rate_part(j,"until"),fx:move fx
+    }
+}
+fn instance() -> str needs { std.sys.Fs } {
+    let id=std.text.trim(optional_text("/root/.vast_containerlabel"))
+    std.text.strip_prefix(id,"C.") ?? id.clone()
+}
+fn host_name() -> str needs { std.sys.Fs } {
+    std.text.trim(std.sys.Fs.read_text("/etc/hostname") ?? "")
+}
+fn quote_for(j:std.json.DocNode,host:str,id:str,t:f64) -> Option<Quote> {
+    if field(j,"host")!=host || field(j,"instance")!=id || !(num(j,"captured")>0.0) { return .None }
+    let q=try { normalize(j,num(j,"captured"))? } catch { _=>return .None }
+    if q.until>0.0 && q.until<=t { return .None }
+    .Some(move q)
+}
+fn quote(root:str,t:f64) -> Option<Quote> needs { std.sys.Fs } {
+    let d=object(optional_text("$root/.cache/rental.json"))
+    if d.is_empty() { return .None }
+    quote_for(d.root(),host_name(),instance(),t)
+}
+fn price(q:Option<Quote>,override:str) -> f64 fails { Problem } {
+    let base=if q is .Some(v) { v.hourly } else { NAN }
+    if std.text.trim(override)=="" { return base }
+    let usd=decimal(override)
+    check(finite(usd) && usd>0.0,"Invalid HOURLY_USD")?
+    if finite(base) { check((usd-base).abs()<=1e-8,"Rate conflicts with this rental")? }
+    usd
+}
+fn capture(root:str,input:str,t:f64) needs { std.sys.Fs } fails { Problem,std.sys.IoError } {
+    let d=object(input)
+    check(!d.is_empty(),"Invalid quote")?
+    let j=d.root()
+    let q=normalize(j,t)?
+    let id=instance()
+    let supplied=if field(j,"instance")!="" { field(j,"instance") } else { fix(num(j,"instance"),0) }
+    if q.provider=="Vast.ai" { check(id!="" && supplied==id,"Wrong Vast instance")? }
+    check(!finite(q.until) || q.until==0.0 || q.until>t,"Expired quote")?
+    let payload=json(q)
+    let cache="${payload[0..payload.len()-1u64]},\"host\":${json(host_name())},\"instance\":${json(id)}}\n"
+    std.sys.Fs.make_dir_all("$root/.cache")?
+    std.sys.Fs.write_atomic("$root/.cache/rental.json",cache)?
+}
+
+@derive(std.Json)
+struct Sample {
+    time:f64,power:f64,powerLimit:f64,smClock:f64,smClockMax:f64,temp:f64
+    util:f64,memUsed:f64,memTotal:f64,powerCapped:bool,gpu:str
+}
+fn sample(line:str,t:f64) -> Option<Sample> {
+    let cells=std.text.split(line,",")
+    if cells.len()<10 { return .None }
+    let v:Vec<f64> = []
+    for i in 0..8u64 { v.push(decimal(std.text.trim(cells[i]))) }
+    if !finite(v[0]) && !finite(v[6]) { return .None }
+    .Some(Sample {time:t,power:v[0],powerLimit:v[1],smClock:v[2],smClockMax:v[3],temp:v[4],
+        util:v[5],memUsed:v[6],memTotal:v[7],powerCapped:std.text.trim(cells[8])=="Active",gpu:std.text.trim(cells[9])})
+}
+
+// One long-lived sampler for the whole server, independent of request count.
+// Probes and staging listeners only read the existing log.
+fn serve_dashboard(root:str,port:u16,monitor:bool) needs {http.App,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Net,std.sys.Poll}
+    fails {Problem,std.sys.IoError,http.RouteConflict} {
+    if !monitor {http.serve(port)?;return}
+    make_path("$root/logs")?
+    make_path("$root/runs")?
+    let lease=std.sys.Fs.open("$root/logs/telemetry.lock",.ReadWriteCreateNoFollow)?
+    defer {std.sys.Fs.close(move lease) ?? ()}
+    std.sys.Fs.lock(lease,.ExclusiveNonBlocking)?
+    let fd=std.sys.Fs.open("$root/runs/telemetry.jsonl",.Append)?
+    defer {std.sys.Fs.close(move fd) ?? ()}
+    let fields="power.draw,power.limit,clocks.sm,clocks.max.sm,temperature.gpu,utilization.gpu,memory.used,memory.total,clocks_event_reasons.sw_power_cap,name"
+    let cmd=std.sys.command("/usr/bin/setpriv")
+    cmd.args=["--pdeathsig","SIGKILL","--","nvidia-smi","--query-gpu=$fields","--format=csv,noheader,nounits","-i","0","-l","10"]
+    let opt=std.sys.SpawnOptions { stdin:.Null,stdout:.Capture,stderr:.Inherit,own_group:true,reset_sigpipe:true }
+    let child=std.sys.spawn_io(cmd,opt)?
+    defer {child.abort()}
+    let rest=""
+    let bytes=std.bytes.Bytes.new()
+    http.serve_with(port,http.ServeOptions {tick_ms:.Some(500)},{ _ =>
+        bytes.clear()
+        let got=child.read_stdout_within(mut bytes,0) ?? 0u64
+        if got>0 {
+            rest.push(std.text.from_utf8_lossy(bytes.view_of()))
+            let lines=std.text.split(rest,"\n")
+            for i in 0..lines.len()-1u64 {
+                if sample(lines[i],now()) is .Some(v) {std.sys.Fs.write_all(fd,"${json(v)}\n") ?? ()}
+            }
+            rest=lines[lines.len()-1u64].clone()
+            if rest.len()>4096 {rest=""}
+        }
+        http.TickAction.Continue
+    })?
+}

@@ -1,0 +1,235 @@
+namespace lab
+
+const NATIVE_CODE:[str;5]=["native/eval.cu","native/eval.h","native/data.cu","native/data.h","main.blood"]
+const INPUTS:[str;3]=["data/v4","data/eval.bin","tokenizer"]
+// Keep the protocol and shared reader independently comparable. Browser
+// bindings or presentation changes never invalidate an existing trajectory.
+const FIXED:[str;22]=[
+    "lib/libeval.so", "prep/packing/pack.blood", "prep/packing/package.blood",
+    "prep/prep.blood", "prep/stream.blood", "prep/tokenizer.blood",
+    "prep/eval_inputs.blood", "prep/ingress.blood", "prep/sources.blood",
+    "prep/incoming.blood", "prep/columns.blood", "control/archive.blood",
+    "control/trial.blood", "control/evidence.blood", "control/results.blood",
+    "control/inputs.blood", "control/admission.blood", "control/process.blood",
+    "control/storage.blood", "control/retention.blood", "control/run.blood",
+    "control/json.blood",
+]
+fn protected(root:str) -> str { "$root/.cache/protocol-$FRESH" }
+
+fn verify_inputs(base:str,code:str) needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let dest=protected(base)
+    check(folder(dest) && folder("$base/data/v4"),"Fresh inputs unavailable. Prepare and audit the stream first.")?
+    for f in NATIVE_CODE { same_tree("$dest/$f","$code/$f")? }
+    for f in FIXED { same_tree("$dest/$f","$code/$f")? }
+    for f in INPUTS { same_tree("$dest/$f","$base/$f")? }
+}
+fn seal_inputs(base:str,code:str) needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let dest=protected(base)
+    if !has(dest) {
+        let stage="$dest.building-${std.sys.Process.pid()}"
+        std.sys.Fs.create_dir_mode(stage,448u32)?
+        for f in NATIVE_CODE { copy_path("$code/$f","$stage/$f")? }
+        for f in FIXED { copy_path("$code/$f","$stage/$f")? }
+        for f in INPUTS { copy_path("$base/$f","$stage/$f")? }
+        std.sys.Fs.rename(stage,dest)?
+    }
+    verify_inputs(base,code)?
+}
+fn verify_source(root:str,id:str) needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    check(run_id(id),"Invalid trial name")?
+    same_tree("${protected(root)}/sources/$id","$root/runs/$id/source")?
+}
+fn recipe_key(key:str) -> bool {
+    if key=="V3_BAG" { return true }
+    if key.len()<=3 || !std.text.starts_with(key,"CH_") { return false }
+    for forbidden in ["CH_STEPS","CH_RESUME","CH_OUT","CH_DATA","CH_EVAL","CH_SAVE_EVERY","CH_AT","CH_EVAL_LIB"] {
+        if key==forbidden { return false }
+    }
+    let bytes:[u8]=key
+    for x in bytes { if !(x=='_' || x>='A' && x<='Z' || x>='0' && x<='9') {return false} }
+    true
+}
+fn recipe_args(input:str) -> Vec<str> fails {Problem} {
+    let args:Vec<str> = []
+    let keys:Vec<str> = []
+    for raw in std.text.split(input,"\n") {
+        let s=std.text.trim(raw)
+        if s=="" || std.text.starts_with(s,"#") {continue}
+        let parts=std.text.split(s,"=")
+        let key=parts[0]
+        if key=="RECIPE" || key=="ENGINE" {continue}
+        check(parts.len()==2 && recipe_key(key) && !keys.contains(key) && finite(decimal(parts[1])),"Invalid recipe key $key")?
+        if key=="CH_SECONDS" {check(decimal(parts[1])==3600.0,"Matched training requires 3,600 seconds")?}
+        keys.push(key.clone());args.push(s.clone())
+    }
+    args
+}
+fn profile_mix(pools:Vec<Pool>,which:u64) -> str {
+    let entries:Vec<str> = []
+    let last=pools.len()
+    while last>0 && pools[last-1u64].mix[which]==0 {last-=1}
+    for i in 0..last { entries.push("${pools[i].key}=${compact_number(pools[i].mix[which].to_f64()/1000.0)}") }
+    std.text.join(entries,",")
+}
+@derive(std.Json)
+struct Config {
+    d:f64,layers:f64,d_ff:f64,vocab:u64=65536,heads:f64,head_dim:f64,kv_heads:f64,attn_every:u64=1,
+    moe_experts:f64,moe_topk:f64,moe_every:f64,moe_shared:u64=0,softcap:u64=15
+}
+@derive(std.Json)
+struct Args {batch_tokens:u64=262144,seq_len:u64=2048,mix:str,decay_mix:str,lr:f64,clip:f64,wd:f64}
+@derive(std.Json)
+struct Settings { parent:str="",gpu:str=GPU,usd_h:f64,config:Config,args:Args,pools:std.json.Value }
+fn settings(root:str,dir:str,recipe:str,usd:f64) -> str needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let doc=object(recipe_map(recipe))
+    let v=doc.root()
+    let d=iff(num(v,"CH_WIDTH"),256.0)
+    let h=iff(num(v,"CH_HD"),64.0)
+    check(h>0.0 && d>0.0,"Invalid model width")?
+    let plan=loader(plain_text("$dir/source/native/data.cu")?)?
+    check(plan.len()==20,"Source plan mismatch")?
+    let data=std.json.object()
+    for pool in plan {
+        let p="$root/data/v4/${pool.key}"
+        let sizes:u64=0
+        for f in listing(p)? {
+            if std.text.ends_with(f,".bin") && f!="val.bin" { sizes+=plain_file("$p/$f")?.len/2u64 }
+        }
+        data.push(pool.key,number(sizes.to_f64()))
+    }
+    let cfg=Config {
+        d,layers:iff(num(v,"CH_LAYERS"),6.0),d_ff:iff(num(v,"CH_FF"),3.0*d),heads:d/h,head_dim:h,kv_heads:d/h
+        moe_experts:iff(num(v,"CH_EXPERTS"),0.0),moe_topk:iff(num(v,"CH_MOE_K"),1.0),moe_every:iff(num(v,"CH_MOE_EVERY"),1.0)
+    }
+    let args=Args {mix:profile_mix(plan,1),decay_mix:profile_mix(plan,2),lr:iff(num(v,"CH_LR"),0.001),clip:iff(num(v,"CH_CLIP"),0.5),wd:iff(num(v,"CH_WD"),1.2)}
+    json(Settings {usd_h:usd,config:move cfg,args:move args,pools:data.finish()})
+}
+fn device() needs {std.sys.Process} fails {Problem,std.sys.IoError} {
+    let out=command("nvidia-smi",["--query-gpu=name,memory.used","--format=csv,noheader,nounits"],"")?
+    let values=std.text.split(std.text.trim(out),", ")
+    check(values.len()==2 && values[0]==GPU && decimal(values[1])<1024.0,"One idle 5090 is required")?
+}
+fn stage_source(root:str,dir:str,engine:str,tree:str,usd:f64) needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let src="$dir/source"
+    let archive=historical(engine)
+    let opts="CH_SECONDS=3600\n"
+    let name=engine.clone()
+    make_path(src)?
+    if archive {
+        stage_archive(root,dir,engine)?
+        std.sys.Fs.symlink("../../data","$dir/data")?
+        std.sys.Fs.symlink("../../tokenizer","$dir/tokenizer")?
+    } else {
+        check(native_mode(engine),"Unsupported engine")?
+        directory(tree)?
+        for f in ["main.blood","package.blood","native","lib/libchcuda.so","chrysalis"] {
+            copy_path("$tree/$f","$src/$f")?
+            same_tree("$tree/$f","$src/$f")?
+        }
+        for f in NATIVE_CODE {same_tree("$root/$f","$src/$f")?}
+        let symbols=command("nm",["-D","--defined-only","$src/lib/libchcuda.so"],"")?
+        check(std.text.contains("$symbols\n"," T ch_fresh_stream_v4\n"),"Rebuild the bounded data reader")?
+        opts="${plain_text("$tree/recipe.env")?}\n"
+        let _=recipe_args(opts)?
+        check(recipe_field(opts,"V3_BAG")=="8" && decimal(recipe_field(opts,"CH_SECONDS"))==3600.0,"Wrong cohort configuration")?
+        fresh_text("$dir/recipe.env",opts)?
+        name=plain_text("$tree/identity")?
+        fresh_text("$dir/settings.json",settings(root,dir,opts,usd)?)?
+    }
+    check(recipe_name(name),"Invalid recipe name")?
+    fresh_text("$src/recipe.env","ENGINE=$engine\nRECIPE=$name\n$opts")?
+}
+fn launch_engine(root:str,dir:str,lease:std.os.Fd,h:u64) -> f64 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} fails {Problem,std.sys.IoError} {
+    let src="$dir/source"
+    let recipe=plain_text("$src/recipe.env")?
+    let (kind,_)=identify(recipe)?
+    let archive=historical(kind)
+    let out=if h>0 { "$dir/at-$h" } else { dir.clone() }
+    let _=plain_file("$root/data/eval.bin")?
+    let _=plain_file("$root/lib/libeval.so")?
+    let env:Vec<str> = [
+        "PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}","HOME=${std.sys.Env.var("HOME") ?? "/root"}","LC_ALL=C.UTF-8",
+        "ENGINE=$kind","PROTOCOL=$FRESH","CH_DATA=$root/data/v4","CH_EVAL=$root/data/eval.bin","CH_EVAL_LIB=$root/lib/libeval.so",
+        "OMP_NUM_THREADS=4","RAYON_NUM_THREADS=10","TORCHINDUCTOR_COMPILE_THREADS=4","PYTORCH_ALLOC_CONF=expandable_segments:True",
+        "PYTHONDONTWRITEBYTECODE=1","WANDB_MODE=disabled","NANOCHAT_BASE_DIR=$dir/.cache/nanochat",
+        "PYTHONPATH=$src:$root/.cache/nanochat-d6/deps"
+    ]
+    let args:Vec<str> = ["--pdeathsig","SIGKILL","--"]
+    if archive {
+        env.push("CH_SECONDS=3600")
+        args.push("$root/.venv/bin/python")
+        for v in original_args(dir,kind,h) { args.push(v.clone()) }
+    } else {
+        let _=plain_file("$src/chrysalis")?
+        for v in recipe_args(recipe)? { env.push(v.clone()) }
+        env.push("CH_OUT=$out");env.push("CH_RESUME=$dir");env.push("LD_LIBRARY_PATH=$src/lib:/usr/local/cuda/lib64")
+        if h>0 { env.push("CH_AT=$h") }
+        args.push("$src/chrysalis");args.push(if h>0 {"eval"}else{"train"})
+    }
+    let stdout=if h>0 { "output.log" } else if archive { "train.log" } else { "log.jsonl" }
+    let stderr=if h>0 { "eval.log" } else { "profile.log" }
+    let cmd=std.sys.Command {
+        program:"/usr/bin/setpriv",args:move args,cwd:dir.clone(),env:.Some(move env),
+        stdout:.File {path:"$out/$stdout"},stderr:.File {path:"$out/$stderr"},
+        timeout_ns:if h>0 {600000000000u64}else{4800000000000u64}
+    }
+    supervise(cmd,lease)?
+}
+
+fn clocked_rate(path:str,fallback:f64) -> f64 needs {std.sys.Fs} {
+    let values=std.text.split(std.text.trim(optional_text(path)),"\t")
+    if values.len()==0 { fallback } else { iff(decimal(values[0]),fallback) }
+}
+fn price_row(q:Option<Quote>,rate:f64) -> str {
+    if q is .Some(term) {
+        if term.fx is .Some(fx) { return "${compact_number(rate)}\t${compact_number(fx.cad)}\t${fx.date}" }
+    }
+    "${compact_number(rate)}\t-\t-"
+}
+fn measure(root:str,engine:str,id:str,tree:str,retry:bool) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Stdio,HostAbi} fails {Problem,std.sys.IoError} {
+    check(run_id(id),"Invalid trial ID")?
+    let path="$root/runs/$id"
+    let lock=trial_file(root)?
+    defer {std.sys.Fs.close(move lock) ?? ()}
+    std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?
+    std.sys.Fs.lock(lock,.RangeExclusive {start:0,len:0})?
+    make_path("$root/runs")?
+    if !retry { std.sys.Fs.create_dir_mode(path,448u32)? }
+    directory(path)?
+    let lease=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close(move lease) ?? ()}
+    std.sys.Fs.truncate(lock,0)?
+    std.sys.Fs.write_all(lock,id)?
+    device()?
+    verify_inputs(root,root)?
+    if !retry {
+        let q=quote(root,now())
+        let rate=price(q,std.sys.Env.var("HOURLY_USD") ?? "")?
+        check(rate>0.0,"Capture the current rental price")?
+        stage_source(root,path,engine,tree,rate)?
+        fresh_text("$path/usd_h",price_row(q,rate))?
+        copy_path("$path/source","${protected(root)}/sources/$id")?
+        verify_source(root,id)?
+        log_line("Training $engine $id")?
+        let seconds=launch_engine(root,path,lease,0)?
+        fresh_text("$path/train.seconds",compact_number(seconds))?
+    }
+    verify_source(root,id)?
+    verify_inputs(root,root)?
+    let tr=trace(path,Cohort {protocol:FRESH})?
+    check_all(path,tr)?
+    for h in unscored(path,tr)? {
+        let loc="$path/at-$h"
+        check(!has("$loc/scores"),"Timing record missing. A score cannot be overwritten.")?
+        log_line("Evaluating $id $h")?
+        let seconds=launch_engine(root,path,lease,h)?
+        let scores=score_fields(loc)?
+        fresh_text("$loc/eval.seconds",compact_number(seconds))?
+        log_line("$h seconds · BPB ${scores[0]} · evaluation ${fix(seconds,2)}")?
+    }
+    check(unscored(path,tr)?.is_empty(),"Incomplete evaluation")?
+    verify_inputs(root,root)?
+    verify_source(root,id)?
+    finish_replay(root,id)?
+    log_line("Complete $id · ranking awaits review")?
+}

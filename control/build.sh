@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# Build the native services and the two browser entry points in an isolated
+# Blood workspace. This target cannot start a trainer, evaluator or server.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root="$PWD"
+export PATH="$root/.cache/build-tools:$root/.cache/blood/bin:$PATH" BLOOD_TOOLCHAIN=local BLOOD_STD_STORE=0
+export BLOOD_WASM_LD="${BLOOD_WASM_LD:-$(command -v wasm-ld-18 || command -v wasm-ld)}"
+sdk=f3fc22cb0beab5bef698feaf274a7d472deb61af
+digest=c60354962c04f70e8a442c07977edf244d5383e2d626469df023f9e4fc55b4f9
+build="$root/.cache/stack"
+mkdir -p "$build"
+exec 9>"$build/build.lock"; flock 9
+if [[ ! -s "$build/pkg/ui/web/js/window.js" || ! -s "$build/UNICODE-LICENSE.txt" ]];then
+    archive="$root/.cache/blood-sdk.tgz"
+    if [[ ! -s "$archive" ]];then
+        curl -qfsSL --proto '=https' --proto-redir '=https' --retry 3 \
+            "https://codeload.github.com/anomalyco/blood/tar.gz/$sdk" -o "$archive.part"
+        mv "$archive.part" "$archive"
+    fi
+    printf '%s  %s\n' "$digest" "$archive"|sha256sum -c --status
+    tar -xzf "$archive" --strip-components=1 --no-same-owner -C "$build" \
+        "blood-$sdk"/{std,LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt,tools/ui-preview} \
+        "blood-$sdk"/pkg/{verify,abi,ui,html,http,tls,schedule,snappy,parquet,regex}
+fi
+cd "$build"
+cat >workspace.blood <<'WORK'
+Workspace {
+    members: [
+        "std","pkg/verify","pkg/abi","pkg/html","pkg/ui","pkg/ui/tokens","pkg/ui/authority",
+        "pkg/ui/doc","pkg/ui/handoff","pkg/ui/render_plan","pkg/ui/web","pkg/board",
+        "pkg/http","pkg/tls","pkg/tls/io","pkg/schedule","pkg/snappy","pkg/parquet","pkg/regex",
+        "pkg/packing","pkg/lab","pkg/worker"
+    ]
+}
+WORK
+for pkg in lab board packing worker;do
+    mkdir -p "pkg/$pkg"
+    rm -f "pkg/$pkg/"*.blood
+done
+cp "$root/control/"*.blood pkg/lab/
+for file in "$root/prep/"*.blood;do
+    if [[ $file == */columns.blood ]];then cp "$file" pkg/parquet/chrysalis.blood;else cp "$file" pkg/lab/;fi
+done
+cp "$root/dashboard/"*.blood "$root/playground/playground.blood" pkg/board/
+cp "$root/playground/worker/"*.blood pkg/worker/
+# Embed the unchanged standalone packer as a direct Blood dependency.
+sed '/toolchain:/d;s/"prep_\*", //' "$root/prep/packing/package.blood" >pkg/packing/package.blood
+sed '/^@export/d;s/^priv extern service Zlib/pub extern service Zlib/' "$root/prep/packing/pack.blood" >pkg/packing/pack.blood
+mkdir -p pkg/{worker,lab}/lib
+cp "$root/lib/libchcuda.so" pkg/worker/lib/
+cp -L /lib/x86_64-linux-gnu/libzstd.so.1 pkg/lab/lib/libzstd.so
+
+# Supply the SDK's frame ABI intact, dispatching through our ui.App model.
+sed -e 's/namespace preview/namespace board/' -e 's/\.step_with(/.step(/;s/\.edit_with(/.edit(/;s/, draw, on)/)/' \
+    tools/ui-preview/frame.blood >pkg/board/frame.blood
+blood_cmd(){ blood --db db "$@"; }
+if [[ ! -f .loaded ]];then blood_cmd load .;touch .loaded;fi
+if [[ ${1:-} == test ]];then
+    export CH_TEST_INPUTS="${CH_TEST_INPUTS:-$root}"
+    if [[ -s "$root/.cache/nanochat-d6/src/scripts/clocked.py" ]];then export CH_TEST_ARCHIVES="$root";fi
+    blood_cmd test pkg/lab/ pkg/board/ pkg/packing/ --engine native --timeout 90
+    exit
+fi
+mkdir -p out/dashboard out/playground browser
+blood_cmd build lab.main -o lab
+blood_cmd build worker.main -o out/infer
+blood_cmd build board --cdylib --target wasm32-unknown-unknown --opt z --lto full -o out/board.wasm
+cp pkg/ui/web/js/{abi,render,trap}.js browser/
+# Keep the first-party host. Expose only our application exports and its
+# Canvas2D stroke bridge, sharing one memory and window across all plots.
+sed -e '/get dead() { return dead }/i\    e, handle,' -e 's/WebAssembly.instantiate(bytes/WebAssembly.instantiateStreaming(bytes/' \
+    pkg/ui/web/js/window.js >browser/window.js
+printf '\nexport { createStrokePainter }\n' >>browser/render.js
+cp "$root/dashboard/"*.js "$root/playground/play.js" browser/
+cat LICENSE UNICODE-LICENSE.txt THIRD-PARTY-NOTICES.md >out/Blood-LICENSE.txt
+cp "$root/dashboard/logo.svg" out/dashboard/
+for app in dashboard playground;do
+    cp "$root/$app/"{index.html,styles.css} "out/$app/"
+    script=main
+    if [[ $app == playground ]];then script=play;fi
+    esbuild "browser/$script.js" --bundle --minify --format=esm --target=es2022 --charset=utf8 --outfile="out/$app/$script.js"
+done
+# Static compression is outside the serving and training paths.
+for f in out/board.wasm out/*/*.{html,js,css,svg};do
+    if [[ -f $f ]];then brotli -q 11 -f -k "$f";fi
+done
+mkdir -p "$root/.cache/app/"{dashboard,playground}
+for f in out/{infer,board.wasm,board.wasm.br,Blood-LICENSE.txt} out/*/*;do
+    dest="$root/.cache/app/${f#out/}"
+    cp -p "$f" "$dest.tmp" && mv -f "$dest.tmp" "$dest"
+done
+cp -p lab "$root/lab.tmp"
+mv -f "$root/lab.tmp" "$root/lab"

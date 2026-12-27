@@ -1,0 +1,120 @@
+namespace board
+
+// The RGBA logo's alpha channel becomes a signed distance field in-place.
+// Keep the high bit as "inside" throughout both chamfer passes.
+priv fn dist(bits: u32) -> f32 { std.f32.from_bits(bits & 0x7fffffffu32) }
+
+priv fn edge(mut field: [u32], i: u64, above: u64, left: u64) {
+    let d = std.num.min<f32>(dist(field[i]), std.num.min<f32>(dist(field[above]), dist(field[left])) + 1.0)
+    let v = std.num.min<f32>(d, std.num.min<f32>(dist(field[above + 1u64]), dist(field[above - 1u64])) + 1.414)
+    field[i] = (field[i] & 0x80000000u32) | v.to_bits()
+}
+
+@export("dash_sdf")
+pub fn sdf(mut field: [u32], stride: u32) -> bool {
+    let w = stride.to_u64()
+    let n = field.len()
+    if w < 3u64 || n < 3u64 * w || n % w != 0u64 { return false }
+    for i in 0..n {
+        let ink = field[i] & 0x80000000u32
+        let d: f32 = if i >= w && i < n - w && (((field[i-1u64] ^ ink) | (field[i+1u64] ^ ink) |
+              (field[i-w] ^ ink) | (field[i+w] ^ ink)) & 0x80000000u32) != 0u32 { 0.0 } else { 1000.0 }
+        field[i] = ink | d.to_bits()
+    }
+    for i in w+1u64..n-w { edge(mut field, i, i-w, i-1u64) }
+    for p in w+1u64..n-w {
+        let i = n-1u64-p
+        edge(mut field, i, i+w, i+1u64)
+    }
+    for i in 0..n {
+        let sign: f32 = if field[i] >> 31u32 != 0u32 { 1.0 } else { -1.0 }
+        field[i] = std.num.clamp<f32>(128.0 + sign * (dist(field[i]) * 2.0 + 1.0), 0.0, 255.0).to_u32()
+    }
+    true
+}
+
+struct Wing {
+    last:f64= -1000.0,x:f64=0.0,y:f64=0.0,hover:f64=0.0
+}
+// The first sixteen doubles are browser measurements. The rest are
+// normalized shader uniforms shared by both drawing backends.
+@export("dash_scene")
+pub fn scene(handle:u64,mut p:[f64]) -> bool {
+    if p.len()!=25 || p[0]<=0.0 || p[1]<=0.0 || p[4]<=0.0 || p[5]<=0.0 {return false}
+    let .Some(s)=std.hot.try_box_take<State>(handle) else {return false}
+    defer {std.hot.box_put<State>(handle,move s)}
+    let dt=p[6]-s.model.wing.last
+    let age=high(0.0,p[6]-p[10])
+    let active=p[9]!=0.0
+    let reduced=p[13]!=0.0
+    let delay:f64=if p[14]==0.0 {120.0}else if active || age<3000.0 {32.0}else{55.0}
+    if p[15]==0.0 && (reduced || dt<delay) {return false}
+    if s.model.wing.hover<0.01 {s.model.wing.x=p[7];s.model.wing.y=p[8]}
+    let f=1.0-(-clip(dt,0.0,100.0)/65.0).exp()
+    s.model.wing.x+=(p[7]-s.model.wing.x)*f
+    s.model.wing.y+=(p[8]-s.model.wing.y)*f
+    s.model.wing.hover+=(p[9]-s.model.wing.hover)*f
+    s.model.wing.last=p[6]
+    p[16]=low(p[4]*1.07,p[5]*1.42)
+    p[17]=(p[2]+p[4]*0.5).round()
+    p[18]=(p[3]+p[5]*0.5).round()
+    p[19]=if reduced {4.0}else{p[6]/1000.0}
+    p[20]=s.model.wing.x;p[21]=s.model.wing.y
+    p[22]=if reduced {0.0}else{s.model.wing.hover}
+    p[23]=if reduced {100.0}else{age/1000.0}
+    p[24]=if p[16]<330.0 {3.6}else{4.45}
+    true
+}
+fn square(x:f64) -> f64 { x*x }
+
+// Bounded low-rate Canvas fallback for clients without WebGL 2. Emit only
+// visible glyphs. The host translates the tuples into fillText calls.
+@export("dash_cells")
+pub fn cells(p:[f64],light:bool,map:[u8],mut out:[f32]) -> u32 {
+    if p.len()!=25 || p[16]<=0.0 || p[24]<3.0 || map.len()!=748*561 {return 0}
+    let dx=p[24];let dy=dx*1.65;let k=p[16]/660.0
+    let t=p[19];let age=p[23];let mid=265.0*(1.0-(-age).exp())
+    let scale=k*(1.0+0.018*(0.9*t).sin())
+    let glow_at=1.7*(t*0.11-(t*0.11).floor())
+    let n:u64=0
+    let y=dy*0.5
+    while y<p[1] {
+        let x= -dx*0.5
+        while x+dx<p[0] {
+            x+=dx
+            let hover=if p[22]<=0.0 {0.0}else{p[22]*((square(x-p[20])+square(y-p[21]))/(-3600.0)).exp()}
+            let wave:f64=0.0;let offset:f64=0.0
+            if age<3.0 {
+                let radius=(square(x-p[11])+square(y-p[12])).sqrt()
+                let u=(radius-mid)/50.0
+                wave=(6.283*u).sin()*(-u*u).exp()*low(1.0,4.0*age)*(1.0-age/3.0)
+                offset=4.0*wave/high(12.0,radius)
+            }
+            let i=((x-p[17]-offset*(x-p[11]))/scale+374.0).floor()
+            let j=((y-p[18]-offset*(y-p[12]))/k+280.5).floor()
+            let edge=if i>=0.0 && j>=0.0 && i<748.0 && j<561.0 { (map[j.to_u64()*748u64+i.to_u64()].to_f64()-128.0)*0.5 }else{ -64.0 }
+            let tone:f64=0.0;let alpha:f64=0.0;let index:f64=0.0
+            if edge>= -1.5 {
+                let depth=low(1.0,(edge+1.5)/12.0)
+                let brightness=(depth*(2.0-depth)).sqrt()
+                let shine=(-82.0*square(i/748.0+0.35*j/561.0-glow_at)).exp()
+                tone=low(1.0,0.64*brightness+0.6*shine+0.1*wave+0.38*hover)
+                alpha=(0.72+0.28*brightness)*low(1.0,depth*4.0)
+                index=(9.0+brightness*6.0).round()
+            } else {
+                let v=0.5+0.25*(y*0.053+t*0.6+(0.01*x).sin()*2.2).sin()+0.25*(0.023*x+0.035*y-0.24*t).cos()
+                let flow=1.0-(2.0*v-1.0).abs()
+                let glow=(-square(edge/29.0)).exp()
+                index=(4.7*flow*flow*flow+glow*1.5+hover).floor()
+                if index<1.0 {continue}
+                alpha=(if light {0.48}else{1.0})*(0.03+0.19*flow.pow(5.0)+0.28*glow+0.14*wave.abs()+0.17*hover)
+                tone=if glow>0.1 { -1.0 } else { -2.0 }
+            }
+            if n+5u64>out.len() {return n.to_u32()}
+            out[n]=x.to_f32();out[n+1]=y.to_f32();out[n+2]=index.to_f32()
+            out[n+3]=alpha.to_f32();out[n+4]=tone.to_f32();n+=5
+        }
+        y+=dy
+    }
+    n.to_u32()
+}

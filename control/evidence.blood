@@ -1,0 +1,251 @@
+namespace lab
+
+// Strict evidence reader. The dashboard tolerates a partially written log,
+// but no tolerant path is used to admit, retry, prune or compare results.
+struct Crossing {
+    h:u64,step:u64,slots:u64,elapsed:f64,previous:f64,save:f64,at:f64
+}
+struct Trace {
+    params:u64,started:f64,bags:u64=0,points:Vec<Crossing> = []
+}
+fn trace_of(log:str,c:Cohort) -> Trace fails {Problem} {
+    let lines=std.text.split(std.text.trim(log),"\n")
+    let doc=std.json.Doc.parse("[${std.text.join(lines,",")}]") ?? fail .Invalid {msg:"Malformed trace"}
+    let rows=doc.root()
+    let .Some(first)=rows.at(0) else {fail .Invalid {msg:"No training trace"}}
+    let .Some(last)=rows.at(rows.len()-1u64) else {fail .Invalid {msg:"Missing endpoint"}}
+    let .Some(s)=first.get("schedule") else {fail .Invalid {msg:"Missing schedule"}}
+    check(field(first,"event")=="start" && num(first,"world")==1.0 && num(first,"seed")==0.0 &&
+        num(first,"cold_updates")==11.0 && uint(first,"budget_seconds")==3600 &&
+        field(first,"protocol")==c.protocol && field(first,"gpu")==c.gpu && uint(s,"batch_tokens")==262144 &&
+        field(last,"event")=="done","Invalid measurement protocol")?
+    let tr=Trace { started:num(first,"time"),params:uint(first,"params") }
+    let ph:Vec<str> = []
+    let sch=Schedule { batch:262144,bag:8 }
+    let it=rows.elems()
+    while it.next(rows) is .Some(r) {
+        let event=field(r,"event")
+        check(r.is_object() && !(num(r,"skipped")>0.0) && event!="skip" && event!="failed" && event!="resume","Interrupted trajectory")?
+        if event=="phase" {
+            ph.push(field(r,"phase"))
+            if field(r,"phase")=="tok" { tr.bags=uint(r,"step");sch.bagEnd=tr.bags }
+        }
+        if event=="width" {
+            let w=uint(r,"width");let start=uint(r,"step")
+            let n=sch.widths.len()
+            check((w==1 || w==2 || w==4 || w==8) && (n==0 || start>sch.widths[n-1].step),"Bad width event")?
+            sch.widths.push(Width {step:start,width:w})
+        }
+        if event=="crossing" {
+            let p=Crossing { h:uint(r,"target"),step:uint(r,"step"),slots:uint(r,"tokens_seen"),
+                elapsed:num(r,"elapsed"),previous:num(r,"previous"),save:num(r,"save_s"),at:num(r,"time") }
+            let i=tr.points.len()
+            check(i<4 && p.h==H[i] && p.previous>0.0 && p.previous<p.h.to_f64() && p.elapsed>=p.h.to_f64() &&
+                p.save>0.0 && p.step>11 && p.step<1000000000 && p.slots%262144==0 && p.slots>=p.step*262144 &&
+                (i==0 || (p.previous>=tr.points[i-1u64].elapsed && p.step>tr.points[i-1u64].step && p.slots>tr.points[i-1u64].slots)),"Invalid crossing")?
+            tr.points.push(p)
+        }
+    }
+    check(tr.points.len()==4 && tr.points[3].step==uint(last,"step"),"Incomplete trajectory")?
+    check(std.text.join(ph," ")=="bag tok decay_meta decay","Invalid source phases")?
+    if sch.widths.len()>0 {
+        check(sch.widths[0].step==0 && sch.widths[0].width==8 && sch.widths[sch.widths.len()-1].width==1,"Invalid input ramp")?
+    }
+    for p in tr.points { check(p.slots==token_slots(sch,0,p.step),"Exposure does not match training trace")? }
+    tr
+}
+fn trace(dir:str,c:Cohort) -> Trace needs {std.sys.Fs} fails {Problem} {
+    trace_of(plain_text("$dir/log.jsonl")?,c)?
+}
+fn score_fields(dir:str) -> Vec<str> needs {std.sys.Fs} fails {Problem} {
+    let xs=std.text.split(plain_text("$dir/scores")?,"\t")
+    check(xs.len()==6,"Expected six scores")?
+    for i in 0..6u64 { check(finite(decimal(xs[i])) && (i==1 || positive(xs[i])),"Malformed score")? }
+    xs
+}
+fn unscored(dir:str,tr:Trace) -> Vec<u64> needs {std.sys.Fs} fails {Problem} {
+    let out:Vec<u64> = []
+    for p in tr.points {
+        let path="$dir/at-${p.h}"
+        if has("$path/scores") {
+            let _=score_fields(path)?
+            if has("$path/eval.seconds") {
+                check(positive(plain_text("$path/eval.seconds")?),"Invalid scoring time")?
+                continue
+            }
+        }
+        out.push(p.h)
+    }
+    out
+}
+fn historical(kind:str) -> bool { kind=="historical-v1" || kind=="historical-v2" || kind=="nanochat-d6" }
+fn native_mode(kind:str) -> bool { kind=="v3" || kind=="adaptive" }
+fn recipe_name(name:str) -> bool {
+    let b:[u8]=name
+    for v in b { if !((v>='0' && v<='9') || (v>='a' && v<='z') || v=='-' || v=='_') {return false} }
+    name.len()>0
+}
+fn identify(recipe:str) -> (str,str) fails {Problem} {
+    let k=recipe_field(recipe,"ENGINE")
+    let name=recipe_field(recipe,"RECIPE")
+    check((historical(k) || native_mode(k)) && recipe_name(name),"Unknown recipe")?
+    (k,name)
+}
+fn geom(kind:str,v:std.json.DocNode,params:u64) -> str {
+    match kind {
+        "historical-v1"=>"8L × 256d · 4H · MoE 3/128 · 390.7M"
+        "historical-v2"=>"8L × 256d · 4H · MoE 3/128 · 1.11B"
+        "nanochat-d6"=>"6L × 384d · 3H · dense · 136.4M"
+        _=>"${fix(num(v,"CH_LAYERS"),0)}L × ${fix(num(v,"CH_WIDTH"),0)}d · MoE ${fix(num(v,"CH_MOE_K"),0)}/${fix(num(v,"CH_EXPERTS"),0)} · ${fix(params.to_f64()/1e6,1)}M"
+    }
+}
+fn compact_number(x:f64) -> str {
+    let s=json(x)
+    std.text.strip_suffix(s,".0") ?? s.clone()
+}
+// Live and completed checkpoints share the exact reader. Missing score/time
+// pairs stay absent from the display and block admission.
+fn measurements(root:str,id:str,label:str,parent:str,c:Cohort) -> Series needs {std.sys.Fs} fails {Problem} {
+    read_results(root,id,label,parent,c,false)?
+}
+fn read_results(root:str,id:str,label:str,parent:str,c:Cohort,live:bool) -> Series needs {std.sys.Fs} fails {Problem} {
+    check(run_id(id) && (parent=="" || run_id(parent)),"Invalid run ID")?
+    let dir="$root/runs/$id"
+    let recipe=plain_text("$dir/source/recipe.env")?
+    let (kind,name)=identify(recipe)?
+    let tr=trace(dir,c)?
+    let v=object(recipe_map(recipe))
+    let geometry=geom(kind,v.root(),tr.params)
+    let prices=std.text.split(plain_text("$dir/usd_h")?,"\t")
+    let rate=clocked_rate("$dir/usd_h",NAN)
+    check(finite(rate) && rate>0.0,"No recorded rate")?
+    // Single-field receipts were recorded under the original fixed exchange
+    // convention. New receipts carry the contemporaneous quote, or a gap.
+    let fx=if prices.len()==1 { 1.4339 } else { decimal(prices[1]) }
+    let out=Series {}
+    for p in tr.points {
+        let path="runs/$id/at-${p.h}"
+        if live && (!has("$root/$path/scores") || regular_len("$root/$path/eval.seconds")==0) {continue}
+        let xs=score_fields("$root/$path")?
+        let seconds=decimal(plain_text("$root/$path/eval.seconds")?)
+        check(seconds>0.0 && finite(seconds),"Invalid evaluation clock")?
+        let wall=if p.h==3600 { decimal(plain_text("$dir/train.seconds")?) } else { p.at-tr.started }
+        let slot_s=fix(((p.step-11u64).to_f64()*262144.0/p.elapsed).round(),0)
+        out.rows.push(Row {
+            run:id.clone(),parent:parent.clone(),status:if kind=="nanochat-d6" {"hour-reference"}else{"revision"}
+            val_bpb:xs[0].clone(),core:xs[1].clone(),mmlu_bpb:xs[2].clone(),gsm8k_bpb:xs[3].clone(),math_bpb:xs[4].clone(),humaneval_bpb:xs[5].clone()
+            steps:"${p.step}",tokens:"${p.slots}",seconds:compact_number(p.elapsed),wall_s:compact_number(wall),diag_s:compact_number(seconds),positions_s:slot_s,
+            usd_h:compact_number(rate),cad:if fx>0.0 {fix(wall*rate*fx/3600.0,6)}else{""},diag_cad:if fx>0.0 {fix(seconds*rate*fx/3600.0,6)}else{""}
+            source:"runs/$id/source",checkpoint:path,diag_state:"complete",gpu:c.gpu.clone(),geometry:geometry.clone()
+            description:"Continuous hour · ${p.h/60} min",protocol:c.protocol.clone(),revision:label.clone(),recipe:name.clone(),engine:kind.clone()
+            target_s:"${p.h}",previous_s:compact_number(p.previous),save_s:compact_number(p.save)
+        })
+    }
+    if !live {check(valid(out,c),"Incomplete measured trajectory")?}
+    out
+}
+fn evidence(root:str,g:Series,c:Cohort) needs {std.sys.Fs} fails {Problem} {
+    check(valid(g,c),"A complete trajectory is required")?
+    let first:view Row=g.rows[0]
+    let session="$root/runs/${first.run}"
+    let recipe=plain_text("$session/source/recipe.env")?
+    check(recipe_field(recipe,"RECIPE")==first.recipe && recipe_field(recipe,"ENGINE")==first.engine,"Recipe mismatch")?
+    let tr=trace(session,c)?
+    for i in 0..4u64 {
+        let r:view Row=g.rows[i]
+        let p:view Crossing=tr.points[i]
+        check(p.step==integer(r.steps) && p.slots==integer(r.tokens) && p.elapsed==decimal(r.seconds) &&
+            p.previous==decimal(r.previous_s) && p.save==decimal(r.save_s),"Crossing mismatch")?
+        let path=available(root,r)?
+        let values=score_fields(path)?
+        for j in 0..6u64 { check(values[j]==score_text(r,j),"Scorer output mismatch")? }
+        let at=plain_file("$path/scores")?.modified.ns
+        for f in checkpoint_files(r) {
+            if has("$path/$f") { check(plain_file("$path/$f")?.modified.ns<=at,"Scores predate snapshot")? }
+        }
+    }
+}
+
+fn check_part(dir:str,part:str,n:u64,bits:u64,width:u64,magic:u64,step:u64) needs {std.sys.Fs,HostAbi} fails {Problem,std.sys.IoError} {
+    if n==0 { return }
+    let info=checkpoint_info("$dir/$part")?
+    let h=info.header.view_of()
+    check(h.len()>=40 && info.bytes==40u64+n*2u64 && std.bytes.load_u64_le(h,0)==magic &&
+          std.bytes.load_u64_le(h,8)==step && std.bytes.load_u32_le(h,16).to_u64()==bits &&
+          std.bytes.load_u32_le(h,32).to_u64()==width && std.bytes.load_u32_le(h,36)==1,"Invalid checkpoint $part")?
+}
+fn checkpoint_native(dir:str,recipe:str,tr:Trace,p:Crossing) needs {std.sys.Fs,HostAbi} fails {Problem,std.sys.IoError} {
+    let slots=integer(recipe_field(recipe,"CH_SENSE"))
+    let bits=integer(recipe_field(recipe,"CH_LEX_BITS"))
+    let width=std.num.parse_u64(recipe_field(recipe,"CH_WIDTH")) ?? 256u64
+    check((bits==0 || bits>=4 && bits<=25) && (slots==0 || slots==8 || slots==16 || slots==32),"Invalid lexical dimensions")?
+    let lexical:u64=if bits>0 { 128u64<<bits } else { 0u64 }
+    let sense=slots*65536u64*128u64
+    check_part(dir,"lexical",lexical,bits,width,0x43484c4558000001u64,p.step)?
+    check_part(dir,"sense",sense,if slots==8 {19}else if slots==16 {20}else{21},128,0x43484c4558000002u64,p.step)?
+    let size=plain_file("$dir/model")?.len
+    check(tr.params>lexical+sense && tr.params<1_000_000_000_000u64,"Invalid model size")?
+    let payload=(tr.params-lexical-sense)*4u64+48u64
+    check(size>=payload+8u64 && size<payload+4096u64,"Checkpoint shape mismatch")?
+    let fd=std.sys.Fs.open("$dir/model",.ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let buf=std.bytes.Bytes.new()
+    exactly(fd,0,8,mut buf)?
+    check((std.bytes.load_u64_le(buf.view_of(),0)>>24u64)==0x4348525953u64,"Bad model header")?
+    exactly(fd,size-payload,48,mut buf)?
+    let h=buf.view_of()
+    check(std.bytes.load_u32_le(h,40)==1,"Unexpected world size")?
+    let counters=[p.step,(p.elapsed*1e9).round().to_u64(),p.slots,minn(p.step,tr.bags),(p.previous*1e9).round().to_u64()]
+    for i in 0..5u64 {
+        check(std.bytes.load_u64_le(h,8u64*i)==counters[i],"Checkpoint counters do not match training trace")?
+    }
+}
+fn check_all(dir:str,tr:Trace) needs {std.sys.Fs,HostAbi} fails {Problem,std.sys.IoError} {
+    let recipe=plain_text("$dir/source/recipe.env")?
+    let (kind,_)=identify(recipe)?
+    for p in tr.points {
+        let folder="$dir/at-${p.h}"
+        directory(folder)?
+        if historical(kind) {
+            let meta=object(plain_text("$folder/meta.json")?)
+            check(!meta.is_empty() && uint(meta.root(),"step")==p.step && uint(meta.root(),"tokens_seen")==p.slots,"Checkpoint counters disagree")?
+            let file=if kind=="nanochat-d6" { "model.pt" } else { "model.safetensors" }
+            let _=weight("$folder/$file")?
+        } else { checkpoint_native(folder,recipe,tr,p)? }
+    }
+}
+fn audit_recordings(root:str) needs {std.sys.Fs,std.sys.Stdio,HostAbi} fails {Problem,std.sys.IoError} {
+    let book=ledger(root)?
+    check(dump(book)==exact_text("$root/results.tsv")?,"TSV round-trip mismatch")?
+    check(graph(book)==exact_text("$root/progress.svg")?,"README chart is out of sync")?
+    for g in book.series {
+        let r:view Row=g.rows[0]
+        let c=Cohort {protocol:r.protocol.clone(),gpu:r.gpu.clone()}
+        if c.protocol==FRESH && c.gpu==GPU {
+            let replay=measurements(root,r.run,r.revision,r.parent,c)?
+            for i in 0..4u64 {
+                let old=g.rows[i].clone()
+                let measured=replay.rows[i].clone()
+                measured.status=old.status.clone()
+                measured.record_at_entry=old.record_at_entry.clone()
+                measured.checkpoint=old.checkpoint.clone()
+                if r.engine=="historical-v2" && old.status!="verified" {
+                    measured.geometry.push(" · V2 stabilized")
+                    measured.description.push(" · peak LR × √(300/3600), zero-limit router gradient")
+                }
+                if measured!=old {
+                    std.sys.Stdio.eprintln("Recorded ${encode(old,true)}")
+                    std.sys.Stdio.eprintln("Measured ${encode(measured,true)}")
+                    fail .Invalid { msg:"Different evidence" }
+                }
+            }
+            if r.status=="verified" {
+                evidence(root,replay,c)?
+                let tr=trace("$root/runs/${r.run}",c)?
+                check_all("$root/runs/${r.run}",tr)?
+            }
+        }
+        for p in g.rows { if p.checkpoint!="" { let _=available(root,p)? } }
+        std.sys.Stdio.write_out("${r.run} ${r.revision} ${r.protocol} OK\n")?
+    }
+}

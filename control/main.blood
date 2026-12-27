@@ -1,0 +1,151 @@
+namespace lab
+
+fn asset(req:http.Request,base:str) -> http.Response needs {std.sys.Fs} {
+    let file=req.param(0) ?? "index.html"
+    let mime=match file {
+        "board.wasm"=>"application/wasm"
+        "index.html"=>"text/html; charset=utf-8"
+        "styles.css"=>"text/css; charset=utf-8"
+        "main.js"|"play.js"=>"text/javascript; charset=utf-8"
+        "logo.svg"=>"image/svg+xml"
+        _=>return http.Response.text(404,"Not found")
+    }
+    let path=if file=="board.wasm" {".cache/app/board.wasm"} else {".cache/app/$base/$file"}
+    let use_br=std.text.contains(req.header("accept-encoding") ?? "","br") && has("$path.br")
+    let name=if use_br {"$path.br"}else{path.clone()}
+    let tag="\"${snapshot_file(name)}\""
+    if tag!="\"\"" && (req.header("if-none-match") ?? "")==tag {
+        return http.Response.bytes(304,[]).with_header("ETag",tag).with_header("Vary","Accept-Encoding")
+    }
+    let bytes=try {std.sys.Fs.read(name)?} catch {_=>return http.Response.text(404,"Not found")}
+    let r=http.Response.bytes(200,move bytes).with_content_type(mime).with_header("ETag",tag)
+        .with_header("Cache-Control","no-cache").with_header("Vary","Accept-Encoding").with_header("X-Content-Type-Options","nosniff")
+    if use_br {r.with_header("Content-Encoding","br")}else{r}
+}
+fn local_port(key:str,fallback:u16) -> u16 needs {std.sys.Env} fails {Problem} {
+    let v=std.sys.Env.var(key) ?? "$fallback"
+    let port=integer(v)
+    check(port>1023 && port<65536,"Invalid loopback port")?
+    port.to_u16()
+}
+
+fn deletion(root:str,req:http.Request) -> http.Response needs {std.sys.Fs,std.sys.Process,std.sys.Env} {
+    let allowed=std.sys.Env.var("CH_DASH_PORT") ?? "8686"
+    let host=req.header("host") ?? ""
+    let id=req.param(0) ?? ""
+    if !(host=="127.0.0.1:$allowed" || host=="localhost:$allowed") || (req.header("origin") ?? "")!="http://$host" ||
+       (req.header("x-confirm-run") ?? "")!=id || !run_id(id) { return http.Response.text(403,"Invalid request or origin") }
+    let tag=req.header("if-match") ?? ""
+    let key=identity("$root/runs/$id")
+    if tag.len()<=2 || !std.text.starts_with(tag,"\"") || !std.text.ends_with(tag,"\"") { return http.Response.text(412,"Refresh and confirm again.") }
+    let token=tag[1..tag.len()-1u64]
+    if (key!="" && token!=key) || (key=="" && !std.text.starts_with(token,"record-")) {
+        return http.Response.text(412,"Run changed. Refresh and confirm again.")
+    }
+    try { delete_run(root,id,token)?;http.Response.bytes(204,[]) } catch {
+        Problem.Invalid {msg}=>http.Response.text(409,msg)
+        std.sys.IoError {..}=>http.Response.text(409,"Could not finish deletion. Refresh and check the dashboard log.")
+    }
+}
+
+layer Dashboard: http.App needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    fn routes(mut b:http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get,"/",0)?
+        b.add(.Get,"/{asset}",1)?
+        b.add(.Get,"/api/state",2)?
+        b.add(.Delete,"/api/runs/{id}",3)?
+    }
+    fn handle(mut req:http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(error) { return error }
+        let root=std.sys.Fs.resolve(".") ?? ""
+        if root=="" { return http.Response.text(503,"Project root unavailable") }
+        if req.route_id==3 {return deletion(root,req)}
+        if req.route_id==2 {
+            return try { state_reply(root,req)? } catch {
+                Problem.Invalid {msg}=>http.Response.text(503,msg)
+            }
+        }
+        asset(req,"dashboard")
+    }
+}
+
+fn read_input(cap:u64) -> str needs {std.sys.Stdio} fails {std.sys.IoError,Problem} {
+    let buf=std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)?>0 { check(buf.len()<=cap,"Input too large")? }
+    buf.into_str() ?? fail .Invalid { msg:"Invalid UTF-8" }
+}
+fn check_terminal() needs {HostAbi} fails {Problem} {
+    check(HostAbi.tty(0)==1 && HostAbi.tty(1)==1,"An interactive rental terminal is required")?
+}
+fn dispatch(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Stdio,HostAbi,packing.Zlib,http.App,std.sys.Net,std.sys.Random,std.sys.Poll} fails {std.sys.IoError,Problem,http.RouteConflict} {
+    let home=root_dir()?
+    check(!args.is_empty(),"Expected a dashboard, playground, data or research command")?
+    let a=args[0]
+    let n=args.len()
+    if a=="check-holdout" {let t=lexicon(home)?;verify_holdout(home,t,"$home/data/v4")?;return}
+    if a=="audit-stream" {let t=lexicon(home)?;log_line(json(audit_stream(home,"$home/data/v4",t)?))?;return}
+    if a=="stream" && n==1 {stream(home)?;return}
+    if a=="check-original" && n==1 {check_original(home,"$home/data/train")?;return}
+    if a=="original" && n==1 {prepare_original(home)?;return}
+    if a=="pack-evaluation" && n==2 {pack_evaluation(home,args[1])?;return}
+    if a=="playground" && n==1 {playback(local_port("CH_PLAY_PORT",8688)?)?;return}
+    if a=="dashboard" && (n==1 || n==2 && args[1]=="--telemetry") {
+        serve_dashboard(home,local_port("CH_DASH_PORT",8686)?,n==2)?
+        return
+    }
+    if a=="capture" && n==1 { capture(home,read_input(65536)?,now())?;return }
+    if a=="rate" && n==1 {
+        let usd=price(quote(home,now()),std.sys.Env.var("HOURLY_USD") ?? "")?
+        check(usd>0.0,"Supply HOURLY_USD or capture a provider quote")?
+        log_line(compact_number(usd))?;return
+    }
+    if a=="audit" && n==1 {audit_recordings(home)?;return}
+    if a=="graph" && n==1 {std.sys.Stdio.write_out(graph(ledger(home)?))?;return}
+    if a=="verify" && n==1 {verify_inputs(home,home)?;log_line("Protected inputs intact")?;return}
+    if a=="render" && n==1 {
+        let lease=trial_file(home)?
+        defer {std.sys.Fs.close(move lease) ?? ()}
+        std.sys.Fs.lock(lease,.ExclusiveNonBlocking)?
+        let lock=write_lock(home)?
+        defer {std.sys.Fs.close(move lock) ?? ()}
+        std.sys.Fs.write_atomic("$home/progress.svg",graph(ledger(home)?))?
+        return
+    }
+    if a=="delete" && n==3 {delete_run(home,args[1],args[2])?;return}
+    if a=="run" || a=="eval" {
+        check_terminal()?
+        let retry=a=="eval"
+        check((retry && n==2) || (!retry && ((n==3 && historical(args[1])) || (n==4 && native_mode(args[1])))),"Expected run ENGINE ID [SOURCE] or eval ID")?
+        check(std.sys.Process.self_path()?=="$home/lab","Use the checkout's own controller")?
+        if retry {measure(home,"",args[1],"",true)?}
+        else {measure(home,args[1],args[2],if n==4 {args[3]}else{""},false)?}
+        return
+    }
+    if n>=3 && (a=="backfill" || a=="admit") {
+        if args[1]!="check" {check_terminal()?}
+        verify_inputs(home,home)?
+        review(home,a,args[1],args.slice(2,n))?
+        return
+    }
+    if a=="prune" && n==2 {
+        check_terminal()?
+        let lease=trial_file(home)?
+        defer {std.sys.Fs.close(move lease) ?? ()}
+        std.sys.Fs.lock(lease,.ExclusiveNonBlocking)?
+        let lock=write_lock(home)?
+        defer {std.sys.Fs.close(move lock) ?? ()}
+        let bytes=prune(home,args[1])?
+        log_line("Released $bytes bytes")?
+        return
+    }
+    fail .Invalid { msg:"Unrecognized command or argument count" }
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host,HostAbi,packing.Zlib,Dashboard } {
+        try { dispatch(std.os.args())?;0u8 } catch {
+            Problem.Invalid {msg}=>{std.sys.Stdio.eprintln(msg);2u8}
+            std.sys.IoError {kind,path}=>{std.sys.Stdio.eprintln("I/O failure at $path · $kind");1u8}
+            _=>{std.sys.Stdio.eprintln("Route conflict");1u8}
+        }
+    }
+}

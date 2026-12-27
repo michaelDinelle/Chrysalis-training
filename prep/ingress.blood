@@ -1,0 +1,169 @@
+namespace lab
+
+struct Document {text:str,host:str="",chars:u64=0,units:u64=0}
+fn document(move text:str,move host:str) -> Document {
+    let bytes:[u8]=text
+    let chars:u64=0
+    let units:u64=0
+    for c in bytes { if c<128 || c>=192 {chars+=1};if c>=240 {units+=1} }
+    Document {text:move text,host:move host,chars,units:chars+units}
+}
+fn authority(s:str) -> str {
+    if s=="" {return ""}
+    let u=std.text.replace(std.text.replace(std.text.replace(s,"\n",""),"\r",""),"\t","")
+    let b:[u8]=u
+    let i:u64=0
+    while i<b.len() && b[i]<=32 {i+=1}
+    if i<b.len() && b[i]!='/' {
+        let start=i
+        while i<b.len() && b[i]!=':' {
+            let c=b[i]
+            if !(c>='a' && c<='z' || c>='A' && c<='Z' || (i>start && (c>='0' && c<='9' || c=='+' || c=='.' || c=='-'))) {return ""}
+            i+=1
+        }
+        if i==start || i==b.len() {return ""}
+        i+=1
+    }
+    if i+2u64>b.len() || b[i]!='/' || b[i+1u64]!='/' {return ""}
+    i+=2
+    let start=i
+    while i<b.len() && b[i]!='/' && b[i]!='?' && b[i]!='#' {i+=1}
+    u[start..i].clone()
+}
+fn qa_text(t:Lexicon,q:str,a:str) -> str {
+    if q=="" || a=="" {return ""}
+    "Question: ${clean(t,q)}\nAnswer: ${clean(t,a)}"
+}
+fn remove_thinking(s:str) -> str from {} {
+    let tag="</think>"
+    let i=std.text.rfind(s,tag) ?? NONE
+    if i==NONE {s.clone()} else {s[i+tag.len()..s.len()].clone()}
+}
+// Some archived message strings are lists of dictionaries in single
+// quotes. Normalize their literals without evaluating any source code.
+fn literals(s:str) -> str fails {Problem} {
+    let src:[u8]=s
+    let b=std.bytes.Bytes.new()
+    let quote:u8=0
+    let i:u64=0
+    while i<src.len() {
+        let c=src[i]
+        if quote==0 {
+            if c==39 || c==34 {quote=c;b.push_byte(34)}
+            else if std.text.matches_at(s,i,"None") {b.push_bytes("null");i+=3}
+            else if std.text.matches_at(s,i,"True") {b.push_bytes("true");i+=3}
+            else if std.text.matches_at(s,i,"False") {b.push_bytes("false");i+=4}
+            else {b.push_byte(c)}
+        } else if c==quote {quote=0;b.push_byte(34)}
+        else if c==92 && i+1u64<src.len() {
+            i+=1
+            if src[i]!=39 { b.push_byte(92) }
+            b.push_byte(src[i])
+        } else if c==34 {b.push_byte(92);b.push_byte(34)}
+        else {b.push_byte(c)}
+        i+=1
+    }
+    b.into_str() ?? fail .Invalid {msg:"Invalid messages"}
+}
+fn from_messages(t:Lexicon,s:str) -> str fails {Problem} {
+    let doc=object(literals(s)?)
+    check(!doc.is_empty() && doc.root().is_array(),"Invalid messages")?
+    let list=doc.root()
+    let it=list.elems()
+    let user=""
+    let reply=""
+    while it.next(list) is .Some(m) {
+        if field(m,"role")=="user" && user=="" {user=field(m,"content")}
+        if field(m,"role")=="assistant" && reply=="" {reply=remove_thinking(field(m,"content"))}
+    }
+    qa_text(t,user,reply)
+}
+fn wants(name:str,kind:str) -> bool {
+    if kind=="message" {return name=="messages" || (std.text.starts_with(name,"messages.") &&
+        (std.text.ends_with(name,".role") || std.text.ends_with(name,".content")))}
+    if kind=="finephrase" {return name=="url" || (std.text.starts_with(name,"rollout_results.") &&
+        (std.text.ends_with(name,".finish_reason") || std.text.ends_with(name,".text")))}
+    if kind=="pdf" {return name=="text" || name=="url"}
+    if kind=="solution" {return name=="problem" || name=="generated_solution"}
+    if kind=="question" {return name=="question" || name=="answer"}
+    name==kind
+}
+fn load_index(path:str) -> parquet.Index needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let size=plain_file(path)?.len
+    check(size>=12,"Invalid Parquet file")?
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close(move fd) ?? ()}
+    let data=std.bytes.Bytes.new()
+    exactly(fd,0,4,mut data)?
+    check(std.bytes.eq(data.view_of(),"PAR1"),"Bad Parquet magic")?
+    exactly(fd,size-8u64,8,mut data)?
+    let n=array_u32(data.view_of(),0)
+    check(n<=size-12u64 && n<=parquet.MAX_FOOTER_BYTES && std.bytes.eq(data.view_range(4,8),"PAR1"),"Invalid Parquet footer")?
+    exactly(fd,size-8u64-n,n,mut data)?
+    try {parquet.text_index(data.view_of())?} catch {e=>fail .Invalid {msg:"Parquet metadata: $e"}}
+}
+struct Column {key:str,body:parquet.TextColumn}
+fn projected(path:str,kind:str,idx:parquet.Index,g:u64) -> Vec<Column> needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close(move fd) ?? ()}
+    let size=std.sys.Fs.stat_fd(fd)?.len
+    let rg:view parquet.RowGroup=idx.groups[g]
+    let columns:Vec<Column> = []
+    let buf=std.bytes.Bytes.new()
+    for i in 0..idx.leaves.len() {
+        let key=idx.leaves[i].path
+        if !wants(key,kind) {continue}
+        let (start,n)=try {parquet.text_interval(rg.columns[i],size)?} catch {e=>fail .Invalid {msg:"$key: $e"}}
+        exactly(fd,start,n,mut buf)?
+        let values=try {parquet.text_column(idx.leaves[i],rg.columns[i],rg.num_rows.to_u64(),buf.view_of())?}
+            catch {e=>fail .Invalid {msg:"Reading $path column $key group $g: $e"}}
+        columns.push(Column {key:key.clone(),body:move values})
+    }
+    let expected=match kind { "message"=>if columns.len()==1 && columns[0].key=="messages" {1u64}else{2u64},
+        "finephrase"=>3u64,"question"|"solution"|"pdf"=>2u64,_=>1u64 }
+    check(columns.len()==expected,"Source schema changed for $kind")?
+    columns
+}
+fn cell(cols:Vec<Column>,k:str,row:u64) -> str {
+    for col in cols {
+        if col.key==k && col.body.begin[row]<col.body.begin[row+1u64] {return col.body.values[col.body.begin[row]].clone()}
+    }
+    ""
+}
+fn pairing(t:Lexicon,cols:Vec<Column>,row:u64,kind:str) -> str fails {Problem} {
+    let messages=kind=="message"
+    let key=if messages {".role"}else{".finish_reason"}
+    let val=if messages {".content"}else{".text"}
+    let a=NONE;let b=NONE
+    for i in 0..cols.len() {
+        if std.text.ends_with(cols[i].key,key) {a=i}
+        if std.text.ends_with(cols[i].key,val) {b=i}
+    }
+    check(a!=NONE && b!=NONE,"Unmatched list fields")?
+    let roles:view parquet.TextColumn=cols[a].body
+    let values:view parquet.TextColumn=cols[b].body
+    let start=roles.begin[row]
+    let n=roles.begin[row+1u64]-start
+    let j=values.begin[row]
+    check(values.begin[row+1u64]-j==n,"Misaligned repeated fields")?
+    let question="";let answer=""
+    for i in 0..n {
+        let role=roles.values[start+i]
+        let content=cols[b].body.values[j+i].clone()
+        if !messages && role=="stop" && document(content.clone(),"").chars>200 {return content.clone()}
+        if messages && role=="user" && question=="" {question=content.clone()}
+        if messages && role=="assistant" && answer=="" {answer=remove_thinking(content)}
+    }
+    qa_text(t,question,answer)
+}
+fn extract(t:Lexicon,cols:Vec<Column>,row:u64,kind:str) -> Document fails {Problem} {
+    let text=match kind {
+        "finephrase"=>pairing(t,cols,row,kind)?
+        "question"=>qa_text(t,cell(cols,"question",row),cell(cols,"answer",row))
+        "solution"=>qa_text(t,cell(cols,"problem",row),cell(cols,"generated_solution",row))
+        "message"=>if cols.len()==1 {from_messages(t,cell(cols,"messages",row))?}else{pairing(t,cols,row,kind)?}
+        "pdf"=>cell(cols,"text",row)
+        _=>cell(cols,kind,row)
+    }
+    document(move text,authority(cell(cols,"url",row)))
+}

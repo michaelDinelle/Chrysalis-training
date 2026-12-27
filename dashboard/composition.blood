@@ -1,0 +1,178 @@
+namespace board
+
+struct Pool {
+    name:str,category:str,color:str,count:u64=0,capacity:f64=0.0
+    mix:[f64;3]=[0.0,0.0,0.0]
+}
+const PHASES:[str;4]=["Bags","Token","Decay","No tags"]
+fn percent(x:f64,n:u64) -> str { "${fixed(100.0*x,n)}%" }
+fn tint(category:str,n:u64) -> str {
+    let c=if category=="web" { "#5698f5" } else if category=="rephrased web" { "#52cebc" } else if category=="PDFs" { "#b394ff" } else if category=="math" { "#e8b04a" } else if category=="code" { "#71ce95" } else if category=="reasoning" { "#ea6095" } else if category=="specialized" { "#fa926a" } else { "#979797" }
+    if n==0 { return c }
+    let shade=if n%2==1 { "white" } else { "black" }
+    "color-mix(in srgb,$c,$shade ${18u64*((n+1u64)/2u64)}%)"
+}
+fn combine(data:std.json.DocNode,source:bool) -> Vec<Pool> {
+    let groups:Vec<Pool>=[]
+    let .Some(rows)=data.get("pools") else { return groups }
+    let it=rows.elems()
+    while it.next(rows) is .Some(row) {
+        let category=field(row,"category")
+        let name=if source { field(row,"name") } else { category.clone() }
+        let i=groups.len()
+        let n:u64=0
+        for j in 0..groups.len() {
+            if groups[j].name==name { i=j; break }
+            if groups[j].category==category { n+=1 }
+        }
+        if i==groups.len() {
+            let hue=tint(category,n)
+            groups.push(Pool { name:esc(name),category:move category,color:move hue })
+        }
+        groups[i].count+=1
+        if row.get("rows") is .Some(cap) {
+            let ci=cap.elems()
+            while ci.next(cap) is .Some(v) { groups[i].capacity+=v.as_f64() ?? 0.0 }
+        }
+        if row.get("mix") is .Some(m) {
+            for j in 0..3u64 {
+                if m.at(j) is .Some(part) { groups[i].mix[j]+=(part.as_f64() ?? 0.0)/1000.0 }
+            }
+        }
+    }
+    groups
+}
+fn start(r:std.json.DocNode,phase:str,end:f64) -> f64 {
+    if r.get("transitions") is .Some(ts) { if find(ts,"phase",phase) is .Some(t) { return num(t,"step") } }
+    end
+}
+fn drawn(sch:std.json.DocNode,lo:f64,hi:f64) -> f64 {
+    if hi<=lo { return 0.0 }
+    let batch=num(sch,"batch")
+    if sch.get("widths") is .Some(ws) {
+        if ws.len()>0 {
+            let slots:f64=0.0
+            for i in 0..ws.len() {
+                let .Some(w)=ws.at(i) else { continue }
+                let next=if ws.at(i+1u64) is .Some(v) { num(v,"step") } else { hi }
+                slots+=num(w,"width")*batch*high(0.0,low(hi,next)-high(lo,num(w,"step")))
+            }
+            return slots
+        }
+    }
+    ((hi-lo)+(num(sch,"bag")-1.0)*high(0.0,low(hi,num(sch,"bagEnd"))-lo))*batch
+}
+fn draw_counts(sch:std.json.DocNode,ph:[f64;5],t:f64) -> [f64;3] {
+    [drawn(sch,ph[0],low(t,ph[1])),drawn(sch,ph[1],low(t,ph[2])),drawn(sch,ph[2],t)]
+}
+fn expectation(g:Pool,s:[f64;3]) -> f64 { g.mix[0]*s[0]+g.mix[1]*s[1]+g.mix[2]*s[2] }
+fn which(ph:[f64;5],t:f64) -> u64 { if t<ph[1] { 0 } else if t<ph[2] { 1 } else { 2 } }
+fn mark(g:Pool) -> str { "<i class='source-dot' style='background:${g.color}'></i>${g.name}" }
+fn current(i:u64,selected:u64) -> str { if i==selected { "now" } else { "" } }
+
+fn composition_bars(r:std.json.DocNode,data:std.json.DocNode,opt:Options) -> str {
+    let .Some(sch)=r.get("schedule") else { return "" }
+    let groups=combine(data,opt.source)
+    let end=num(r,"step")
+    let tokens=num(r,"tokens")
+    let capacity=num(data,"raw")
+    let phase=[0.0f64,num(sch,"bagEnd"),start(r,"decay_meta",end),start(r,"decay",end),end]
+    let title=if opt.cumulative { "Expected raw slots" } else { "Share of the batch" }
+    let s="<div class='mixgrid'><div class='panel'><div class='heading'><h3>$title</h3><span class='caption'>Through update ${group(end)}</span></div><div class='chartbox'><div class='scale'>"
+    for fraction in [1.0f64,0.75,0.5,0.25,0.0] {
+        let label=if opt.cumulative { fmt(tokens*fraction,0) } else { percent(fraction,0) }
+        s.push("<span>$label</span>")
+    }
+    s.push("</div><div><div class='stack'>")
+    for i in 1..85u64 {
+        let t=i.to_f64()*end/84.0
+        let stage=which(phase,t-0.01)
+        let slots=draw_counts(sch,phase,t)
+        s.push("<div>")
+        for g in groups {
+            let est=expectation(g,slots)
+            let share=if opt.cumulative { est/high(1.0,tokens) } else { g.mix[stage] }
+            let label=if opt.cumulative { fmt(est,3) } else { percent(share,1) }
+            s.push("<div style='height:${percent(share,6)};background:${g.color}' title='${g.name} · $label · update ${group(t)}'></div>")
+        }
+        s.push("</div>")
+    }
+    s.push("</div><div class='periods'>")
+    for i in 0..4u64 {
+        let span=(phase[i+1u64]-phase[i])/end
+        if span>0.0 { s.push("<span style='width:${percent(span,3)}' title='${PHASES[i]} at update ${group(phase[i])}'>${PHASES[i]}</span>") }
+    }
+    s.push("</div><div class='ticks'><span>0</span><span>Updates</span><span>${group(end)}</span></div></div></div><div class='readout'>")
+    for g in groups { s.push("<span>${mark(g)}</span>") }
+    let first=if opt.source { "<th>Source</th>" } else { "<th>Category</th><th>Sources</th>" }
+    s.push("</div></div><div class='panel scroll'><div class='heading'><h3>${text(r,"title")}</h3><span class='caption'>${group(num(sch,"batch"))} positions / update</span></div><table class='mix'><thead><tr>$first")
+    let stage=which(phase,end-1.0)
+    for j in 0..3u64 { s.push("<th class='${current(j,stage)}'>${PHASES[j]}</th>") }
+    s.push("<th>Est. drawn</th><th>Capacity</th><th>Passes</th></tr></thead><tbody>")
+    let totals=draw_counts(sch,phase,end)
+    for g in groups {
+        s.push("<tr><td>${mark(g)}</td>")
+        if !opt.source { s.push("<td>${g.count}</td>") }
+        for i in 0..3u64 {
+            let pct=if g.mix[i]>0.0 { percent(g.mix[i],1) } else { "—" }
+            s.push("<td class='${current(i,stage)}'>$pct</td>")
+        }
+        let est=expectation(g,totals)
+        let passes=if g.capacity>0.0 { fixed(est/g.capacity,2) } else { "—" }
+        s.push("<td>${fmt(est,3)}</td><td>${fmt(g.capacity,3)}</td><td>$passes</td></tr>")
+    }
+    s.push("<tr><td>Total</td>")
+    if !opt.source { s.push("<td>${count(data,"pools")}</td>") }
+    s.push("<td>100%</td><td>100%</td><td>100%</td><td>${fmt(tokens,3)}</td><td>${fmt(capacity,3)}</td><td>${fixed(tokens/capacity,2)}</td></tr></tbody></table></div></div>")
+    s.push("<p class='foot'>Shares are source sampling probabilities. Estimated draws use the recorded phase boundaries and bag widths. Passes measure expected draws divided by packed capacity. The last two phases share a mix and consume different files.</p>")
+    s
+}
+
+fn composition(mut page:Page,state:std.json.DocNode,runs:std.json.DocNode,sel:Selection,opt:Options) {
+    if count(state,"datasets")==0 {
+        page.body.push("<p class='empty'>Local input packs unavailable. Saved scores remain available in Overview.</p>");return
+    }
+    let .Some(all)=state.get("datasets") else { return }
+    let s="<div class='section'><h2>Batch composition</h2><select aria-label='Source run' data-option='run'>"
+    let index=sel.live
+    let choices:Vec<u64>=[]
+    for i in 0..runs.len() {
+        let .Some(r)=runs.at(i) else { continue }
+        if !active(r) {
+            let .Some(sch)=r.get("schedule") else { continue }
+            if !(num(sch,"batch")>0.0 && num(r,"step")>0.0) { continue }
+        }
+        choices.push(i)
+        if index==NONE || field(r,"name")==opt.selected_run { index=i }
+    }
+    for i in choices {
+        let .Some(r)=runs.at(i) else { continue }
+        let suffix=if active(r) { " · live" } else { "" }
+        s.push(option(field(r,"name"),"${field(r,"title")} · ${dataset(field(r,"protocol"))}$suffix",index==i))
+    }
+    s.push("</select><div class='options'><div class='seg'>")
+    s.push(button("category","Category",!opt.source));s.push(button("source","Source",opt.source))
+    s.push("</div><div class='seg'>")
+    s.push(button("mix","Mix",!opt.cumulative));s.push(button("slots_drawn","Slots drawn",opt.cumulative))
+    s.push("</div></div></div>")
+    let key=if runs.at(index) is .Some(run) { field(run,"protocol") } else { "fresh-60-v4" }
+    if key=="standalone" { key="causal-60-v1" }
+    let .Some(d)=find(all,"name",key) else { page.body.push(s);return }
+    let matches=num(d,"matches")
+    if matches>0.0 { s.push("<p class='caution' role='status'>This selection used the previous pool. The audit found ${group(matches)} exact 64-token window matches with validation. These include overlapping windows.</p>") }
+    if runs.at(index) is .Some(r) {
+        if num(r,"step")>0.0 { s.push(composition_bars(r,d,opt)) }
+        else { s.push("<p class='empty'>The first logged update will show the batch mix.</p>") }
+    } else { s.push("<p class='empty'>No recorded source schedule for this selection.</p>") }
+    let phase=if key=="fresh-60-v4" { "Fresh data" } else { "Previous data" }
+    let cl=if matches==0.0 { "record" } else if matches>0.0 { "worse" } else { "" }
+    let hint=if matches==0.0 { "No exact matches" } else if matches>0.0 { "Overlap detected" } else { "No completed audit" }
+    s.push("<details class='panel checks' data-key='${esc(key)}'><summary>$phase · Data checks<span class='$cl'>$hint</span></summary><div class='metrics'>")
+    s.push(vital("Raw slots",fmt(num(d,"raw"),3)));s.push(vital("Eligible targets",fmt(num(d,"targets"),3)))
+    s.push(vital("Windows checked",fmt(num(d,"windows"),3)));s.push(vital("Shared windows",group(matches)))
+    s.push("</div><p class='foot'>")
+    s.push(if key=="fresh-60-v4" { "A depleted source stops the run." } else { "Readers could cycle through the same source." })
+    if num(d,"windows")>0.0 { s.push(" The audit checked ${group(num(d,"windows"))} contiguous 64-token windows at every offset against validation. It cannot exclude paraphrases or quantify the effect on BPB.") }
+    s.push("</p></details>")
+    page.body.push(s)
+}

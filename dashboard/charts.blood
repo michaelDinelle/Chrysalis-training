@@ -1,0 +1,348 @@
+namespace board
+
+@derive(Copy)
+struct Pt { x: f64, y: f64 }
+
+struct Line {
+    id: str, label: str, rgb: u32, dotted: bool = false, faint: bool = false
+    data: Vec<Pt> = []
+}
+struct Band { x: f64, label: str }
+@derive(Copy)
+struct Range { x0: f64 = 0.0, x1: f64 = 1.0, y0: f64 = 0.0, y1: f64 = 1.0 }
+struct Plot {
+    id: str, axis: str, link: str, lanes: Vec<Band> = [], lines: Vec<Line> = []
+    log: bool = false, points: bool = false, height: f64 = 211.0, width: f64 = 0.0
+    range: Range = Range {}, zoom: bool = false, focus: str = ""
+}
+struct Page {
+    body: str = "", plots: Vec<Plot> = []
+}
+
+fn hex(rgb: u32) -> str {
+    let symbols = "0123456789abcdef"
+    let color = "#"
+    for i in 0..6u64 {
+        let n = ((rgb >> (20u32-i.to_u32()*4u32)) & 15u32).to_u64()
+        color.push(symbols[n..n+1u64])
+    }
+    color
+}
+fn marker(rgb: u32, dotted: bool) -> str {
+    let cls = if dotted { "line dotted" } else { "line" }
+    "<i class='$cls' style='color:${hex(rgb)}'></i>"
+}
+fn line_for(r: std.json.DocNode, rgb: u32) -> Line {
+    Line { id: field(r,"name"), label: field(r,"label"), rgb, dotted: flag(r,"reference") }
+}
+fn add(mut p: Plot, move l: Line) {
+    if !l.data.is_empty() { p.lines.push(move l) }
+}
+fn pos(v: std.json.DocNode, axis: str) -> f64 {
+    if axis == "min" { num(v,"elapsed")/60.0 }
+    else if axis == "slots" { num(v,"tokens") }
+    else { num(v,"step") }
+}
+
+fn trace(mut p: Plot, r: std.json.DocNode, rgb: u32, key: str, smooth: f64, single: bool) {
+    let .Some(train) = r.get("train") else { return }
+    let it = train.elems()
+    let raw = line_for(r,rgb)
+    let avg = line_for(r,rgb)
+    let a: f64 = 0.0
+    let w: f64 = 0.0
+    raw.faint = smooth > 0.0
+    while it.next(train) is .Some(d) {
+        let x = pos(d,p.axis)
+        let y = num(d,key)
+        if !ok(x) || !ok(y) || (p.axis == "min" && x <= 0.0) { continue }
+        if !p.log || y > 0.0 { raw.data.push(Pt { x,y }) }
+        if smooth > 0.0 {
+            a = a*smooth+y
+            w = w*smooth+1.0
+            if !p.log || a > 0.0 { avg.data.push(Pt { x,y:a/w }) }
+        }
+    }
+    add(mut p,move raw)
+    add(mut p,move avg)
+    if single && r.get("transitions") is .Some(ts) {
+        let ti = ts.elems()
+        while ti.next(ts) is .Some(t) {
+            let x = pos(t,p.axis)
+            if ok(x) { p.lanes.push(Band { x, label: field(t,"short") }) }
+        }
+    }
+}
+
+fn metric(e: std.json.DocNode,key: str) -> f64 {
+    let .Some(row) = e.get("bench") else { return NULL }
+    num(row,key)
+}
+fn score(mut p: Plot, r: std.json.DocNode, rgb: u32, key: str) {
+    let .Some(rows) = r.get("evals") else { return }
+    let it = rows.elems()
+    let line = line_for(r,rgb)
+    while it.next(rows) is .Some(e) {
+        let x = if p.axis == "min" { num(e,"horizon") / 60.0 } else { pos(e,p.axis) }
+        let y = metric(e,key)
+        if ok(x) && ok(y) && (!p.log || y > 0.0) { line.data.push(Pt { x,y }) }
+    }
+    add(mut p,move line)
+}
+
+// Diverging bars preserve the sign of centered accuracy when the only
+// available measurements are the independent five-minute endpoints.
+fn bars(mut page: Page, p: Plot) {
+    let scale: f64 = 1e-9
+    let signed = false
+    for line in p.lines {
+        for v in line.data {
+            scale = high(scale,v.y.abs())
+            if v.y < 0.0 { signed = true }
+        }
+    }
+    for line in p.lines {
+        if line.data.is_empty() { continue }
+        let n = line.data[0].y
+        let k = if signed { 50.0/scale } else { 100.0/scale }
+        let start: f64 = if signed { 50.0+k*low(n,0.0) } else { 0.0 }
+        let cls = if signed { "signed" } else { "" }
+        let dot = if line.dotted { "line dotted" } else { "line" }
+        page.body.push("<div class='single'><span>${esc(line.label)}</span><span class='$cls'><i class='$dot' style='color:${hex(line.rgb)};width:${k*n.abs()}%;margin-left:$start%'></i></span><code>${fixed(n,5)}</code></div>")
+    }
+}
+fn card(mut page: Page, move p: Plot, unit: str, sub: str, controls: str, empty: str, standalone: bool) {
+    let k = page.plots.len()
+    let title = esc(p.id)
+    page.body.push("<section class='panel plot' data-chart='$title'><div class='heading'><h3>$title</h3><span class='unit'>$unit</span>$controls</div>")
+    if sub != "" { page.body.push("<div class='caption'>$sub</div>") }
+    if p.lines.is_empty() {
+        page.body.push("<div class='empty'>$empty</div>")
+    } else if standalone { bars(mut page,p) }
+    else {
+        let tooltip = ""
+        if !p.lanes.is_empty() { p.height += 22.0 }
+        for b in p.lanes {
+            if tooltip != "" { tooltip.push("\n") }
+            tooltip.push("${short(b.x,5)} ${p.axis} · ${esc(b.label)}")
+        }
+        page.body.push("<div class='canvas' data-plot='$k' data-key='$title' title='$tooltip' style='height:${fixed(p.height,0)}px'><canvas aria-label='$title' role='img'></canvas><div class='axes' data-preserve></div><div class='hair' data-preserve></div></div><div class='readout'>")
+        for i in 0..p.lines.len() {
+            let l = p.lines[i]
+            if !l.faint {
+                let y = l.data[l.data.len()-1u64].y
+                page.body.push("<span data-focus='${esc(l.id)}'>${marker(l.rgb,l.dotted)}${esc(l.label)}<b data-idx='$i'>${short(y,4)}</b></span>")
+            }
+        }
+        page.body.push("<small><span data-cursor></span><em>${p.axis}</em></small></div>")
+        page.plots.push(move p)
+    }
+    page.body.push("</section>")
+}
+
+fn warp(p: Plot,y: f64) -> f64 { if p.log { y.log10() } else { y } }
+fn right(p: Plot) -> f64 { high(50.0,p.width-21.0) }
+fn bottom(p: Plot) -> f64 { p.height - (if p.lanes.is_empty() { 27.0 } else { 47.0 }) }
+fn sx(p: Plot,x: f64) -> f64 { 49.0+(x-p.range.x0)*(right(p)-49.0)/(p.range.x1-p.range.x0) }
+fn tx(p: Plot,x: f64) -> f64 { p.range.x0+clip((x-49.0)/(right(p)-49.0),0.0,1.0)*(p.range.x1-p.range.x0) }
+fn sy(p: Plot,y: f64) -> f64 { 12.0+(p.range.y1-warp(p,y))*(bottom(p)-12.0)/(p.range.y1-p.range.y0) }
+fn autoscale(mut p: Plot) {
+    let a: f64 = 1e300
+    let b: f64 = -1e300
+    let c: f64 = 1e300
+    let d: f64 = -1e300
+    for line in p.lines {
+        for dot in line.data {
+            if !p.zoom || (dot.x >= p.range.x0 && dot.x <= p.range.x1) {
+                let y = warp(p,dot.y)
+                a = low(a,dot.x); b = high(b,dot.x)
+                c = low(c,y); d = high(d,y)
+            }
+        }
+    }
+    if a > b { p.zoom = false; autoscale(mut p); return }
+    if !p.zoom {
+        if p.points && p.axis == "min" { a = 0.0; b = 60.0 }
+        if a == b { a -= 1.0; b += 1.0 }
+        p.range.x0 = a; p.range.x1 = b
+    }
+    let pad = if c != d { (d-c)*0.10 } else if p.log { 0.1 } else { high(0.001,c.abs()*0.10) }
+    p.range.y0 = if !p.log && c >= 0.0 { high(0.0,c-pad) } else { c-pad }
+    p.range.y1 = d+pad
+}
+fn ticksize(width: f64,span: f64,sep: f64) -> f64 {
+    let step = span*sep/width
+    let k = std.f64.pow(10.0,step.log10().floor())
+    for f in [1.0f64,2.0,2.5,5.0,10.0] { if k*f >= step { return k*f } }
+    k*10.0
+}
+fn pixel(x: f64) -> str { fixed(x,1) }
+fn dot(x: f64,y: f64,rgb: u32) -> str {
+    "<i class='pip' style='left:${pixel(x)}px;top:${pixel(y)}px;background:${hex(rgb)}'></i>"
+}
+
+fn labels(p: Plot) -> str {
+    let out = ""
+    let r = p.range
+    let w = right(p)-49.0
+    let h = bottom(p)-12.0
+    let dx = ticksize(w,r.x1-r.x0,60.0)
+    let xmin = (r.x0/dx-1e-10).ceil()*dx
+    let fixed_x = p.points && p.axis == "min" && !p.zoom
+    for i in 0..128u64 {
+        if fixed_x && i >= 4u64 { break }
+        let x = if fixed_x { BUDGETS[i].to_f64()/60.0 } else { xmin+i.to_f64()*dx }
+        if x > r.x1+dx*1e-10 { break }
+        let t = if x.abs()<dx*1e-9 { "0" } else { short(x,5) }
+        out.push("<i class='gridx' style='height:${pixel(h)}px;left:${pixel(sx(p,x))}px'><span>$t</span></i>")
+    }
+    let dy = ticksize(h,r.y1-r.y0,38.0)
+    let ymin = (r.y0/dy-1e-10).ceil()*dy
+    for i in 0..32u64 {
+        let y = ymin + i.to_f64()*dy
+        if y > r.y1+dy*1e-10 { break }
+        let yv = if p.log { std.f64.pow(10.0,y) } else if y.abs()<dy*1e-9 { 0.0 } else { y }
+        let top = 12.0+h*(r.y1-y)/(r.y1-r.y0)
+        out.push("<i class='gridy' style='width:${pixel(w)}px;top:${pixel(top)}px'><span>${short(yv,4)}</span></i>")
+    }
+    for i in 0..p.lanes.len() {
+        let left = high(49.0,sx(p,p.lanes[i].x))
+        let stop = if i+1u64 < p.lanes.len() { low(right(p),sx(p,p.lanes[i+1u64].x)) } else { right(p) }
+        if stop <= left { continue }
+        let band = if i%2u64 == 0 { "stage" } else { "stage odd" }
+        let title = if stop-left > p.lanes[i].label.len().to_f64()*5.4+8.0 { esc(p.lanes[i].label) } else { "" }
+        out.push("<span class='$band' style='width:${pixel(stop-left)}px;left:${pixel(left)}px;top:${pixel(bottom(p)+4.0)}px'>$title</span>")
+        if i > 0 && left > 49.0 { out.push("<i class='seam' style='height:${pixel(h)}px;left:${pixel(left)}px'></i>") }
+    }
+    if p.points {
+        for l in p.lines {
+            if p.focus != "" && p.focus != l.id { continue }
+            for v in l.data {
+                if v.x >= r.x0 && v.x <= r.x1 { out.push(dot(sx(p,v.x),sy(p,v.y),l.rgb)) }
+            }
+        }
+    }
+    out
+}
+
+// A canvas block in the first-party host holds at most CTX_STROKES.
+// Flush full blocks onto the same retained node without dropping samples.
+fn draw_plot(p: Plot, mut v: ui.View<Msg>) {
+    let size = ui.Size { w:p.width.to_f32(), h:p.height.to_f32() }
+    let (node,start) = ui.canvas_begin(mut v,"plot",size)
+    let c = ui.canvas.Ctx.new(ui.Rect.new(0.0,0.0,size.w,size.h),0u64)
+    let from = start
+    let r = p.range
+    for line in p.lines {
+        let a: f32 = if p.focus != "" && p.focus != line.id { 0.14 } else if line.faint { 0.263 } else { 1.0 }
+        let style = ui.canvas.StrokeStyle {
+            width: if line.faint { 1.0 } else { 1.9 }
+            ink: ui.Color.from_rgb(line.rgb,a)
+            caps: if line.dotted { ui.CAP_DASH } else { ui.CAP_ROUND }
+            dash_period: if line.dotted { 6.5 } else { 0.0 }
+            dash_duty: if line.dotted { 0.385 } else { 1.0 }
+        }
+        let has = false
+        let prev = ui.canvas.Pt.new(0.0,0.0)
+        for d in line.data {
+            if d.x < r.x0 || d.x > r.x1 { continue }
+            let xy = ui.canvas.Pt.new(sx(p,d.x).to_f32(),sy(p,d.y).to_f32())
+            if has { c.line(prev,xy,style) }
+            prev = xy; has = true
+            if c.len() == ui.canvas.CTX_STROKES {
+                ui.canvas_finish(mut v.decl,node,from,c)
+                from += c.len().to_u32()
+                c.begin()
+            }
+        }
+        if !p.points && line.data.len()==1u64 && has {
+            c.line(prev,ui.canvas.Pt.new(prev.x+1.0,prev.y),style)
+        }
+    }
+    if c.len() > 0 { ui.canvas_finish(mut v.decl,node,from,c) }
+}
+
+// In-chart pointer coordinates are presentation only. Readouts and links
+// resolve actual measured samples, including gaps between saved checkpoints.
+fn nearest(xs: Vec<Pt>, x: f64) -> Pt {
+    let a: u64 = 0
+    let b = xs.len()
+    while a < b {
+        let mid = (a+b)/2u64
+        if xs[mid].x < x { a = mid+1u64 } else { b = mid }
+    }
+    if a > 0 && (a == xs.len() || x-xs[a-1u64].x < xs[a].x-x) { a -= 1u64 }
+    xs[a]
+}
+fn focus_at(p: Plot, x: f64) -> f64 {
+    let best = NULL
+    for l in p.lines {
+        let a = nearest(l.data,x)
+        if !ok(best) || (x-a.x).abs() < (x-best).abs() { best = a.x }
+    }
+    best
+}
+fn readout(p: Plot, target: f64) -> str {
+    let hover = ok(target) && target >= p.range.x0 && target <= p.range.x1
+    let x = if hover { focus_at(p,target) } else { NULL }
+    let mark = ""
+    if hover {
+        mark = "<i class='seam guide' style='height:${pixel(bottom(p)-12.0)}px;left:${pixel(sx(p,x))}px'></i>"
+    }
+    let values = if hover { "${short(x,5)} ${p.axis}" } else { "" }
+    for l in p.lines {
+        if l.faint { continue }
+        let d = if hover { nearest(l.data,x) } else { l.data[l.data.len()-1u64] }
+        if !hover || d.x == x {
+            values.push("\n${short(d.y,4)}")
+            if hover { mark.push(dot(sx(p,x),sy(p,d.y),l.rgb)) }
+        } else { values.push("\n—") }
+    }
+    "$mark\n$values"
+}
+@export("dash_read")
+pub fn hover_chart(handle: u64, index: u32, origin: u32, x: f64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let i = index.to_u64()
+    let j = origin.to_u64()
+    let plots: view Vec<Plot> = s.model.page.plots
+    if i >= plots.len() || j >= plots.len() || plots[i].link != plots[j].link { return 0 }
+    let t = if x >= 49.0 && x <= right(plots[j]) { tx(plots[j],x) } else { NULL }
+    s.model.reply = readout(plots[i],t)
+    s.model.reply.len().to_u32()
+}
+@export("dash_zoom")
+pub fn zoom_chart(handle: u64, index: u32, a: f64, b: f64) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let i = index.to_u64()
+    if i >= s.model.page.plots.len() { return false }
+    if a!=b && (a-b).abs()<4.0 {return false}
+    ui.dispatch(mut s.surface.win,mut s.model,.Zoom {index:i,a,b})
+    true
+}
+fn zoom(mut page:Page,i:u64,a:f64,b:f64) {
+    if i>=page.plots.len() {return}
+    let link = page.plots[i].link.clone()
+    let left = tx(page.plots[i],low(a,b))
+    let stop = tx(page.plots[i],high(a,b))
+    let reset = a == b
+    if !reset && (left >= stop || (a-b).abs() < 4.0) { return }
+    for j in 0..page.plots.len() {
+        if page.plots[j].link == link {
+            page.plots[j].zoom = !reset
+            page.plots[j].range.x0 = left
+            page.plots[j].range.x1 = stop
+        }
+    }
+}
+@export("dash_highlight")
+pub fn show_line(handle: u64,index: u32, key: [u8]) -> bool {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let i = index.to_u64()
+    if i >= s.model.page.plots.len() { return false }
+    ui.dispatch(mut s.surface.win,mut s.model,.Focus {index:i,key:std.bytes.to_str(key) ?? ""})
+    true
+}

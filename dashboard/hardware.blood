@@ -1,0 +1,63 @@
+namespace board
+
+fn usd(v:f64) -> str { if ok(v) { "$$${fixed(v,6)}" } else { "—" } }
+fn transfer(q:std.json.DocNode,k:str) -> str {
+    if ok(num(q,k)) { "${usd(num(q,k))}/GB" } else { "Unquoted" }
+}
+
+fn hardware(mut page:Page,state:std.json.DocNode,runs:std.json.DocNode,sel:Selection) {
+    let q=state.get("rental") ?? state
+    let quoted=q.is_object() && field(q,"provider")!=""
+    let price=num(state,"price")
+    let source=if quoted { "${text(q,"provider")} · captured <time data-full='${num(q,"captured")}'></time>" }
+        else if ok(price) { "Manual hourly rate" } else { "No quote available" }
+    let hours=NULL
+    if quoted && runs.at(sel.live) is .Some(r) {
+        let since=if ok(num(q,"since")) { num(q,"since") } else { num(q,"captured") }
+        if num(r,"rate")==num(q,"hourly") && num(r,"started")>=since { hours=num(r,"gpuHours") }
+    }
+    let s="<div class='section'><h2>Rental &amp; pricing</h2><span>$source</span></div><div class='grid'><div class='panel scroll'><table class='rates'><thead><tr><th>Rental</th><th>USD / hour</th>"
+    if ok(hours) { s.push("<th>Current run · est. USD</th>") }
+    s.push("</tr></thead><tbody>")
+    let disk=if num(q,"disk")>0.0 { "Storage · ${group(num(q,"disk"))} GiB" } else { "Storage" }
+    for (label,rate) in [("Compute",num(q,"compute")),(disk,num(q,"storage")),("Total",price)] {
+        s.push("<tr><td>$label</td><td>${usd(rate)}</td>")
+        if ok(hours) { s.push("<td>${usd(rate*hours)}</td>") }
+        s.push("</tr>")
+    }
+    s.push("</tbody></table><p class='foot'>Transfer is billed separately. Inbound ${transfer(q,"inbound")} · outbound ${transfer(q,"outbound")}.</p>")
+    if q.get("fx") is .Some(fx) {
+        if ok(num(fx,"cad")) { s.push("<p class='foot'>About C$$${fixed(num(q,"hourly")*num(fx,"cad"),4)}/h at ${short(num(fx,"cad"),8)} CAD/USD · Bank of Canada, ${text(fx,"date")}</p>") }
+    }
+    let gpu=if field(state,"gpu")!="?" { text(state,"gpu") } else if field(q,"gpu")!="" { text(q,"gpu") } else { "Device pending" }
+    s.push("</div><div class='panel setup'><h3>$gpu</h3><dl>")
+    for (key,label,unit) in [("count","GPU count",""),("vram","VRAM per GPU"," MiB"),("cpu","CPU",""),("cores","Allocated cores",""),("ram","System RAM"," MiB"),("driver","Driver","")] {
+        let val=if ok(num(q,key)) { "${group(num(q,key))}$unit" } else { text(q,key) }
+        pair(mut s,label,val)
+    }
+    s.push("</dl><p class='foot'>Hardware and prices reflect the last provider quote. GPU telemetry below comes from this host. Estimates exclude transfers, idle time and any discounts or credits.</p></div></div>")
+    s.push("<div class='section'><h2>$gpu</h2><span>Last hour · minutes from now · all GPU processes</span></div><div class='grid'>")
+    page.body.push(s)
+    let now=num(state,"now")
+    for (key,label,unit,bound) in [("util","Utilization","%",""),("memUsed","GPU memory","GiB","memTotal"),("power","Power","W","powerLimit"),("temp","Temperature","°C",""),("smClock","SM clock","MHz","smClockMax")] {
+        let p=Plot { id:label.clone(),axis:"min",link:"telemetry" }
+        if state.get("telemetry") is .Some(rows) {
+            for f in [key.clone(),bound.clone()] {
+                if f=="" { continue }
+                let limit=f==bound
+                let line=Line { id:f.clone(),label:if limit { "Limit" } else { "GPU" },rgb:if limit { 0x929292u32 } else { 0xe75d91u32 },dotted:limit }
+                let it=rows.elems()
+                while it.next(rows) is .Some(row) {
+                    let value=num(row,f)
+                    let minute=(num(row,"time")-now)/60.0
+                    if ok(value) && ok(minute) {
+                        line.data.push(Pt { x:minute,y:if unit=="GiB" { value/1024.0 } else { value } })
+                    }
+                }
+                add(mut p,move line)
+            }
+        }
+        card(mut page,move p,unit,"","","No measurements yet",false)
+    }
+    page.body.push("</div>")
+}

@@ -1,0 +1,101 @@
+namespace lab
+
+@derive(std.Json)
+struct Pool {
+    key:str, name:str, category:str
+    mix:Vec<u64> = [0u64,0u64,0u64]
+    rows:Vec<u64> = [0u64,0u64,0u64,0u64]
+}
+@derive(std.Json)
+struct Dataset {
+    name:str, pools:Vec<Pool> = []
+    raw:u64=0, targets:f64=NAN, windows:f64=NAN, matches:f64=NAN
+}
+const PHASE:[str;4]=["bag","tok","decay_meta","decay"]
+fn name_of(k:str) -> (str,str) {
+    match k {
+        "climbmix"=>("ClimbMix","web")
+        "dclm"=>("DCLM","web")
+        "finephrase_faq"=>("FinePhrase FAQ","rephrased web")
+        "finephrase_tutorial"=>("FinePhrase tutorial","rephrased web")
+        "finephrase_table"=>("FinePhrase table","rephrased web")
+        "finephrase_math"=>("FinePhrase math","rephrased web")
+        "ufw_qa"=>("Ultra-FineWeb Q&A","rephrased web")
+        "finepdfs"=>("FinePDFs-Edu","PDFs")
+        "math"=>("UltraData-Math","math")
+        "tpt"=>("Thinking-augmented math","math")
+        "code"=>("UltraData-Code","code")
+        "code_py"=>("UltraData-Code Python","code")
+        "reason_web"=>("WebInstructSub","reasoning")
+        "reason_omi2"=>("OpenMathInstruct-2","reasoning")
+        "reason_stem"=>("Nemotron post-training STEM","reasoning")
+        "reason_nmath"=>("Nemotron post-training math","reasoning")
+        "reason_ncode"=>("Nemotron post-training code","reasoning")
+        "nemo_mc"=>("Nemotron multiple choice","specialized")
+        "nemo_gen"=>("Nemotron generative","specialized")
+        "nemo_fact"=>("Nemotron fact-seeking","specialized")
+        _=>(k.clone(),"other")
+    }
+}
+fn setting(s:str,name:str) -> str {
+    for token in std.text.split(std.text.trim(s)," ") {
+        let prefix="$name="
+        if std.text.starts_with(token,prefix) { return token[prefix.len()..token.len()].clone() }
+    }
+    ""
+}
+fn between(s:str,mark:str,a:str,b:str) -> str fails { Problem } {
+    let i=std.text.find(s,mark) ?? fail .Invalid { msg:"Missing $mark" }
+    let lo=(std.text.find_from(s,a,i) ?? fail .Invalid { msg:"Missing $a" })+a.len()
+    let end=std.text.find_from(s,b,lo) ?? fail .Invalid { msg:"Missing $b" }
+    s[lo..end].clone()
+}
+// The data kernel defines source order and phase probabilities. Neither
+// the server nor the browser keeps a second set of schedule constants.
+fn loader(code:str) -> Vec<Pool> fails { Problem } {
+    let names=std.json.decode<Vec<str>>("[${between(code,"*Name[","{","}")?}]") ?? fail .Invalid { msg:"Invalid source names" }
+    let m=between(code,"Mix[","{","};")?
+    let arr=std.text.replace(std.text.replace(m,"{","["),"}","]")
+    let mix=std.json.decode<Vec<Vec<u64>>>("[$arr]") ?? fail .Invalid { msg:"Invalid data mix" }
+    check(mix.len()==3 && names.len()>0,"Incomplete source plan")?
+    let out:Vec<Pool> = []
+    for i in 0..names.len() {
+        let (name,category)=name_of(names[i])
+        let p=Pool { key:names[i].clone(), name:move name,category:move category }
+        for j in 0..3u64 { if i<mix[j].len() { p.mix[j]=mix[j][i] } }
+        out.push(move p)
+    }
+    out
+}
+fn datasets(root:str) -> Vec<Dataset> needs { std.sys.Fs } {
+    let inputs:Vec<Dataset> = []
+    let pools=try { loader(optional_text("$root/native/data.cu"))? } catch { _=>return inputs }
+    for (protocol,base,audit) in [(OLD,"train","original"),(FRESH,"v4","v4")] {
+        if !folder("$root/data/$base") { continue }
+        let d=Dataset { name:protocol.clone(),pools:pools.clone() }
+        let paths:u64=0
+        for i in 0..pools.len() {
+            for j in 0..4u64 {
+                let raw=regular_len("$root/data/$base/${pools[i].key}/${PHASE[j]}.bin")
+                if raw>0 { paths+=1 }
+                let slots=raw/4098u64*2048u64
+                d.pools[i].rows[j]=slots
+                d.raw+=slots
+            }
+        }
+        let log=std.text.trim(last_lines("$root/.cache/v4/logs/independent-$audit",4096))
+        let lines=std.text.split(log,"\n")
+        if lines.len()>0 {
+            let s=lines[lines.len()-1u64]
+            let targets=decimal(setting(s,"valid"))
+            let windows=decimal(setting(s,"train_windows"))
+            let matches=decimal(setting(s,"matches"))
+            if d.raw==integer(setting(s,"slots")) && paths==72 && integer(setting(s,"files"))==paths &&
+              targets>0.0 && windows>0.0 && finite(matches) && matches>=0.0 {
+                d.targets=targets;d.windows=windows;d.matches=matches
+            }
+        }
+        inputs.push(move d)
+    }
+    inputs
+}

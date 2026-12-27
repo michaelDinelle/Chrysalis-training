@@ -1,0 +1,121 @@
+namespace lab
+
+// Cleanup is always explicit and separate from admission. Resolve every
+// obligation before considering a single unlink, including superseded wins.
+fn unlink_weights(paths:Vec<str>) -> u64 needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let size:u64=0
+    for f in paths {
+        let st=plain_file(f)?
+        check(st.nlink==1,"Unexpected shared weight")?
+        size+=st.len
+    }
+    for f in paths { std.sys.Fs.remove(f)? }
+    size
+}
+fn prune(root:str,id:str) -> u64 needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let book=ledger(root)?
+    let k=index_of(book,id)
+    check(k!=NONE,"Not a retained revision")?
+    let g:view Series=book.series[k]
+    let a:view Row=g.rows[0]
+    let c=Cohort {protocol:a.protocol.clone(),gpu:a.gpu.clone()}
+    check(a.status!="verified" && valid(g,c),"Cannot prune a pending result")?
+    let prefix=Book {series:book.series.slice(0,k)}
+    let prior=decide(prefix,c)
+    let discard:Vec<str> = []
+    for i in 0..4u64 {
+        let r:view Row=g.rows[i]
+        if r.checkpoint!="" { let _=available(root,r)?;continue }
+        if i==3 || r.record_at_entry=="1" || (!is_reference(r) && beats(g,prefix,prior,i)) {continue}
+        for part in checkpoint_files(r) {
+            let raw="$root/runs/$id/at-${r.target_s}/$part"
+            if has(raw) { discard.push(raw.clone()) }
+            if has(packed(raw)) {discard.push(packed(raw))}
+        }
+    }
+    unlink_weights(discard)?
+}
+fn independent(b:Book,id:str) -> bool {
+    if !run_id(id) || original_index(b,id)!=NONE || index_of(b,id)!=NONE {return false}
+    for g in b.series { if g.rows[0].parent==id {return false} }
+    true
+}
+fn release_study(root:str,g:Series,c:Cohort) -> u64 needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let b=ledger(root)?
+    evidence(root,g,c)?
+    let r:view Row=g.rows[0]
+    check(native_mode(r.engine) && independent(b,r.run),"Cannot release this revision")?
+    for row in g.rows {check(row.record_at_entry=="","Record holder")?}
+    let t=plain_file("$root/${g.rows[3].checkpoint}/scores")?.modified.ns
+    let prefix=Book {}
+    for series in b.series {
+        let row:view Row=series.rows[3]
+        if !compare(row,c) || is_reference(row) || row.status=="verified" {continue}
+        if plain_file("$root/${row.checkpoint}/scores")?.modified.ns>=t {continue}
+        for known in series.rows {if known.checkpoint!="" { let _=available(root,known)? }}
+        prefix.series.push(series.clone())
+    }
+    let plan=eligible(prefix,g,c)?
+    check(!prefix.series.is_empty() && !plan.retain && plan.reason=="investigate","Earlier record or incomplete comparison")?
+    let discard:Vec<str> = []
+    for i in 0..3u64 {
+        for part in checkpoint_files(g.rows[i]) {
+            discard.push(weight("$root/${g.rows[i].checkpoint}/$part")?)
+        }
+    }
+    unlink_weights(discard)?
+}
+fn compress_intermediate(root:str,g:Series,c:Cohort) -> u64 needs {std.sys.Fs,HostAbi} fails {Problem,std.sys.IoError} {
+    evidence(root,g,c)?
+    let freed:u64=0
+    for i in 0..3u64 {
+        let r:view Row=g.rows[i]
+        for part in checkpoint_files(r) {
+            let file="$root/${r.checkpoint}/$part"
+            if part=="meta.json" || !has(file) {continue}
+            let original=plain_file(file)?.len
+            let stored=pack_verified(file)?
+            if stored<original {
+                std.sys.Fs.remove(file)?
+                freed+=original-stored
+            } else {std.sys.Fs.remove(packed(file))?}
+        }
+    }
+    for row in g.rows {let _=available(root,row)?}
+    freed
+}
+fn release_pilot(root:str,id:str) -> u64 needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let b=ledger(root)?
+    check(independent(b,id),"Protected revision")?
+    let dir="$root/runs/$id"
+    let cfg=object(plain_text("$dir/settings.json")?)
+    check(!cfg.is_empty(),"Missing settings")?
+    let i=original_index(b,field(cfg.root(),"parent"))
+    check(i!=NONE,"Unknown pilot parent")?
+    let prior:view Row=b.legacy[i]
+    let trace=object("[${std.text.replace(plain_text("$dir/log.jsonl")?,"\n",",")}]")
+    check(!trace.is_empty(),"Missing pilot clock")?
+    let log=trace.root()
+    check(log.len()>=2 && prior.status=="keep" && field(cfg.root(),"gpu")==prior.gpu &&
+        timestamp(prior.run)<timestamp(id),"Unrelated pilot")?
+    let .Some(a)=log.at(0) else {fail .Invalid {msg:"Missing start"}}
+    let .Some(z)=log.at(log.len()-1u64) else {fail .Invalid {msg:"Missing finish"}}
+    let scores=score_fields(dir)?
+    let times=std.text.split(plain_text("$dir/times")?," ")
+    check(field(a,"event")=="start" && uint(a,"world")==1 && num(a,"step")==0.0 && uint(a,"budget_seconds")==300 &&
+        uint(a,"cold_updates")==11 && field(z,"event")=="done" && num(z,"previous")<300.0 && num(z,"elapsed")>=300.0 &&
+        uint(z,"step")>11 && decimal(scores[0])>decimal(prior.val_bpb) && times.len()==2 &&
+        decimal(times[0])>=num(z,"elapsed") && positive(times[1]),"Only a complete dominated pilot can be released")?
+    let it=log.elems()
+    while it.next(log) is .Some(x) { check(!(num(x,"skipped")>0.0) && field(x,"event")!="skip","Skipped update")? }
+    let _=plain_file("$dir/recipe.env")?
+    let _=plain_file("$dir/native/model.cu")?
+    let names=listing("$dir/final")?
+    check(names.contains("model"),"Unknown pilot artifacts")?
+    let files:Vec<str> = []
+    for name in names {
+        check(name=="model" || name=="lexical" || name=="sense" || name=="bank","Unexpected pilot artifact")?
+        files.push("$dir/final/$name")
+    }
+    unlink_weights(files)?
+}

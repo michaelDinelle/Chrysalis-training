@@ -1,0 +1,165 @@
+namespace lab
+
+const VOCAB:u64=65536
+const CONTEXT:u64=4096
+@derive(std.Json,Eq)
+struct Options {
+    temperature:f64=1.0,top_p:f64=0.98,top_k:u64=0,min_p:f64=0.0,top_n_sigma:f64=0.0,eta:f64=0.0
+    frequency_penalty:f64=0.0,presence_penalty:f64=0.0
+    dry_multiplier:f64=0.0,dry_base:f64=1.75,dry_allowed_length:u64=2,stop_loops:bool=true
+}
+@derive(std.Json)
+struct Job {
+    model:str,prompt:str,seed:i64,max:u64,want:Option<u64>,stop:Vec<str> = [],stream:bool,s:Options
+    steps:u64=0,tokens:u64=0,start:u64=0
+}
+fn preset(key:str) -> Options {
+    if key=="creative" { Options {temperature:1.5,top_p:1.0,top_n_sigma:2.0,dry_multiplier:0.8} }
+    else {Options {}}
+}
+fn sampler_config() -> str {
+    "{\"defaults\":${json(Options {})},\"presets\":{\"faithful\":{\"temperature\":1,\"top_p\":0.98},\"creative\":{\"temperature\":1.5,\"top_p\":1,\"top_n_sigma\":2,\"dry_multiplier\":0.8}}}"
+}
+fn provided(row:std.json.DocNode,k:str) -> bool {
+    if row.get(k) is .Some(v) { !v.is_null() } else {false}
+}
+fn real(row:std.json.DocNode,k:str,default_val:f64) -> f64 fails {Problem} {
+    if !provided(row,k) {return default_val}
+    let x=num(row,k)
+    check(finite(x),"Invalid $k")?
+    x
+}
+fn int_param(row:std.json.DocNode,k:str,base:i64) -> i64 fails {Problem} {
+    let v=real(row,k,base.to_f64())?
+    check(v.floor()==v && v.abs()<=9007199254740991.0,"Expected integer $k")?
+    v.to_i64()
+}
+fn parse_job(raw:[u8],seed:u32) -> Job fails {Problem} {
+    let d=std.json.Doc.parse_bytes(raw) ?? fail .Invalid {msg:"Invalid request"}
+    let a=d.root()
+    let model=field(a,"model");let prompt=field(a,"prompt")
+    check(prompt!="" && model!="","Provide a model and a non-empty prompt")?
+    let key=if provided(a,"preset") {field(a,"preset")}else{"faithful"}
+    check(key=="faithful" || key=="creative","Unknown sampling preset")?
+    let def=preset(key)
+    let k=int_param(a,"top_k",0)?
+    let dry=int_param(a,"dry_allowed_length",2)?
+    let max=int_param(a,"max_tokens",16)?
+    let bound=int_param(a,"logprobs",0)?
+    check(max>=1 && max<=4096 && bound>=0,"Invalid max_tokens or logprobs")?
+    check(k>=0 && k<=65536 && dry>=1,"Sampling parameter out of range")?
+    let stop_loops=true
+    if provided(a,"stop_loops") {
+        let .Some(v)=a.get("stop_loops") else {fail .Invalid {msg:"No stop_loops"}}
+        check(v.is_bool(),"Expected boolean stop_loops")?
+        stop_loops=v.as_bool() ?? true
+    }
+    let s=Options {
+        top_k:k.to_u64(),dry_allowed_length:dry.to_u64(),stop_loops,
+        temperature:real(a,"temperature",def.temperature)?,top_p:real(a,"top_p",def.top_p)?,
+        min_p:real(a,"min_p",def.min_p)?,top_n_sigma:real(a,"top_n_sigma",def.top_n_sigma)?,eta:real(a,"eta",def.eta)?,
+        frequency_penalty:real(a,"frequency_penalty",def.frequency_penalty)?,presence_penalty:real(a,"presence_penalty",def.presence_penalty)?,
+        dry_multiplier:real(a,"dry_multiplier",def.dry_multiplier)?,dry_base:real(a,"dry_base",def.dry_base)?
+    }
+    check(s.temperature>=0.0 && s.top_p>=0.0 && s.top_p<=1.0 && s.min_p>=0.0 && s.min_p<=1.0 && s.eta>=0.0 && s.eta<=1.0 &&
+       s.top_n_sigma>=0.0 && s.dry_multiplier>=0.0 && s.dry_base>=1.0,"Sampling parameter out of range")?
+    let job=Job { model:move model,prompt:move prompt,seed:int_param(a,"seed",seed.to_i64())?, s:move s,max:max.to_u64(),
+        want:if provided(a,"logprobs") {.Some(minn(5,bound.to_u64()))}else{.None},stream:flag(a,"stream")}
+    if a.get("stop") is .Some(value) {
+        if value.is_str() {if field(a,"stop")!="" {job.stop.push(field(a,"stop"))}}
+        else if !value.is_null() {
+            check(value.is_array(),"Invalid stop sequence")?
+            let it=value.elems()
+            while it.next(value) is .Some(stop) {
+                let text=stop.as_str() ?? fail .Invalid {msg:"Invalid stop sequence"}
+                if text!="" {job.stop.push(move text)}
+            }
+        }
+    }
+    job
+}
+
+fn looping(ids:[i32]) -> bool {
+    let n=ids.len()
+    for k in 1..minn(64,n/3u64)+1u64 {
+        let m=maxn(24,3u64*k)
+        if m>n || ids[n-1]!=ids[n-1-k] {continue}
+        let i=n-m
+        while i<n-k && ids[i]==ids[i+k] {i+=1}
+        if i==n-k {return true}
+    }
+    false
+}
+fn breaker(t:Lexicon,id:i32) -> bool {
+    if id<16 {return false}
+    for b in token_bytes(t,id.to_u16()) { if b==10 || b==58 || b==34 || b==42 {return true} }
+    false
+}
+fn penalties(s:Options,t:Lexicon,ids:[i32],prompt:u64,mut p:Vec<f64>) {
+    if s.frequency_penalty!=0.0 || s.presence_penalty!=0.0 {
+        let seen=std.Set.new<i32>()
+        for i in prompt..ids.len() {
+            let id=ids[i]
+            p[id.to_u64()]-=s.frequency_penalty
+            let _=seen.insert(id)
+        }
+        for id in seen.items_view() {p[id.to_u64()]-=s.presence_penalty}
+    }
+    if s.dry_multiplier<=0.0 {return}
+    let penalty=std.Map.new<u64,f64>()
+    for i in 1..ids.len() {
+        let j:u64=0
+        while j<i && j<64u64+s.dry_allowed_length && ids[i-1-j]==ids[ids.len()-1-j] && !breaker(t,ids[i-1-j]) {j+=1}
+        if j>=s.dry_allowed_length {
+            let id=ids[i].to_u64()
+            let amt=minf(10000.0,s.dry_multiplier*s.dry_base.pow((j-s.dry_allowed_length).to_f64()))
+            let prior=penalty.get(id) ?? 0.0
+            penalty.insert(id,maxf(prior,amt))
+        }
+    }
+    for id in penalty.keys_view() {p[id]-=penalty.get(id) ?? 0.0}
+}
+fn sample_token(s:Options,t:Lexicon,raw:[f32],ids:[i32],prompt:u64,mut seed:u32) -> u64 fails {Problem} {
+    let p=Vec.with_capacity<f64>(raw.len())
+    for a in raw {p.push(a.to_f64())}
+    penalties(s,t,ids,prompt,mut p)
+    let best:u64=0;let sum:f64=0.0;let squares:f64=0.0;let count:f64=0.0
+    for i in 0..p.len() {
+        if p[i]==std.f64.NEG_INFINITY {continue}
+        check(finite(p[i]),"Non-finite model output")?
+        if p[i]>p[best] {best=i}
+        if s.top_n_sigma>0.0 {sum+=p[i];squares+=p[i]*p[i];count+=1.0}
+    }
+    check(finite(p[best]),"Empty distribution")?
+    if s.temperature==0.0 || s.top_k==1 || s.top_p==0.0 {return best}
+    let peak=p[best]
+    let low=if s.top_n_sigma>0.0 {peak-s.top_n_sigma*maxf(0.0,squares/count-(sum/count)*(sum/count)).sqrt()}else{std.f64.NEG_INFINITY}
+    let total:f64=0.0;let entropy:f64=0.0
+    for i in 0..p.len() {
+        let mass=if p[i]<low {0.0}else{((p[i]-peak)/s.temperature).exp()}
+        total+=mass;p[i]=mass
+        if s.eta>0.0 && mass!=0.0 {entropy-=mass*mass.ln()}
+    }
+    let threshold=maxf(s.min_p,minf(s.eta*total,s.eta.sqrt()*(-entropy/total).exp()))
+    let cutoff=threshold;let ties=VOCAB;let mass=total
+    if s.top_k>0 || s.top_p<1.0 || threshold>0.0 {
+        let ordered=p.clone();ordered.sort_unstable()
+        mass=0.0;ties=0
+        let n=if s.top_k==0 {p.len()}else{minn(s.top_k,p.len())}
+        for j in 0..n {
+            let v=ordered[ordered.len()-1u64-j]
+            if j>0 && (mass>=s.top_p*total || v<threshold || v==0.0) {break}
+            ties=if v==cutoff {ties+1u64}else{1u64}
+            cutoff=v;mass+=v
+        }
+    }
+    seed=seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    let draw=mass*(seed.to_f64()/4294967296.0)
+    for i in 0..p.len() {
+        if p[i]<cutoff {continue}
+        if p[i]==cutoff { if ties==0 {continue};ties-=1 }
+        draw-=p[i]
+        if draw<0.0 {return i}
+    }
+    best
+}

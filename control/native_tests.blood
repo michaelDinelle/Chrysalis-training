@@ -1,0 +1,135 @@
+namespace lab
+
+test "all checkpoint planes round trip, including uneven frames, without overwriting" {
+    provide {std.sys.Host,HostAbi} {
+        let td=std.r#test.TempDir.with_prefix("lab-frames")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let dir=std.r#test.TempDir.path(td)
+        for (name,n) in [("model",BLOCK+245u64),("lexical",BLOCK+1u64),("sense",59u64)] {
+            let raw=std.bytes.Bytes.with_capacity(n)
+            raw.resize(n,0)
+            let bytes=raw.slice_mut(0,n)
+            for i in 0..n { bytes[i]=((i/13u64)%251u64).to_u8() }
+            let path="$dir/$name"
+            std.sys.Fs.write_atomic(path,raw.view_of())?
+            let stored=pack_verified(path)?
+            assert stored>0
+            let z=packed(path)
+            assert try {let _=unpack(z,path,.Restore)?;false} catch {_=>true}
+            std.sys.Fs.remove(path)?
+            let inf=checkpoint_info(path)?
+            assert inf.bytes==n
+            assert std.bytes.eq(inf.header.view_range(0,40),raw.view_range(0,40))
+            let _=unpack(z,path,.Restore)?
+            assert std.bytes.eq(std.sys.Fs.read(path)?.view_of(),raw.view_of())
+            std.sys.Fs.write_atomic(z,"broken")?
+            assert try {let _=pack_verified(path)?;false} catch {_=>true}
+            assert plain_file(path)?.len==n
+        }
+    }
+}
+test "checkpoint dimensions, clock and exposure bind the saved weights" {
+    provide {std.sys.Host,HostAbi} {
+        let td=std.r#test.TempDir.with_prefix("lab-binary")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let dir=std.r#test.TempDir.path(td)
+        let data=std.bytes.Bytes.new()
+        data.resize(120,0)
+        data.put_u64_le(0,0x4348525953000001u64)
+        let step:u64=80
+        let raw=(80u64+140u64)*262144u64
+        data.put_u64_le(8,step);data.put_u64_le(16,300010000000u64)
+        data.put_u64_le(24,raw);data.put_u64_le(32,20);data.put_u64_le(40,299980000000u64)
+        data.put_u32_le(48,1)
+        std.sys.Fs.write_atomic("$dir/model",data.view_of())?
+        let tr=Trace {params:16,started:0.0,bags:20}
+        let p=Crossing {h:300,step,slots:raw,elapsed:300.01,previous:299.98,save:0.1,at:340.0}
+        checkpoint_native(dir,"CH_WIDTH=256",tr,p)?
+        assert try {checkpoint_native(dir,"CH_SENSE=8",tr,p)?;false} catch {_=>true}
+        p.step+=1
+        assert try {checkpoint_native(dir,"",tr,p)?;false} catch {_=>true}
+    }
+}
+test "provider quotes survive disconnection but never migrate to another box" {
+    let doc=object(r#"{"provider":"Sample","hourly":0.5,"compute":0.4,"storage":0.1,"captured":1,"instance":"5","host":"gpu","until":100,"secret":"hidden","cad":1.4,"fxDate":"2026-12-24"}"#)
+    let q=quote_for(doc.root(),"gpu","5",50.0)
+    assert q.is_some()
+    assert !std.text.contains(json(q),"hidden")
+    assert !quote_for(doc.root(),"gpu","6",50.0).is_some()
+    assert !quote_for(doc.root(),"other","5",50.0).is_some()
+    assert !quote_for(doc.root(),"gpu","5",101.0).is_some()
+    assert price(q,"")?==0.5
+    assert try {let _=price(q,"0.1")?;false} catch {_=>true}
+    assert sample("120, 400, 2880, 3100, 45, 97, 7600, 32000, Not Active, Test",30.0).is_some()
+    assert !sample("not available",30.0).is_some()
+}
+test "protected copies are independent, excluding aliases and changed inputs" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("lab-locked")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let base=std.r#test.TempDir.path(td)
+        make_path("$base/.cache")?
+        let files:Vec<str> = ["data/v4/example","tokenizer/t","data/eval.bin"]
+        for f in NATIVE_CODE {files.push(f.clone())}
+        for f in FIXED {files.push(f.clone())}
+        for f in files {
+            let path="$base/$f"
+            make_path(path[0..(std.text.rfind(path,"/") ?? 0u64)])?
+            fresh_text(path,"protected")?
+        }
+        assert try {verify_inputs(base,base)?;false} catch {_=>true}
+        seal_inputs(base,base)?
+        for f in ["data/v4/example","native/eval.cu","control/evidence.blood","tokenizer/t","control/trial.blood","data/eval.bin","main.blood"] {
+            std.sys.Fs.write_atomic("$base/$f","changed!!")?
+            assert try {verify_inputs(base,base)?;false} catch {_=>true}
+            std.sys.Fs.write_atomic("$base/$f","protected")?
+        }
+        verify_inputs(base,base)?
+    }
+}
+test "child supervision uses an isolated lease and never launches training" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("lab-process")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let dir=std.r#test.TempDir.path(td)
+        let lease=std.sys.Fs.open(dir,.ReadNonBlockNoFollow)?
+        defer { std.sys.Fs.close(move lease) ?? () }
+        let cmd=std.sys.command("/usr/bin/printf")
+        cmd.args=["safe fixture"]
+        cmd.stdout=.File {path:"$dir/out"}
+        cmd.stderr=.File {path:"$dir/err"}
+        cmd.timeout_ns=5000000000u64
+        let _=supervise(cmd,lease)?
+        assert exact_text("$dir/out")?=="safe fixture"
+        let other=std.sys.Fs.open(dir,.ReadNonBlockNoFollow)?
+        defer { std.sys.Fs.close(move other) ?? () }
+        std.sys.Fs.lock(other,.Exclusive)?
+        assert try {let _=supervise(cmd,lease)?;false} catch {_=>true}
+    }
+}
+
+test "staging the three original references reproduces the frozen source when available" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_TEST_ARCHIVES") is .Some(repo) {
+            let b=ledger(repo)?
+            let td=std.r#test.TempDir.with_prefix("lab-archive")?
+            defer {std.r#test.TempDir.close_quiet(move td)}
+            let base=std.r#test.TempDir.path(td)
+            for kind in ["historical-v1","historical-v2","nanochat-d6"] {
+                let dir="$base/$kind"
+                make_path(dir)?
+                stage_source(repo,dir,kind,"",0.0)?
+                for g in b.series {
+                    let r:view Row=g.rows[0]
+                    if r.protocol==FRESH && r.engine==kind && folder("$repo/${r.source}") {
+                        same_tree("$dir/source","$repo/${r.source}")?
+                    }
+                }
+                let s=exact_text("$dir/source/train.py")?
+                assert std.text.contains(s,"v2_peak_scale")==(kind=="historical-v2")
+                assert std.text.contains(s,"snapshot(clock,")
+                assert std.text.contains(exact_text("$dir/source/chrysalis/data.py")?,"training input exhausted")
+            }
+        }
+    }
+}

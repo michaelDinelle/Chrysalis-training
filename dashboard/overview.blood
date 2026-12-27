@@ -1,0 +1,124 @@
+namespace board
+
+fn local(t: f64) -> str { if !ok(t) || t<=0.0 { "—" } else { "<time data-date='$t'></time>" } }
+fn find(rows: std.json.DocNode,key: str,value: str) -> Option<std.json.DocNode> from { rows } {
+    let it=rows.elems()
+    while it.next(rows) is .Some(r) { if field(r,key)==value { return .Some(r) } }
+    .None
+}
+fn warnings(state: std.json.DocNode,cohort: str) -> bool {
+    let .Some(rows)=state.get("datasets") else { return false }
+    if find(rows,"name",cohort) is .Some(d) { num(d,"matches")>0.0 } else { false }
+}
+fn trace_controls(runs: std.json.DocNode,sel: Selection,opt: Options) -> str {
+    let controls="<select class='trace' aria-label='Training traces' data-option='trace'>"
+    let all=opt.trace=="all" || sel.live==NONE
+    for i in sel.saved { if runs.at(i) is .Some(r) { if opt.trace==field(r,"name") { all=false } } }
+    if runs.at(sel.live) is .Some(r) {
+        controls.push(option("live","Live · ${field(r,"title")}",!all && sel.traces.contains(sel.live)))
+    }
+    controls.push(option("all","All saved",all))
+    for i in sel.saved {
+        let .Some(r)=runs.at(i) else { continue }
+        if count(r,"train")>0 { controls.push(option(field(r,"name"),field(r,"title"),!all && field(r,"name")==opt.trace)) }
+    }
+    controls.push("</select><label class='smooth'>Smooth<input data-option='smooth' title='Smooth training traces' type='range' min='0' max='.98' step='.01' value='${opt.smooth}'>${fixed(opt.smooth,2)}</label>")
+    controls
+}
+fn graph(mut page: Page,runs: std.json.DocNode,sel: Selection,opt: Options,key: str,title: str,unit: str) {
+    let loss=key=="loss"
+    let p=Plot {id:title.clone(),axis:opt.axis.clone(),link:"trace:${opt.axis}",log:opt.log,height:if loss { 211.0 } else { 154.0 }}
+    let live=false
+    for i in sel.traces {
+        let .Some(r)=runs.at(i) else { continue }
+        if key=="lr" && (flag(r,"reference")!=(title=="LR multiplier")) { continue }
+        trace(mut p,r,sel.colors[i],key,if loss { opt.smooth } else { 0.0 },sel.traces.len()==1)
+        if active(r) { live=true }
+    }
+    if loss {
+        let mode=if live { "Live training" } else { "Saved training traces" }
+        let smoothed=if opt.smooth>0.0 { "Smoothed over raw values" } else { "Raw values" }
+        card(mut page,move p,unit,"$mode · $smoothed",trace_controls(runs,sel,opt),"Waiting for the first logged training step.",false)
+    } else if !p.lines.is_empty() {
+        card(mut page,move p,unit,"","","No measurements yet",false)
+    }
+}
+fn scores(mut page: Page,runs: std.json.DocNode,sel: Selection,opt: Options,brief: bool,name: str,desc: str) {
+    let main=name=="Validation loss"
+    let core=name=="CORE"
+    let title=if main { PRIMARY.clone() } else if core { "CORE" } else { "$name bits per byte" }
+    let p=Plot {
+        id:name.clone(), axis:opt.axis.clone(), link:"eval:${opt.axis}",points:true
+        height:if main { 211.0 } else { 154.0 },log:opt.log && !core && !brief
+    }
+    for i in sel.measured { if runs.at(i) is .Some(r) { score(mut p,r,sel.colors[i],title) } }
+    let mode=if brief { if main { "Standalone 5-minute endpoints · lower is better" } else { "Standalone 5-minute endpoints · $desc" } }
+        else if !core && !main { "$desc · lower is better" } else { desc.clone() }
+    card(mut page,move p,if core { "accuracy" } else { "BPB" },mode,"","Scores appear as each checkpoint finishes evaluation.",brief)
+}
+fn overview(mut page: Page,state: std.json.DocNode,runs: std.json.DocNode,sel: Selection,opt: Options) {
+    let cohort=field(state,"protocol")
+    let pick=dataset(cohort)
+    let brief=cohort=="standalone"
+    if sel.live==NONE {
+        let rises: u64=0
+        let total: u64=0
+        for i in sel.saved {
+            let .Some(r)=runs.at(i) else { continue }
+            let delta=change(r)
+            if ok(delta) { total+=1; if delta>0.0 { rises+=1 } }
+        }
+        if total!=0 { page.body.push("<p class='insight'>Validation BPB rose between minutes 15 and 30 in <b>$rises of $total</b> runs · $pick</p>") }
+    }
+    page.body.push("<div class='section'><h2>Measurements</h2><select aria-label='Saved comparison' data-option='cohort'>")
+    if state.get("choices") is .Some(values) {
+        let it=values.elems()
+        while it.next(values) is .Some(choice) {
+            let key=choice.as_str() ?? ""
+            page.body.push(option(key,dataset(key),cohort==key))
+        }
+    }
+    page.body.push("</select><div class='options'><div class='seg' aria-label='Chart axis'>")
+    for (key,title) in [("min","Minutes"),("step","Steps"),("slots","Raw slots")] {
+        page.body.push(button(key,title,opt.axis==key))
+    }
+    let checked=if opt.log { " checked" } else { "" }
+    page.body.push("</div><label><input type='checkbox' data-option='log'$checked>Log scale</label></div></div>")
+    if flag(state,"verifying") {
+        page.body.push("<div class='context'>Rebaseline · ${sel.saved.len()} of 4 verified<span>Each completed run appears here. The champion stays in place until all four are verified.</span></div>")
+    } else if runs.at(sel.live) is .Some(r) {
+        let actual=field(r,"protocol")
+        if actual!="" && actual!=cohort {
+            page.body.push("<div class='context'>Live · ${text(r,"title")} · ${dataset(actual)}<span>Viewing saved scores · $pick</span></div>")
+        }
+    }
+    page.body.push("<div class='grid primary'>")
+    graph(mut page,runs,sel,opt,"loss","Training loss","nats · logged objective")
+    let note=if warnings(state,cohort) { "overlap warning (see Data)" } else { "lower is better" }
+    scores(mut page,runs,sel,opt,brief,"Validation loss","$pick · held-out BPB · $note")
+    page.body.push("</div>")
+    if sel.measured.len()>0 { results(mut page,runs,state,sel) }
+    page.body.push("<div class='section'><h2>Diagnostics</h2><span>$pick · reported separately from selection</span></div><section class='grid diagnostics'>")
+    for (title,desc) in [("CORE","Centered accuracy · higher is better"),("MMLU","Correct answer"),("GSM8K","Reference solution"),("MATH","Reference solution"),("HumanEval","Reference continuation")] {
+        scores(mut page,runs,sel,opt,brief,title,desc)
+    }
+    let detail=pick.clone()
+    if sel.traces.len()==1 && opt.trace!="all" && runs.at(sel.traces[0]) is .Some(r) {
+        if active(r) || field(r,"name")==opt.trace { detail=text(r,"title"); if active(r) { detail.push(" · live") } }
+    }
+    page.body.push("</section><div class='section'><h2>Training details</h2><span>$detail</span></div><div class='grid'>")
+    for (key,title,unit) in [("lr","Learning rate",""),("lr","LR multiplier","× peak"),("gnorm","Gradient norm","L2"),("moe","Max expert load","× mean"),("tokS","Throughput","slots / s"),("mfu","MFU","fraction of peak"),("mem","Trainer memory","GB")] {
+        graph(mut page,runs,sel,opt,key,title,unit)
+    }
+    page.body.push("</div><details class='panel notices'><summary>Run events · latest ${count(state,"notices")}</summary>")
+    if state.get("notices") is .Some(rows) {
+        let it=rows.elems()
+        while it.next(rows) is .Some(n) {
+            let t=num(n,"time")
+            let name=field(n,"run")
+            let label=if find(runs,"name",name) is .Some(r) { text(r,"label") } else { "" }
+            page.body.push("<div class='${text(n,"level")}'><code data-tip='$t'>${dur(num(state,"now")-t)} ago</code><b title='${esc(name)}'>$label</b>${text(n,"text")}</div>")
+        }
+    }
+    page.body.push("</details>")
+}

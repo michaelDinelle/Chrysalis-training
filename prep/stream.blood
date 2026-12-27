@@ -1,0 +1,262 @@
+namespace lab
+
+const SUPPLY:[u64;4]=[10400000000u64,6550000000u64,2200000000u64,1000000000u64]
+
+fn quotas(plan:Vec<Pool>,name:str) -> [u64;4] fails {Problem} {
+    let out=[0u64;4]
+    for i in 0..4u64 {
+        let which=minn(i,2)
+        let total:u64=0;let weight=NONE
+        for value in plan {
+            total+=value.mix[which]
+            if value.key==name { weight=value.mix[which] }
+        }
+        check(weight!=NONE && total>0 && total<=2000,"Bad source schedule")?
+        out[i]=(SUPPLY[i]*weight+total-1u64)/total
+    }
+    out
+}
+fn valid_targets(ids:[u16],bag:bool) -> u64 fails {Problem} {
+    let width=if bag {8u64}else{1u64}
+    let span=2049u64*width
+    check(ids.len()%span==0,"Incomplete training row")?
+    let n:u64=0
+    for row in 0..ids.len()/span {
+        let tag=false
+        for j in 0..2049u64 {
+            let bos=false
+            for k in 0..width {
+                let x=ids[row*span+j*width+k]
+                if x==0 {bos=true}
+                if x==3 {tag=true}
+                if j>0 && x>=16 && !tag && !(bag && bos) {n+=1}
+                if x==4 {tag=false}
+            }
+        }
+    }
+    n
+}
+struct Unique { keys:Vec<u64>,used:u64=0 }
+fn unique() -> Unique { Unique { keys:Vec.filled(1u64<<27u64,0u64) } }
+fn accept_key(mut d:Unique,k:u64) -> bool fails {Problem} {
+    let mask=d.keys.len()-1u64
+    let i=k&mask
+    while d.keys[i]!=0 && d.keys[i]!=k { i=(i+1u64)&mask }
+    if d.keys[i]==k {return false}
+    check(k!=0 && (d.used+1u64)*100u64<d.keys.len()*85u64,"Training uniqueness table full")?
+    d.keys[i]=k
+    d.used+=1
+    true
+}
+
+// The twenty held-out groups are reconstructed from the untouched validation
+// rows. Compare the entire encoded prefix, including targets, masks and splits.
+fn verify_holdout(root:str,t:Lexicon,dir:str) needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    for src in sources() {
+        check(equal_file("$root/data/train/${src.name}/val.bin","$dir/${src.name}/val.bin")?,"Changed holdout ${src.name}")?
+    }
+    let p=Pack {}
+    p.data.push_u32_le(0x33455643u32);p.data.push_u32_le(46)
+    validation_groups(root,t,mut p)?
+    let fd=std.sys.Fs.open("$root/data/eval.bin",.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close(move fd) ?? ()}
+    let input=std.bytes.Bytes.new()
+    exactly(fd,0,p.data.len(),mut input)?
+    check(std.bytes.eq(input.view_of(),p.data.view_of()),"Held-out positions or targets changed")?
+}
+@derive(std.Json)
+struct Scan {
+    files:u64=0,rows:u64=0,slots:u64=0,text:u64=0,pieces:u64=0,train_windows:u64=0,val_windows:u64=0
+    phases:Vec<u64> = [0u64,0u64,0u64,0u64]
+}
+fn windows(n:u64) -> u64 {if n<64 {0}else{n-63u64}}
+fn scan_file(path:str,phase:u64,mut g:Guard,mut d:Unique,mut scan:Scan) -> u64 needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let size=plain_file(path)?.len
+    let span=row_span(PHASE[phase])
+    check(size%(2u64*span)==0,"Truncated stream: $path")?
+    let chunk=span*2u64*(4194304u64/span)
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close(move fd) ?? ()}
+    let bytes=std.bytes.Bytes.with_capacity(chunk)
+    let count:u64=0;let at:u64=0
+    while at<size {
+        let len=minn(size-at,chunk)
+        exactly(fd,at,len,mut bytes)?
+        let ids=words_le(bytes.view_of())?
+        check(!token_match(mut g,ids.view_of(),false)?,"Validation passage found in $path")?
+        for k in 0..ids.len()/span { check(ids[k*span]==0,"Invalid row boundary in $path")? }
+        segments(ids.view_of(),span,{part=>
+            let k=piece_key(part)
+            check(!g.documents.contains(k),"Held-out document in $path")?
+            check(accept_key(mut d,k)?,"Duplicate segment in $path")?
+            scan.pieces+=1
+            scan.train_windows+=windows(part.len())
+        })?
+        count+=valid_targets(ids.view_of(),phase==0)?
+        at+=len
+    }
+    scan.files+=1;scan.rows+=size/2u64/span;scan.slots+=size/2u64/2049u64*2048u64
+    scan.text+=count;scan.phases[phase]+=count
+    count
+}
+fn audit_stream(root:str,dir:str,t:Lexicon) -> Scan needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    verify_holdout(root,t,dir)?
+    let plan=loader(plain_text("$root/native/data.cu")?)?
+    let g=Guard {}
+    add_holdout(root,t,mut g,false)?
+    let dedup=unique()
+    let scan=Scan {}
+    let names:Vec<str> = []
+    for src in sources() {
+        let k=src.name.clone()
+        names.push(k.clone())
+        let targets=quotas(plan,k)?
+        let wanted:Vec<str> = ["val.bin"]
+        let val=std.sys.Fs.read("$dir/$k/val.bin")?
+        let ids=words_le(val.view_of())?
+        segments(ids.view_of(),2049,{part=>scan.val_windows+=windows(part.len())})
+        for i in 0..4u64 {
+            if targets[i]==0 {continue}
+            let file="${PHASE[i]}.bin"
+            check(scan_file("$dir/$k/$file",i,mut g,mut dedup,mut scan)?>=targets[i],"Below source reserve: $k/$file")?
+            wanted.push(move file)
+        }
+        wanted.sort()
+        check(wanted==listing("$dir/$k")?,"Invalid pool contents")?
+        log_line("Verified $k · ${scan.text} eligible training targets")?
+    }
+    names.sort()
+    check(listing(dir)?==names && scan.files==72 && scan.text>=20000000000u64,"Incomplete fresh data release")?
+    scan
+}
+
+// Resume in source order, including unused candidates. No score, model
+// selection or metric ever comes from this temporary uniqueness index.
+fn accept_piece(mut d:Unique,mut log:std.bytes.Bytes,mut g:Guard,ids:[u16]) -> bool fails {Problem} {
+    if ids.len()==0 || token_match(mut g,ids,false)? {return false}
+    let k=piece_key(ids)
+    if g.documents.contains(k) || !accept_key(mut d,k)? {return false}
+    log.push_u64_le(k)
+    true
+}
+fn fill(root:str,t:Lexicon,mut r:Incoming,mut g:Guard,mut d:Unique,mut log:std.bytes.Bytes,mut rng:[u64;4],phase:str,want:u64)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Stdio,packing.Zlib} fails {Problem,std.sys.IoError} {
+    let fd=std.sys.Fs.open("$root/$phase.bin",.CreateNew)?
+    defer {std.sys.Fs.close(move fd) ?? ()}
+    let span=row_span(phase)
+    let batch=if phase=="bag" {1024u64}else{8192u64}
+    let count:u64=0
+    while count<want {
+        let n=minn(batch,(want-count+span-1u64)/span)
+        let parts=Pieces {}
+        while parts.ids.len()<n*span {
+            let units:u64=0;let docs:u64=0;let before=parts.ids.len()
+            while units<1200000 && docs<1024 {
+                let .Some(doc)=next_document(mut r,t)? else {
+                    check(docs>0,"${r.name} exhausted at $phase $count/$want")?
+                    break
+                }
+                if text_match(mut g,doc.text,0)? {continue}
+                docs+=1;units+=doc.units
+                let ids=encode_text(t,doc.text)
+                let body=ids.view_of()[1..ids.len()]
+                if accept_piece(mut d,mut log,mut g,body)? {
+                    let prefix=prefix_ids(t,r.name,doc.host,phase!="decay")
+                    check(prefix.len()<span,"Oversized source metadata")?
+                    let stride=span-prefix.len()
+                    let j:u64=0
+                    while j<body.len() {
+                        let end=minn(body.len(),j+stride)
+                        let piece_ids=body[j..end]
+                        if stride>=body.len() || accept_piece(mut d,mut log,mut g,piece_ids)? {
+                            piece(mut parts,prefix,piece_ids)?
+                        }
+                        j=end
+                    }
+                }
+                if before+units/5u64>=n*span {break}
+            }
+        }
+        let out=pack_rows(parts,mut rng,phase,n)?
+        let ids=words_le(out.view_of())?
+        check(!token_match(mut g,ids.view_of(),false)?,"Held-out passage after packing")?
+        let good=valid_targets(ids.view_of(),phase=="bag")?
+        check(good>0,"Empty text block")?
+        std.sys.Fs.write_all(fd,out.view_of())?
+        count+=good
+        log_line("${r.name} $phase $count / $want")?
+    }
+    std.sys.Fs.sync(fd,.Stable)?
+}
+
+fn reserve_order(all:Vec<Source>) -> Vec<u64> {
+    let order:Vec<u64> = []
+    for key in ["nemo_gen","reason_web","reason_omi2","nemo_mc","nemo_fact"] {
+        for i in 0..all.len() {if all[i].name==key {order.push(i)}}
+    }
+    for i in 0..all.len() { if !order.contains(i) {order.push(i)} }
+    order
+}
+fn build_fresh(root:str,dir:str,t:Lexicon) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio,packing.Zlib} fails {Problem,std.sys.IoError} {
+    let stage="$root/.cache/v4/resume"
+    make_path(stage)?;make_path(dir)?
+    let plan=loader(plain_text("$root/native/data.cu")?)?
+    let g=exclusions(root)?
+    add_holdout(root,t,mut g,true)?
+    let dedup=unique()
+    let all=sources()
+    for i in reserve_order(all) {
+        let source:view Source=all[i]
+        let name=source.name.clone()
+        let path="$dir/$name"
+        let partial="$path.partial"
+        let log="$stage/$name"
+        if folder(path) {
+            let bytes=std.sys.Fs.read(log)?
+            check(bytes.len()>0 && bytes.len()%8==0,"Interrupted uniqueness journal")?
+            for j in 0..bytes.len()/8u64 {
+                check(accept_key(mut dedup,std.bytes.load_u64_le(bytes.view_of(),j*8u64))?,"Invalid uniqueness journal")?
+            }
+            continue
+        }
+        if has(partial) {directory(partial)?;std.sys.Fs.remove_tree(partial)?}
+        make_path(partial)?
+        copy_path("$root/data/train/$name/val.bin","$partial/val.bin")?
+        let inputs=input_stream(root,source,false,true)?
+        let limits=quotas(plan,name)?
+        let rng=[0u64;4]
+        let journal=std.bytes.Bytes.new()
+        for j in 0..4u64 {
+            if limits[j]>0 { fill(partial,t,mut inputs,mut g,mut dedup,mut journal,mut rng,PHASE[j],limits[j])? }
+        }
+        release_input(mut inputs)?
+        std.sys.Fs.write_durable(log,journal.view_of(),.Stable)?
+        std.sys.Fs.rename(partial,path)?
+        sync_dir(dir)?
+    }
+}
+fn stream(root:str) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio,std.sys.Env,packing.Zlib} fails {Problem,std.sys.IoError} {
+    let lock=trial_file(root)?
+    defer { std.sys.Fs.close(move lock) ?? () }
+    std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?
+    let t=lexicon(root)?
+    let train="$root/data/train"
+    let published="$root/data/v4"
+    let stage="$root/data/.v4-incoming"
+    check_original(root,train)?
+    verify_holdout(root,t,train)?
+    if !folder(published) { build_fresh(root,stage,t)? }
+    let dir=if folder(published) {published.clone()}else{stage.clone()}
+    let scan=audit_stream(root,dir,t)?
+    log_line(json(scan))?
+    let executable=std.sys.Env.var("CH_STREAM_CHECK") ?? fail .Invalid {msg:"Use make stream for native sampler verification"}
+    let _=command(executable,[dir.clone(),"3600","9000","5500","2000"],root)?
+    if dir==stage {std.sys.Fs.rename(stage,published)?}
+    let proof="$root/.cache/v4/logs"
+    make_path(proof)?
+    let summary="files=${scan.files} rows=${scan.rows} slots=${scan.slots} valid=${scan.text} train_windows=${scan.train_windows} val_windows=${scan.val_windows} matches=0\n"
+    if !has("$proof/independent-v4") { fresh_text("$proof/independent-v4",summary)? }
+    seal_inputs(root,root)?
+    if folder("$root/.cache/v4/resume") {std.sys.Fs.remove_tree("$root/.cache/v4/resume")?}
+    log_line("Stream and sampler verified. No training started.")?
+}

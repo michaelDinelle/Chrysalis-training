@@ -1,0 +1,218 @@
+namespace lab
+
+const TRAINING:[str;5]=["val","bag","tok","decay_meta","decay"]
+fn row_span(phase:str) -> u64 { if phase=="bag" {16392}else{2049} }
+fn task_data(root:str) -> Vec<str> needs {std.sys.Fs} fails {Problem} {
+    let names:Vec<str> = []
+    for task in tasks(root)? { if !names.contains(task.uri) {names.push(task.uri.clone())} }
+    for f in ["world_knowledge/mmlu","symbolic_problem_solving/gsm8k","symbolic_problem_solving/math","programming/human_eval"] {
+        let file="$f.jsonl"
+        if !names.contains(file) {names.push(move file)}
+    }
+    names.sort()
+    names
+}
+fn check_original(root:str,base:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    for f in task_data(root)? { let _=plain_file("$root/$BUNDLE/eval_data/$f")? }
+    for f in ["tokenizer.json","mome_rows.npy","scaffold.npz"] {let _=plain_file("$root/tokenizer/$f")?}
+    let names:Vec<str> = []
+    let count:u64=0
+    for src in sources() {
+        check(revision_id(src.repo)!="","Unpinned dataset")?
+        let want:Vec<str> = []
+        for i in 0..5u64 {
+            let rows=if i==0 {32u64}else{src.counts[i-1u64]}
+            if rows==0 {continue}
+            let file="${TRAINING[i]}.bin"
+            let path="$base/${src.name}/$file"
+            check(plain_file(path)?.len==2u64*rows*row_span(TRAINING[i]),"Unexpected file: $path")?
+            want.push(move file)
+            count+=1
+        }
+        want.sort()
+        check(want==listing("$base/${src.name}")?,"Unexpected pool entries")?
+        names.push(src.name.clone())
+    }
+    names.sort()
+    check(count==92 && names.len()==20 && listing(base)?==names,"Wrong training split")?
+}
+fn ensure_bundle(root:str) needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    if folder("$root/$BUNDLE") {return}
+    let stage="$root/data/.bundle-${std.sys.Process.pid()}"
+    std.sys.Fs.create_dir_mode(stage,448u32)?
+    defer {std.sys.Fs.remove_tree(stage) ?? ()}
+    pull("https://karpathy-public.s3.us-west-2.amazonaws.com/eval_bundle.zip","$stage/bundle.zip",268435456)?
+    let sum=command("sha256sum",["bundle.zip"],stage)?
+    check(std.text.starts_with(sum,"90a7c19e28ee7a52b4f6e1f87658deb9fde7f63deba2379045bdb1fe9ea5d200 "),"Evaluation archive differs")?
+    let _=command("unzip",["-q","bundle.zip"],stage)?
+    std.sys.Fs.rename("$stage/eval_bundle","$root/$BUNDLE")?
+}
+
+struct Guard {
+    words:Vec<u64> = [],counts:Vec<u32> = [],row:u32=0
+    windows:Vec<u64> = [],documents:std.Set<u64> = std.Set.new<u64>()
+}
+fn text_match(mut g:Guard,text:str,row:u32) -> bool fails {Problem} {
+    if text.len()<13 {return false}
+    let n=g.words.len()
+    let code=packing.overlap(std.text.lower(text),row,mut g.words.slice_mut(0,n),mut g.counts.slice_mut(0,n))
+    check(code==1 || code==2,"Evaluation word index full or invalid")?
+    code==2
+}
+fn index_text(mut g:Guard,v:std.json.DocNode) fails {Problem} {
+    if v.is_str() {let _=text_match(mut g,v.as_str() ?? "",g.row)?}
+    else if v.is_array() {
+        let it=v.elems()
+        while it.next(v) is .Some(x) {index_text(mut g,x)?}
+    } else if v.is_object() {
+        let it=v.fields()
+        while it.next(v) is .Some(f) {index_text(mut g,f.value)?}
+    }
+}
+fn exclusions(root:str) -> Guard needs {std.sys.Fs} fails {Problem} {
+    let n=1u64<<25u64
+    let g=Guard {words:Vec.filled(n,0u64),counts:Vec.filled(n,0u32)}
+    for f in task_data(root)? {
+        for line in json_lines("$root/$BUNDLE/eval_data/$f")? {
+            let d=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Invalid diagnostic row"}
+            g.row+=1
+            index_text(mut g,d.root())?
+        }
+    }
+    g
+}
+fn token_match(mut g:Guard,ids:[u16],insert:bool) -> bool fails {Problem} {
+    let n=g.windows.len()
+    let code=packing.guard(ids,if insert {1u8}else{0u8},mut g.windows.slice_mut(0,n))
+    check(code==1 || code==2,"Invalid or full passage index")?
+    code==2
+}
+fn piece_key(ids:[u16]) -> u64 {
+    let raw=std.bytes.Bytes.with_capacity(ids.len()*2u64)
+    for w in ids {raw.push_u16_le(w)}
+    let k=std.hash.xxh64(raw.view_of(),0)
+    if k==0 {1}else{k}
+}
+fn segments(t:[u16],width:u64,visit:|[u16]|->() fails E) fails E {
+    let n=t.len()/width
+    for row in 0..n {
+        let end=(row+1u64)*width
+        let i=row*width
+        while i<end {
+            if t[i]==3 {while i<end && t[i]!=4 {i+=1};i+=1;continue}
+            if t[i]<16 {i+=1;continue}
+            let first=i
+            while i<end && t[i]>=16 {i+=1}
+            visit(t[first..i])?
+        }
+    }
+}
+fn words_le(b:[u8]) -> Vec<u16> fails {Problem} {
+    check(b.len()%2==0,"Partial token")?
+    let ids=Vec.filled(b.len()/2u64,0u16)
+    for i in 0..ids.len() {ids[i]=std.bytes.load_u16_le(b,i*2u64)}
+    ids
+}
+fn add_holdout(root:str,t:Lexicon,mut g:Guard,index:bool) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    g.windows=Vec.filled(1u64<<22u64,0u64)
+    for source in sources() {
+        let val=std.sys.Fs.read("$root/data/train/${source.name}/val.bin")?
+        let ids=words_le(val.view_of())?
+        check(ids.len()==32*2049,"Invalid holdout")?
+        let _=token_match(mut g,ids.view_of(),true)?
+        segments(ids.view_of(),2049,{part=>
+            let _=g.documents.insert(piece_key(part))
+            if index {
+                g.row+=1;let serial=g.row
+                let _=text_match(mut g,decoded(t,part,true),serial)?
+            }
+        })?
+    }
+}
+struct Pieces { ids:Vec<u16> = [],offsets:Vec<u32> = [0u32] }
+fn pack_rows(parts:Pieces,mut state:[u64;4],phase:str,n:u64) -> std.bytes.Bytes needs {packing.Zlib} fails {Problem} {
+    let count=n*row_span(phase)
+    let out=Vec.filled(count,0u16)
+    let code=packing.pack(parts.ids.view_of(),parts.offsets.view_of(),mut state,if phase=="bag" {1u8}else{0u8},mut out.slice_mut(0,count))
+    check(code==1,"Packing failed ($code)")?
+    let b=std.bytes.Bytes.with_capacity(2u64*count)
+    for id in out {b.push_u16_le(id)}
+    b
+}
+fn prefix_ids(t:Lexicon,name:str,host:str,tagged:bool) -> Vec<u16> {
+    let prefix:Vec<u16> = [0u16]
+    if tagged {
+        let tag=encode_text(t,clean(t,"$name $host"))
+        prefix.push(3)
+        for k in 1..tag.len() {prefix.push(tag[k])}
+        prefix.push(4)
+    }
+    prefix
+}
+fn piece(mut p:Pieces,prefix:Vec<u16>,ids:[u16]) fails {Problem} {
+    p.ids.append_copy(prefix)
+    for v in ids {p.ids.push(v)}
+    check(p.ids.len()<=4294967295u64,"Packed input too large")?
+    p.offsets.push(p.ids.len().to_u32())
+}
+fn write_new(path:str,bytes:[u8]) needs {std.sys.Fs} fails {std.sys.IoError} {
+    let fd=std.sys.Fs.open(path,.CreateNew)?
+    defer {std.sys.Fs.close(move fd) ?? ()}
+    std.sys.Fs.write_all(fd,bytes)?
+    std.sys.Fs.sync(fd,.Stable)?
+}
+fn original_pool(root:str,dest:str,src:Source,t:Lexicon,mut filter:Guard) needs {std.sys.Fs,std.sys.Process,packing.Zlib} fails {Problem,std.sys.IoError} {
+    let dir="$dest/${src.name}"
+    make_path(dir)?
+    let rng=[0u64;4]
+    let seen=std.Set.new<str>()
+    for val in [true,false] {
+        let input=input_stream(root,src,val,false)?
+        for i in 0..5u64 {
+            let n=if i==0 {32u64}else{src.counts[i-1u64]}
+            if n==0 || (i==0)!=val {continue}
+            let phase=TRAINING[i]
+            let width=row_span(phase)
+            let parts=Pieces {}
+            while parts.ids.len()<width*n {
+                let got=parts.ids.len()
+                let nchars:u64=0
+                let count:u64=0
+                while count<1024 && nchars<1200000 {
+                    let .Some(doc)=next_document(mut input,t)? else {fail .Invalid {msg:"${src.name} exhausted at $phase"}}
+                    if !seen.insert(std.enc.hex_str(std.crypto.sha256(doc.text))) || text_match(mut filter,doc.text,0)? {continue}
+                    let prefix=prefix_ids(t,src.name,doc.host,!val && phase!="decay")
+                    check(prefix.len()<width,"Oversized metadata")?
+                    let body=encode_text(t,doc.text)
+                    let start:u64=1
+                    while start<body.len() {
+                        let end=minn(body.len(),start+width-prefix.len())
+                        piece(mut parts,prefix,body.view_of()[start..end])?
+                        start=end
+                    }
+                    count+=1;nchars+=doc.chars
+                    if got+nchars/5u64>=width*n {break}
+                }
+            }
+            let out=pack_rows(parts,mut rng,phase,n)?
+            write_new("$dir/$phase.bin",out.view_of())?
+        }
+        release_input(mut input)?
+    }
+}
+fn prepare_original(root:str) needs {std.sys.Fs,std.sys.Process,packing.Zlib,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    make_path("$root/data")?
+    ensure_bundle(root)?
+    if folder("$root/data/train") {check_original(root,"$root/data/train")?;return}
+    let dest="$root/data/.packing-${std.sys.Process.pid()}"
+    std.sys.Fs.create_dir_mode(dest,448u32)?
+    defer {if folder(dest) {std.sys.Fs.remove_tree(dest) ?? ()}}
+    let t=lexicon(root)?
+    let g=exclusions(root)?
+    for src in sources() {
+        original_pool(root,dest,src,t,mut g)?
+        log_line("Packed ${src.name}")?
+    }
+    check_original(root,dest)?
+    std.sys.Fs.rename(dest,"$root/data/train")?
+}

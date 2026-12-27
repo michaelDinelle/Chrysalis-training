@@ -1,0 +1,317 @@
+namespace board
+
+const PROMPTS:[(str,str);6]=[
+    ("story","In a shocking finding, scientists discovered a herd of unicorns living in a remote valley in the Andes. Even more surprising to the researchers was the fact that the unicorns spoke perfect English."),
+    ("fact","The capital of France is"),("science","Photosynthesis is the process by which"),
+    ("code","def fibonacci(n):\n    \"\"\"Return the n-th Fibonacci number.\"\"\"\n"),
+    ("arithmetic","Question: What is 17 + 25?\nAnswer:"),("wiki","Albert Einstein (14 March 1879 – 18 April 1955) was a")
+]
+struct Choice { value:str,label:str,group:str,title:str,created:f64 }
+struct Alternative {text:str,prob:f64}
+struct Token { text:str,prob:f64,others:Vec<Alternative> = [] }
+struct Output {
+    model:str,prompt:str,title:str,subtitle:str
+    tokens:Vec<Token> = [],running:bool=true,finish:str="",timing:str="",error:str=""
+}
+struct Play {
+    prompt:str="",a:str="",b:str="",theme:str="dark",shade:bool=true,more:bool=false
+    device:str="",models:Vec<Choice> = [],error:str="",outs:Vec<Output> = []
+    settings:Vec<f64> = [1.0f64,0.0,0.0,0.98,0.0,0.0,0.0,0.0,0.0,1.75,2.0,200.0,7.0]
+    loops:bool=true,stop:str=""
+    presets:str=""
+}
+const KNOBS:[str;13]=["temperature","top_n_sigma","top_k","top_p","min_p","eta","dry_multiplier","presence_penalty","frequency_penalty","dry_base","dry_allowed_length","max_tokens","seed"]
+
+fn pref_num(x:f64) -> str {
+    let raw=std.json.encode(x)
+    std.text.strip_suffix(raw,".0") ?? raw.clone()
+}
+fn js_string(s:str) -> str {std.json.encode(s)}
+fn from_pref(mut p:Play,j:std.json.DocNode) {
+    for i in 0..13u64 {
+        let v=num(j,KNOBS[i])
+        if ok(v) {p.settings[i]=v}
+    }
+    if j.get("stop_loops") is .Some(c) {p.loops=c.as_bool() ?? p.loops}
+    if j.get("stop") is .Some(x) {if x.is_str() { p.stop=field(j,"stop") }}
+}
+fn apply_pref(mut p:Play,state:std.json.DocNode) {
+    let (_,example)=PROMPTS[0]
+    p.prompt=example.clone()
+    if state.get("sampling") is .Some(s) {from_pref(mut p,s)}
+    if state.get("view") is .Some(v) {
+        p.more=flag(v,"more")
+        if v.get("shade") is .Some(x) {p.shade=x.as_bool() ?? true}
+    }
+    if state.get("prompt") is .Some(v) {if v.get("text").is_some() {p.prompt=field(v,"text")}}
+    if state.get("pick") is .Some(v) {p.a=field(v,"a");p.b=field(v,"b")}
+    if state.get("theme") is .Some(v) { if field(v,"t")=="light" {p.theme="light"} }
+}
+fn refresh_play(mut p:Play,data:std.json.DocNode) {
+    p.error=""
+    if data.get("error") is .Some(e) { p.error=field(e,"message");p.models.clear();p.a="";p.b="";return }
+    let .Some(rows)=data.get("data") else {p.error="No model list";return}
+    p.models.clear()
+    p.device=field(data,"device")
+    if data.get("sampling") is .Some(v) {p.presets=v.encode()}
+    let it=rows.elems()
+    let newest="";let last:f64=0.0
+    let a=false;let b=false
+    while it.next(rows) is .Some(m) {
+        let id=field(m,"id");let created=num(m,"created")
+        if id=="" {continue}
+        if p.a==id {a=true};if p.b==id {b=true}
+        let slug=std.text.split(id,"/")
+        let name=std.text.replace(slug[0],"-"," ")
+        let step=group(num(m,"step"))
+        let n=num(m,"tokens")
+        let amount=if n>=1e9 {short(n,3)} else if n>=1e6 {"${fixed(n/1e6,0)}M"} else {fixed(n,0)}
+        let core=if ok(num(m,"core")) {" · CORE ${fixed(num(m,"core"),3)}"}else{""}
+        if newest=="" || created>last {last=created;newest=id.clone()}
+        p.models.push(Choice {value:id,label:"step $step · $amount tokens$core",group:name.clone(),title:"<b>${esc(name)}, step $step</b><span class='muted'> · ${text(m,"title")}</span>",created})
+    }
+    p.models.sort_by({x,y=>x.value.cmp(y.value)})
+    if !a {p.a=move newest}; if !b {p.b=""}
+}
+fn section_pick(p:Play,second:bool) -> str {
+    let id=if second {"b"}else{"a"}
+    let title=if second {"compare with"}else{"checkpoint"}
+    let result="<label class='pick'>$title<select data-option='$id'>"
+    if second {result.push(option("","nothing",p.b==""))}
+    for m in p.models {
+        let current=if second {p.b==m.value}else{p.a==m.value}
+        result.push("<optgroup label='${esc(m.group)}'>${option(m.value,m.label,current)}</optgroup>")
+    }
+    result.push("</select></label>");result
+}
+
+fn serialized(p:Play,job:bool) -> str {
+    let settings="{"
+    for i in 0..13u64 {settings.push("\"${KNOBS[i]}\":${pref_num(p.settings[i])},")}
+    settings.push("\"stop_loops\":${p.loops},\"stop\":")
+    if job {
+        if p.stop=="" {settings.push("[]")}else{settings.push("[${js_string(std.text.replace(p.stop,"\\n","\n"))}]")}
+    } else {settings.push(js_string(p.stop))}
+    settings.push("}");settings
+}
+fn persisted(p:Play) -> str {
+    "{\"theme\":{\"t\":${js_string(p.theme)}},\"view\":{\"shade\":${p.shade},\"more\":${p.more}},\"pick\":{\"a\":${js_string(p.a)},\"b\":${js_string(p.b)}},\"prompt\":{\"text\":${js_string(p.prompt)}},\"sampling\":${serialized(p,false)}}"
+}
+fn editing(p:Play) -> bool { for out in p.outs {if out.running {return true}};false }
+fn send_jobs(mut p:Play) -> str {
+    if p.a=="" || p.prompt=="" || editing(p) {return "[]"}
+    let jobs:Vec<str> = []
+    p.outs.clear()
+    let opts=serialized(p,true)
+    for m in p.models {
+        if m.value!=p.a && m.value!=p.b {continue}
+        let entry="${opts[0..opts.len()-1u64]},\"stream\":true,\"logprobs\":5,\"model\":${js_string(m.value)},\"prompt\":${js_string(p.prompt)}}"
+        let output=Output {model:m.value.clone(),prompt:p.prompt.clone(),title:m.title.clone(),subtitle:""}
+        if m.value==p.a && jobs.len()>0 {
+            jobs.insert(0,move entry) ?? ();p.outs.insert(0,move output) ?? ()
+        } else {jobs.push(move entry);p.outs.push(move output)}
+    }
+    "[${std.text.join(jobs,",")}]"
+}
+fn active_preset(p:Play,config:std.json.DocNode,name:str) -> bool {
+    let .Some(base)=config.get("defaults") else {return false}
+    let .Some(s)=config.get("presets") else {return false}
+    let .Some(v)=s.get(name) else {return false}
+    for i in 0..11u64 {
+        let k=KNOBS[i]
+        let expected=if ok(num(v,k)) {num(v,k)}else{num(base,k)}
+        if p.settings[i]!=expected {return false}
+    }
+    p.loops==flag(base,"stop_loops")
+}
+fn switch_preset(mut p:Play,which:str) {
+    let d=std.json.Doc.parse(p.presets) ?? std.json.Doc.new()
+    if d.is_empty() {return}
+    let cfg=d.root()
+    if cfg.get("defaults") is .Some(base) {from_pref(mut p,base)}
+    if cfg.get("presets") is .Some(list) {if list.get(which) is .Some(v) {from_pref(mut p,v)}}
+}
+
+fn pct_string(x:f64) -> str {
+    if x>=0.995 {"100%"} else if x<0.001 {"&lt;0.1%"} else {"${fixed(100.0*x,if x<0.1 {1}else{0})}%"}
+}
+fn shown(s:str) -> str { if s=="" {"∅"}else{esc(std.text.replace(std.text.replace(s,"\n","↵")," ","·"))} }
+fn display_tk(t:Token,i:u64,shade:bool) -> str {
+    let bg=if shade { "background:color-mix(in srgb,var(--warn) ${fixed((1.0-t.prob)*42.0,0)}%,transparent)" }else{""}
+    "<span class='tk' data-token='$i' style='$bg'>${esc(t.text)}</span>"
+}
+fn inspect_tk(t:Token) -> str {
+    let s="<div class='muted'>chose <b class='num'>${shown(t.text)}</b> at ${pct_string(t.prob)}</div>"
+    for a in t.others {
+        let cls=if a.text==t.text {"alt on"}else{"alt"}
+        s.push("<div class='$cls'><span class='num'>${shown(a.text)}</span><span class='bar' style='width:${high(2.0,100.0*a.prob)}%'></span><span class='num'>${pct_string(a.prob)}</span></div>")
+    }
+    s
+}
+fn output_card(o:Output,i:u64,shade:bool) -> str {
+    let state=if o.running {"generating…"} else if o.error!="" {esc(o.error)}
+        else {
+            let note=match o.finish {
+                "stop"=>", stopped", "length"=>", hit max tokens","loop"=>", ended a repetition loop",
+                "stopped"=>", stopped by you", _=>""
+            }
+            "${o.timing}${o.tokens.len()} tokens$note"
+        }
+    let kind=if o.error=="" {"muted num"}else{"err num"}
+    let s="<section class='card out' data-result='$i'><div class='ohead'><span>${o.title}</span><span class='$kind' title='time to first token · prompt processing · decoding'>$state</span></div><div class='text'><span class='p'>${esc(o.prompt)}</span>"
+    for j in 0..o.tokens.len() {s.push(display_tk(o.tokens[j],j,shade))}
+    if o.running {s.push("<span class='caret'></span>")}
+    s.push("</div></section>");s
+}
+
+fn checked(x:bool) -> str { if x {" checked"}else{""} }
+fn tab_class(x:bool) -> str { if x {"on"}else{""} }
+fn slider(p:Play,i:u64,label:str,low_value:str,high_value:str,step:str,tip:str) -> str {
+    let v=p.settings[i]
+    let value=pref_num(v)
+    let display=if ((i>=1 && i<=2 || i>=4 && i<=8) && v==0.0) || (i==3 && v>=1.0) { "off" } else { value.clone() }
+    "<label class='slider' title='${esc(tip)}'>$label<input data-option='${KNOBS[i]}' type='range' min='$low_value' max='$high_value' step='$step' value='$value'><span class='num'>$display</span></label>"
+}
+fn advanced(p:Play) -> str {
+    let s="<div class='controls advanced'><span class='group'>filters, in order</span>"
+    s.push(slider(p,1,"top-nσ","0","3","0.1","keeps logits within n standard deviations of the top one, before temperature (0 = off)"))
+    s.push(slider(p,2,"top-k","0","200","1","keeps the k most likely tokens (0 = off)"))
+    s.push(slider(p,3,"top-p","0.05","1","0.01","keeps the most likely tokens until their probability reaches p (1 = off)"))
+    s.push(slider(p,4,"min-p","0","0.5","0.01","keeps tokens at least this fraction as likely as the top one (0 = off)"))
+    s.push(slider(p,5,"η","0","0.01","0.0001","eta sampling: cuts tokens below min(η, √η·e^−entropy), so a confident step cuts more (0 = off)"))
+    s.push("<span class='group'>repetition</span>")
+    s.push(slider(p,6,"DRY","0","2","0.05","penalizes a token that would extend a verbatim repeat of the text so far: multiplier × base^(length − allowed) (0 = off)"))
+    s.push(slider(p,9,"base","1","3","0.05","DRY: how fast the penalty grows with the repeat's length"))
+    s.push(slider(p,10,"allowed","1","8","1","DRY: the longest repeat that goes unpenalized, in tokens"))
+    s.push(slider(p,7,"presence","-2","2","0.05","subtracted from every token already generated (OpenAI's)"))
+    s.push(slider(p,8,"frequency","-2","2","0.05","subtracted once per earlier use (OpenAI's)"))
+    s.push("<label class='check' title='ends the text when a phrase repeats 3 times in a row over 24+ tokens'><input data-option='stop_loops' type='checkbox'${checked(p.loops)}> stop loops</label></div>")
+    s
+}
+fn play_view(p:Play) -> str {
+    let s="<header><div class='brand'>Chrysalis <span class='muted'>playground</span></div><div class='picks'>${section_pick(p,false)}${section_pick(p,true)}</div><span class='muted dev'>${esc(p.device)}</span><button class='theme' data-action='theme' aria-label='toggle light and dark theme'>◐</button></header><main>"
+    if p.error!="" {s.push("<div class='card err'>${esc(p.error)}</div>")}
+    s.push("<section class='card prompt'><div class='presets'>")
+    for (name,text) in PROMPTS {s.push("<button data-action='$name' class='${tab_class(text==p.prompt)}'>$name</button>")}
+    s.push("<span class='muted note'>a base model: it continues text, it hasn't been taught to follow instructions</span></div>")
+    s.push("<textarea data-option='prompt' rows='4' spellcheck='false' aria-label='prompt' placeholder='Text for the model to continue'>\n${esc(p.prompt)}</textarea>")
+    s.push("<div class='controls'><span class='presets sampling' title='faithful: the model’s own distribution minus its least likely 2% (top-p 0.98), the closest to human text. creative: flatter among the plausible tokens (temperature 1.5, top-n-sigma 2) and never a verbatim repeat (DRY)'>")
+    let presets=std.json.Doc.parse(p.presets) ?? std.json.Doc.new()
+    let active=false
+    if !presets.is_empty() {
+        if presets.root().get("presets") is .Some(values) {
+            let it=values.fields()
+            while it.next(values) is .Some(v) {
+                let key=v.key_str()
+                let chosen=!active && active_preset(p,presets.root(),key)
+                if chosen {active=true}
+                s.push("<button data-action='${esc(key)}' class='${tab_class(chosen)}'>${esc(key)}</button>")
+            }
+        }
+    }
+    s.push("<button data-action='custom' class='${tab_class(!active)}'>custom</button></span>")
+    s.push(slider(p,0,"temperature","0","2","0.05",""))
+    s.push("<label>max tokens <input data-option='max_tokens' type='number' min='1' max='4096' value='${pref_num(p.settings[11])}'></label><label>seed <input data-option='seed' type='number' value='${pref_num(p.settings[12])}'></label>")
+    s.push("<label>stop <input data-option='stop' class='stop' value='${esc(p.stop)}' placeholder='\\n\\n'></label><label class='check'><input type='checkbox' data-option='shade'${checked(p.shade)}> shade by confidence</label>")
+    let more=if p.more {"fewer settings"}else{"more settings"}
+    s.push("<button data-action='more' class='more' aria-expanded='${p.more}'>$more</button><span class='go'>")
+    if editing(p) {s.push("<span class='muted'>esc</span><button data-action='cancel'>Stop</button>")}
+    else {
+        let disabled=if p.a=="" {" disabled"}else{""}
+        s.push("<span class='muted'>⌘ enter</span><button data-action='generate' class='primary'$disabled>Generate</button>")
+    }
+    s.push("</span></div>")
+    if p.more {s.push(advanced(p))}
+    let cls=if p.outs.len()>1 {"outs two"}else{"outs"}
+    s.push("</section><div class='$cls'>")
+    for i in 0..p.outs.len() {s.push(output_card(p.outs[i],i,p.shade))}
+    s.push("</div></main>")
+    s
+}
+
+fn play_event(mut out:Output,x:std.json.DocNode,shade:bool) -> str {
+    if x.get("error") is .Some(error) {
+        out.error=field(error,"message")
+        out.running=false
+        return ""
+    }
+    if x.get("timing") is .Some(timing) {
+        let summary="first token ${fixed(num(timing,"first_token_ms"),0)} ms · "
+        if x.get("usage") is .Some(usage) {
+            if num(usage,"prompt_tokens")>=256.0 && ok(num(timing,"prompt_tokens_per_s")) {
+                summary.push("prompt ${group(num(timing,"prompt_tokens_per_s"))} tok/s · ")
+            }
+        }
+        let rate=num(timing,"tokens_per_s")
+        if ok(rate) {summary.push("${pref_num(rate)} tok/s · ")}
+        out.timing=move summary
+    }
+    let .Some(choices)=x.get("choices") else {return ""}
+    let .Some(item)=choices.at(0) else {return ""}
+    let tok=Token {text:field(item,"text"),prob:1.0}
+    if item.get("logprobs") is .Some(lp) {
+        if lp.get("token_logprobs") is .Some(values) {
+            if values.at(0) is .Some(w) {tok.prob=clip((w.as_f64() ?? 0.0).exp(),0.0,1.0)}
+        }
+        if lp.get("top_logprobs") is .Some(top) {
+            if top.at(0) is .Some(row) {
+                let it=row.fields()
+                while it.next(row) is .Some(alt) {
+                    tok.others.push(Alternative {text:alt.key_str(),prob:clip((alt.value.as_f64() ?? 0.0).exp(),0.0,1.0)})
+                }
+            }
+        }
+    }
+    if field(item,"finish_reason")!="" {out.finish=field(item,"finish_reason")}
+    let html=display_tk(tok,out.tokens.len(),shade)
+    out.tokens.push(move tok)
+    html
+}
+
+fn play_command(mut p:Play,cmd:str,x:str,i:u64) -> str {
+    if cmd=="hint" {
+        let index=std.num.parse_u64(x) ?? NONE
+        if i<p.outs.len() && index<p.outs[i].tokens.len() {return inspect_tk(p.outs[i].tokens[index])}
+        return ""
+    }
+    if cmd=="init" || cmd=="models" || cmd=="event" {
+        let d=std.json.Doc.parse(x) ?? std.json.Doc.new()
+        if d.is_empty() {return ""}
+        if cmd=="init" {apply_pref(mut p,d.root())}
+        if cmd=="models" {refresh_play(mut p,d.root())}
+        if cmd=="event" && i<p.outs.len() {
+            let shade=p.shade
+            return play_event(mut p.outs[i],d.root(),shade)
+        }
+    }
+    if cmd=="offline" {p.error=x.clone()}
+    if cmd=="done" && i<p.outs.len() {p.outs[i].running=false}
+    if cmd=="error" && i<p.outs.len() {p.outs[i].running=false;p.outs[i].error=x.clone()}
+    if cmd=="cancel" {for k in 0..p.outs.len() {if p.outs[k].running {p.outs[k].finish="stopped";p.outs[k].running=false}}}
+    if cmd=="prompt" {p.prompt=x.clone()}
+    if cmd=="stop" {p.stop=x.clone()}
+    if cmd=="a" {p.a=x.clone()}
+    if cmd=="b" {p.b=x.clone()}
+    if cmd=="theme" {p.theme=if p.theme=="light" {"dark"}else{"light"}}
+    if cmd=="more" {p.more=!p.more}
+    if cmd=="custom" {p.more=true}
+    if cmd=="shade" {p.shade=x=="true"}
+    if cmd=="stop_loops" {p.loops=x=="true"}
+    if cmd=="creative" || cmd=="faithful" {switch_preset(mut p,cmd)}
+    for (key,prompt) in PROMPTS {if cmd==key {p.prompt=prompt.clone()}}
+    for k in 0..13u64 {
+        if cmd==KNOBS[k] {
+            let n=std.num.parse_f64(x) ?? 0.0
+            if ok(n) {p.settings[k]=n}
+        }
+    }
+    let payload=if cmd=="generate" {send_jobs(mut p)}else{"[]"}
+    "${persisted(p)}\n$payload\n${play_view(p)}"
+}
+@export("dash_play")
+pub fn play(handle:u64,action:[u8],value:[u8],index:u32) -> u32 {
+    let .Some(s)=std.hot.try_box_take<State>(handle) else {return 0}
+    defer {std.hot.box_put<State>(handle,move s)}
+    ui.dispatch(mut s.surface.win,mut s.model,.Play {cmd:std.bytes.to_str(action) ?? "",value:std.bytes.to_str(value) ?? "",index:index.to_u64()})
+    s.model.reply.len().to_u32()
+}

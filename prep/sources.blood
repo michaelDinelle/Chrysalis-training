@@ -1,0 +1,88 @@
+namespace lab
+
+// The published validation order and cold-start shard prefixes.
+struct Source {name:str,repo:str,field:str,counts:[u64;4],files:Vec<str>}
+fn revision_id(repo:str) -> str {
+    match repo {
+        "HuggingFaceFW/finepdfs-edu"=>"9cfabe2127faca99b3d5c4dc6d1fcb397399ebde"
+        "HuggingFaceFW/finephrase"=>"78cf4a5ed0099214979c094c963e699c19163838"
+        "IFM/Math-Reasoning"=>"e249295774c3a66943e1483dbf53e0c811bc41dd"
+        "TIGER-Lab/WebInstructSub"=>"559b33b6bcd34da3da047bb235532941026955a4"
+        "karpathy/climbmix-400b-shuffle"=>"915333b4f8b8684f39aeaafea600fea6f43fb703"
+        "mlfoundations/dclm-baseline-1.0"=>"a3b142c183aebe5af344955ae20836eb34dcf69b"
+        "nvidia/Nemotron-Post-Training-Dataset-v1"=>"74e23eb6f830fef4a9e96a92f6f6262214cbb9a8"
+        "nvidia/Nemotron-Pretraining-Specialized-v1.2"=>"26596ceb5e32355d31efb6703c6b960eeab0c275"
+        "nvidia/OpenMathInstruct-2"=>"469216e3f46f4dacf476b382e192485ea51a143e"
+        "openbmb/Ultra-FineWeb-L3"=>"bc3b1ba986fcaef6871b9790a413b16267c2de0f"
+        "openbmb/UltraData-Code"=>"8ce985cfd4522832c8b986e05968c87fffa0c66a"
+        "openbmb/UltraData-Math"=>"fe10db8efd35597fd7fcff8ff576b5ec4ea5ff87"
+        _=>""
+    }
+}
+fn sources() -> Vec<Source> {
+    [
+        Source { name:"climbmix",repo:"karpathy/climbmix-400b-shuffle",field:"text",counts:[4020u64,7109,3068,1565],
+            files:["shard_00194.parquet",
+                "shard_04384.parquet",
+                "shard_00182.parquet"] },
+        Source { name:"code",repo:"openbmb/UltraData-Code",field:"full_content",counts:[3052u64,2383,2482,1185],
+            files:["data/UltraData-Code-L3/java/UltraData-Code-L3-java-part-00092-of-00137.parquet",
+                "data/UltraData-Code-L3/java/UltraData-Code-L3-java-part-00041-of-00137.parquet"] },
+        Source { name:"code_py",repo:"openbmb/UltraData-Code",field:"full_content",counts:[0u64,2907,3054,1525],
+            files:["data/UltraData-Code-L3/py/UltraData-Code-L3-py-part-00061-of-00147.parquet",
+                "data/UltraData-Code-L3/py/UltraData-Code-L3-py-part-00124-of-00147.parquet"] },
+        Source { name:"dclm",repo:"mlfoundations/dclm-baseline-1.0",field:"text",counts:[3112u64,5544,3033,1531],
+            files:["global-shard_06_of_10/local-shard_6_of_10/shard_00000000_processed.jsonl.zst",
+                "global-shard_04_of_10/local-shard_2_of_10/shard_00000251_processed.jsonl.zst"] },
+        Source { name:"finepdfs",repo:"HuggingFaceFW/finepdfs-edu",field:"pdf",counts:[1440u64,2472,3052,1546],
+            files:["data/eng_Latn/train/000_00023.parquet",
+                "data/eng_Latn/train/000_00008.parquet"] },
+        Source { name:"finephrase_faq",repo:"HuggingFaceFW/finephrase",field:"finephrase",counts:[802u64,1479,896,452],
+            files:["faq/000_00011_11.parquet",
+                "faq/000_00010_2.parquet"] },
+        Source { name:"finephrase_math",repo:"HuggingFaceFW/finephrase",field:"finephrase",counts:[976u64,1755,1183,590],
+            files:["math/001_00013_13.parquet",
+                "math/001_00057_29.parquet",
+                "math/000_00020_2.parquet"] },
+        Source { name:"finephrase_table",repo:"HuggingFaceFW/finephrase",field:"finephrase",counts:[1101u64,1807,927,449],
+            files:["table/001_00066_14.parquet",
+                "table/001_00066_4.parquet",
+                "table/001_00039_10.parquet",
+                "table/000_00081_1.parquet"] },
+        Source { name:"finephrase_tutorial",repo:"HuggingFaceFW/finephrase",field:"finephrase",counts:[832u64,1434,972,416],
+            files:["tutorial/001_00069_17.parquet",
+                "tutorial/000_00097_10.parquet"] },
+        Source { name:"math",repo:"openbmb/UltraData-Math",field:"content",counts:[2447u64,2902,3061,1511],
+            files:["data/UltraData-Math-L3/QA-Synthetic/UltraData-Math-L3-QA-Synthetic-part-0031-of-50.parquet",
+                "data/UltraData-Math-L3/Textbook-Exercise-Synthetic/UltraData-Math-L3-Textbook-Exercise-Synthetic-part-0031-of-50.parquet"] },
+        Source { name:"nemo_fact",repo:"nvidia/Nemotron-Pretraining-Specialized-v1.2",field:"text",counts:[0u64,0,591,308],
+            files:["Nemotron-Pretraining-Fact-Seeking/part_000060.parquet",
+                "Nemotron-Pretraining-Fact-Seeking/part_000024.parquet"] },
+        Source { name:"nemo_gen",repo:"nvidia/Nemotron-Pretraining-Specialized-v1.2",field:"text",counts:[0u64,0,617,269],
+            files:["Nemotron-Pretraining-Generative/part_000000.parquet"] },
+        Source { name:"nemo_mc",repo:"nvidia/Nemotron-Pretraining-Specialized-v1.2",field:"text",counts:[0u64,0,613,331],
+            files:["Nemotron-Pretraining-Multiple-Choice/part_000010.parquet",
+                "Nemotron-Pretraining-Multiple-Choice/part_000014.parquet"] },
+        Source { name:"reason_ncode",repo:"nvidia/Nemotron-Post-Training-Dataset-v1",field:"message",counts:[141u64,217,591,282],
+            files:["data/code-00177-of-00183.parquet",
+                "data/code-00165-of-00183.parquet"] },
+        Source { name:"reason_nmath",repo:"nvidia/Nemotron-Post-Training-Dataset-v1",field:"message",counts:[120u64,215,600,323],
+            files:["data/math-00095-of-00159.parquet",
+                "data/math-00012-of-00159.parquet"] },
+        Source { name:"reason_omi2",repo:"nvidia/OpenMathInstruct-2",field:"solution",counts:[303u64,508,886,470],
+            files:["data/train-00029-of-00032.parquet",
+                "data/train-00012-of-00032.parquet"] },
+        Source { name:"reason_stem",repo:"nvidia/Nemotron-Post-Training-Dataset-v1",field:"message",counts:[165u64,281,578,290],
+            files:["data/stem-00630-of-00660.parquet",
+                "data/stem-00421-of-00660.parquet"] },
+        Source { name:"reason_web",repo:"TIGER-Lab/WebInstructSub",field:"question",counts:[291u64,565,808,449],
+            files:["data/train-00001-of-00013.parquet",
+                "data/train-00010-of-00013.parquet"] },
+        Source { name:"tpt",repo:"IFM/Math-Reasoning",field:"text",counts:[0u64,1435,1797,970],
+            files:["math-thinking-qwen/math_qwen_no_think_dataset_filtered.chunk0-c5b2085db4-00026.parquet",
+                "math-thinking-qwen/math_qwen_no_think_dataset_filtered.chunk0-c5b2085db4-00114.parquet"] },
+        Source { name:"ufw_qa",repo:"openbmb/Ultra-FineWeb-L3",field:"content",counts:[1440u64,2406,1553,724],
+            files:["data/ultrafineweb_en_l3/qa/part-00490-37dc9f21-f87f-4f43-8dd2-134424f1537a-c000.snappy.parquet",
+                "data/ultrafineweb_en_l3/qa/part-00468-37dc9f21-f87f-4f43-8dd2-134424f1537a-c000.snappy.parquet"] },
+    ]
+}

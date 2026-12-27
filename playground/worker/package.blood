@@ -1,0 +1,10 @@
+Package {
+    name:"worker"
+    entry:"worker.main"
+    deps:[Dep { name:"lab",allow_ffi:true,caps:[.Clock,.Fs,.Net,.Process,.Env,.Random,.Scheduler,.Stdio] }]
+    ffi:Ffi {
+        symbols:["ch_init","ch_restore","ch_logits","ch_close"]
+        linux:Link {lib_dirs:["lib"],libs:["chcuda"]}
+    }
+    batches:[Batch {name:"worker",include:["pkg/worker/*.blood"]}]
+}

@@ -1,0 +1,178 @@
+namespace board
+
+// DOM controls, live observations and the playground enter the same retained
+// Blood app as the plots. Only the browser hosts native form controls.
+enum Msg {
+    Reset
+    Refresh
+    Control { cmd:str, value:str }
+    Play { cmd:str, value:str, index:u64 }
+    Zoom { index:u64, a:f64, b:f64 }
+    Focus { index:u64, key:str }
+}
+struct Model {
+    page: Page = Page {}
+    selected: u64 = 0
+    reply: str = ""
+    json: str = ""
+    palette: Vec<Swatch> = []
+    opt: Options = Options {}
+    play: Play = Play {}
+    wing: Wing = Wing {}
+    timer: Clock = Clock {}
+}
+
+impl ui.App<Msg> for Model {
+    fn draw(s: Model, mut v: ui.View<Msg>) {
+        v.key(.Escape, ui.Mods {}, .Reset)
+        if s.selected < s.page.plots.len() { draw_plot(s.page.plots[s.selected],mut v) }
+    }
+    fn on(mut s: Model, msg: Msg, mut cmds: ui.Cmds<Msg>) {
+        match msg {
+            .Reset=>{for i in 0..s.page.plots.len() {s.page.plots[i].zoom=false}}
+            .Zoom {index,a,b}=>{zoom(mut s.page,index,a,b)}
+            .Focus {index,key}=>{if index<s.page.plots.len() {s.page.plots[index].focus=key.clone()}}
+            .Play {cmd,value,index}=>{s.reply=play_command(mut s.play,cmd,value,index)}
+            .Refresh=>{s.opt.online=true;project_page(mut s)}
+            .Control {cmd,value}=>{
+                update(mut s.opt,cmd,value)
+                if cmd=="trace" || cmd=="log" || cmd=="cohort" || cmd=="min" || cmd=="slots" || cmd=="step" {s.page.plots.clear()}
+                project_page(mut s)
+            }
+        }
+    }
+}
+
+fn update(mut o: Options, cmd: str, x: str) {
+    if cmd=="Overview" || cmd=="Hardware" || cmd=="Data" || cmd=="Setup" {
+        if o.tab!=cmd { o.tab=cmd.clone();o.trace="";o.selected_run="";o.log=false;o.axis="min";o.smooth=0.6;o.source=false;o.cumulative=false }
+    }
+    if cmd=="min" || cmd=="step" || cmd=="slots" { o.axis=cmd.clone() }
+    if cmd=="trace" { o.trace=x.clone() }
+    if cmd=="smooth" { o.smooth=clip(std.num.parse_f64(x) ?? 0.6,0.0,0.98) }
+    if cmd=="log" { o.log=x=="true" }
+    if cmd=="theme" { o.theme=if o.theme=="dark" { "light" } else { "dark" } }
+    if cmd=="run" { o.selected_run=x.clone() }
+    if cmd=="source" || cmd=="category" { o.source=cmd=="source" }
+    if cmd=="slots_drawn" || cmd=="mix" { o.cumulative=cmd=="slots_drawn" }
+    if cmd=="offline" { o.online=false }
+    if cmd=="online" { o.online=true }
+}
+fn render(mut s: Model) -> bool {
+    let doc=try { std.json.Doc.parse(s.json)? } catch { _ => return false }
+    let state=doc.root()
+    let .Some(runs)=state.get("runs") else { return false }
+    if !runs.is_array() || !ok(num(state,"now")) { return false }
+    let sel=select_runs(runs,state,s.opt,mut s.palette)
+    let page=Page {}
+    page.body=header(state,runs,sel,s.opt)
+    if runs.at(sel.hero) is .Some(r) {
+        s.timer=clock(r,num(state,"now"))
+        page.body.push(monitor(r,flag(state,"verifying"),s.timer,s.opt.online))
+    } else {
+        s.timer=Clock {}
+        page.body.push("<section class='hero placeholder' aria-hidden='true'><div></div><div class='flight'></div><div></div></section>")
+    }
+    if !s.opt.online { page.body.push("<div role='alert' class='context'>Connection interrupted · showing the last response. Retrying…</div>") }
+    if s.opt.tab=="Setup" { setup(mut page,runs,sel) }
+    else if s.opt.tab=="Hardware" { hardware(mut page,state,runs,sel) }
+    else if s.opt.tab=="Data" { composition(mut page,state,runs,sel,s.opt) }
+    else { overview(mut page,state,runs,sel,s.opt) }
+    let rate=hourly(num(state,"price"))
+    let info=if rate!="" { "Rental $rate" } else { "Rental rate unavailable" }
+    page.body.push("<footer>Updated ${local(num(state,"now"))} · $info · Drag to zoom, double-click to reset<span>Scores from results.tsv · traces from training logs</span></footer></main>")
+    for i in 0..page.plots.len() {
+        if i>=s.page.plots.len() { break }
+        let old: view Plot=s.page.plots[i]
+        if page.plots[i].id==old.id && page.plots[i].link==old.link {
+            page.plots[i].zoom=old.zoom
+            page.plots[i].range=old.range
+            page.plots[i].focus=old.focus.clone()
+        }
+    }
+    s.page=move page
+    true
+}
+
+fn project_page(mut s:Model) {
+    s.reply=""
+    if s.json!="" && render(mut s) {
+        s.reply="${s.opt.theme}\n${s.page.body}"
+    }
+}
+@export("dash_view")
+pub fn view_html(handle: u64, action: [u8], input: [u8]) -> u32 {
+    let .Some(s)=std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle,move s) }
+    let cmd=std.bytes.to_str(action) ?? ""
+    let x=std.bytes.to_str(input) ?? ""
+    if cmd=="palette" {restore_colors(mut s.model,x);return 0}
+    if cmd=="data" {
+        let last=move s.model.json
+        s.model.json=move x
+        ui.dispatch(mut s.surface.win,mut s.model,.Refresh)
+        if s.model.reply=="" {s.model.json=move last}
+    } else {
+        ui.dispatch(mut s.surface.win,mut s.model,.Control {cmd:move cmd,value:move x})
+    }
+    s.model.reply.len().to_u32()
+}
+
+@export("dash_tick")
+pub fn tick(handle: u64,elapsed: f64) -> u32 {
+    let .Some(s)=std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle,move s) }
+    if !s.model.timer.live { return 0 }
+    let t=reading(s.model.timer,elapsed,s.model.opt.online)
+    s.model.reply="${t.time}\n${t.remaining}\n${t.pct}\n${t.note}\n${t.stale}\n${t.status}\n${t.price}\n${t.title}"
+    s.model.reply.len().to_u32()
+}
+
+@export("dash_plot")
+pub fn resize_chart(handle: u64, index: u32, width: f64) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let i = index.to_u64()
+    if i >= s.model.page.plots.len() { return 0 }
+    s.model.selected = i
+    // One host presents several plots. Equal dimensions do not imply equal data.
+    s.surface.win.invalidate()
+    s.model.page.plots[i].width = high(180.0,width)
+    autoscale(mut s.model.page.plots[i])
+    s.model.reply = labels(s.model.page.plots[i])
+    s.model.reply.len().to_u32()
+}
+
+// Accept only the old session's run/color pairs. Saved presentation state
+// can never create runs or select a winner.
+fn restore_colors(mut s:Model,x:str) {
+    let doc=std.json.Doc.parse(x) ?? std.json.Doc.new()
+    if doc.is_empty() {return}
+    let list=doc.root()
+    let it=list.elems()
+    while it.next(list) is .Some(entry) {
+        let .Some(id)=entry.at(0) else {continue}
+        let .Some(col)=entry.at(1) else {continue}
+        let key=id.as_str() ?? ""
+        let color=std.text.ascii_lower_str(col.as_str() ?? "")
+        if key.len()==0 || key.len()>100 || color.len()!=7 || !std.text.starts_with(color,"#") {continue}
+        let rgb:u32=0
+        let valid=true
+        for i in 1..7u64 {
+            let c=std.text.byte(color,i)
+            if c>='0' && c<='9' {rgb=rgb*16u32+c.to_u32()-48u32}
+            else if c>='a' && c<='f' {rgb=rgb*16u32+c.to_u32()-87u32}
+            else {valid=false}
+        }
+        if valid && rgb!=0 && rgb!=REF {s.palette.push(Swatch {key:move key,rgb})}
+    }
+}
+@export("dash_colors")
+pub fn colors(handle:u64) -> u32 {
+    let .Some(s)=std.hot.try_box_take<State>(handle) else {return 0}
+    defer {std.hot.box_put<State>(handle,move s)}
+    let out:Vec<str> = []
+    for c in s.model.palette { out.push("[${std.json.encode(c.key)},\"${hex(c.rgb)}\"]") }
+    s.model.reply="[${std.text.join(out,",")}]"
+    s.model.reply.len().to_u32()
+}

@@ -1,0 +1,67 @@
+namespace board
+
+test "live clock freezes while stale or offline, and cannot cross an unconfirmed save" {
+    let timer=Clock {live:true,elapsed:298.0,limit:300.0,now:4.0,observed:4.0}
+    assert reading(timer,6.0,true).time=="5:00"
+    let old=reading(timer,16.0,true)
+    assert old.stale && old.time=="4:58"
+    assert reading(timer,6.0,false).time=="4:58"
+}
+test "deleting a run does not recolor the survivor or the measured reference" {
+    let palette:Vec<Swatch> = []
+    let a=std.json.Doc.parse(r#"{"runs":[{"name":"a","revision":"V1"},{"name":"b","revision":"V2"},{"name":"n","reference":true}]}"#)?
+    let b=std.json.Doc.parse(r#"{"runs":[{"name":"n","reference":true},{"name":"b","revision":"V2"}]}"#)?
+    let .Some(x)=a.root().get("runs") else {assert false;return}
+    let .Some(y)=b.root().get("runs") else {assert false;return}
+    let old=select_runs(x,a.root(),Options {},mut palette)
+    let next=select_runs(y,b.root(),Options {},mut palette)
+    assert old.colors[0]!=old.colors[1] && next.colors[0]==REF && next.colors[1]==old.colors[1]
+}
+test "the validation graph uses actual endpoints and never plots a live objective" {
+    let d=std.json.Doc.parse(r#"{"name":"n","label":"nanochat","reference":true,"train":[{"elapsed":300,"loss":7}],"evals":[{"horizon":300,"bench":{"Validation bits per byte":1.1}},{"horizon":900,"bench":{"Validation bits per byte":1.3}}]}"#)?
+    let p=Plot {id:"Validation loss",axis:"min",link:"eval:min",points:true,width:500.0}
+    score(mut p,d.root(),REF,PRIMARY)
+    autoscale(mut p)
+    assert p.lines.len()==1 && p.lines[0].dotted
+    assert p.lines[0].data.len()==2 && p.lines[0].data[1].x==15.0 && p.lines[0].data[1].y==1.3
+    assert p.range.x1==60.0
+    assert std.text.contains(readout(p,14.7),"1.3")
+}
+
+test "one ui.web host projects distinct equal-sized charts and refreshes their pixels" {
+    let app=open_surface(620.0,211.0,true)
+    defer {let _=close_surface(app)}
+    let snapshot=r#"{"now":1234,"protocol":"fresh-60-v4","choices":["fresh-60-v4"],"runs":[{"name":"test","status":"done","label":"V1","title":"Model","protocol":"fresh-60-v4","train":[{"elapsed":2,"loss":1.5},{"elapsed":5,"loss":0.8},{"elapsed":6,"loss":0.2}],"evals":[{"horizon":300,"bench":{"Validation bits per byte":1.3}},{"horizon":900,"bench":{"Validation bits per byte":1.1}}]}]}"#
+    assert view_html(app,"data",snapshot)>0
+    let hdr=[0u32;32]
+    assert resize_chart(app,0,620.0)>0
+    assert step_surface(app,1000,2,0,9920,3376,mut hdr)>0
+    assert hdr[7]==4
+    assert resize_chart(app,1,620.0)>0
+    assert step_surface(app,2000,2,0,9920,3376,mut hdr)>0
+    assert hdr[7]==1
+    assert hover_chart(app,0,1,124.0)==0
+    assert hover_chart(app,1,1,124.0)>0
+    assert zoom_chart(app,0,50.0,265.0)
+    assert zoom_chart(app,0,0.0,0.0)
+    assert view_html(app,"smooth","0")>0
+    assert resize_chart(app,0,620.0)>0
+    assert step_surface(app,3000,2,0,9920,3376,mut hdr)>0
+    assert hdr[7]==2
+}
+test "new tokens are escaped and sampling presets come from the model service" {
+    let p=Play {}
+    let _=play_command(mut p,"init",r#"{"prompt":{"text":"<hello>"},"sampling":{"seed":8}}"#,0)
+    let _=play_command(mut p,"models",r#"{"data":[{"id":"r/final","title":"Model","created":22,"step":11,"tokens":256}],"device":"cuda","sampling":{"defaults":{"temperature":1,"top_p":0.98},"presets":{"creative":{"temperature":1.4,"top_p":1.0}}}}"#,0)
+    let _=play_command(mut p,"creative","",0)
+    assert p.settings[0]==1.4 && p.settings[12]==8.0
+    let jobs=play_command(mut p,"generate","",0)
+    assert std.text.contains(jobs,"&lt;hello&gt;")
+    assert p.outs.len()==1 && p.outs[0].running
+    let token=play_command(mut p,"event",r#"{"choices":[{"text":"<img src=x>","logprobs":{"token_logprobs":[-1.2],"top_logprobs":[{" <script>":-1.2}]}}]}"#,0)
+    assert !std.text.contains(token,"<img")
+    let tip=play_command(mut p,"hint","0",0)
+    assert std.text.contains(tip,"&lt;script&gt;")
+    let _=play_command(mut p,"cancel","",0)
+    assert !editing(p) && p.outs[0].finish=="stopped"
+}

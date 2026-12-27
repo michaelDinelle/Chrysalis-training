@@ -1,0 +1,324 @@
+namespace lab
+
+fn rid(i:u64) -> str {
+    let n=100000u64+i
+    "20301225T000000Z-$n"
+}
+fn fake(i:u64,x:[f64;4],parent:u64) -> Series {
+    let id=rid(i)
+    let g=Series {}
+    for k in 0..4u64 {
+        let h=H[k]
+        let slots=(h+7u64*minn(h,720))*262144u64
+        g.rows.push(Row {
+            run:id.clone(),revision:if i==0 {"nanochat"}else{"V$i"},recipe:"example-$i",protocol:OLD,gpu:GPU,
+            engine:if i==0 {"nanochat-d6"}else{"v3"},status:if i==0 {"hour-reference"}else{"revision"},
+            parent:if parent>0 {rid(parent)}else{""},target_s:"$h",source:"runs/$id/source",checkpoint:"runs/$id/at-$h",
+            steps:"$h",tokens:"$slots",previous_s:"${h-1u64}.875",seconds:"$h.125",wall_s:"${h+3u64}",save_s:"1",
+            diag_state:"complete",diag_s:"20",core:"-0.01",mmlu_bpb:"1.1",gsm8k_bpb:"2.2",math_bpb:"3.3",humaneval_bpb:"4.4",
+            val_bpb:compact_number(x[k]),geometry:"Test <&>"
+        })
+    }
+    g
+}
+fn clock_rows(g:Series) -> str {
+    let s="{\"event\":\"start\",\"seed\":0,\"time\":0,\"params\":16,\"gpu\":\"$GPU\",\"protocol\":\"${g.rows[0].protocol}\",\"schedule\":{\"batch_tokens\":262144},\"world\":1,\"cold_updates\":11,\"budget_seconds\":3600}\n"
+    for (step,ph) in [(0u64,"bag"),(720u64,"tok"),(1980u64,"decay_meta"),(3060u64,"decay")] {
+        s.push("{\"event\":\"phase\",\"step\":$step,\"phase\":\"$ph\"}\n")
+    }
+    for r in g.rows {
+        s.push("{\"event\":\"crossing\",\"step\":${r.steps},\"target\":${r.target_s},\"elapsed\":${r.seconds},\"tokens_seen\":${r.tokens},\"previous\":${r.previous_s},\"save_s\":1,\"time\":${r.wall_s}}\n")
+    }
+    s.push("{\"event\":\"done\",\"step\":3600,\"time\":3604}\n")
+    s
+}
+fn fixture(root:str,g:Series) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let r:view Row=g.rows[0]
+    let dir="$root/runs/${r.run}"
+    make_path("$dir/source")?
+    fresh_text("$dir/source/recipe.env","ENGINE=${r.engine}\nRECIPE=${r.recipe}\n")?
+    fresh_text("$dir/log.jsonl",clock_rows(g))?
+    fresh_text("$dir/usd_h","0.5\t-\t-")?
+    fresh_text("$dir/train.seconds","3603")?
+    for row in g.rows {
+        let path="$root/${row.checkpoint}"
+        make_path(path)?
+        for part in checkpoint_files(row) { fresh_text("$path/$part","fixture")? }
+        fresh_text("$path/scores","${row.val_bpb}\t-0.01\t1.1\t2.2\t3.3\t4.4\n")?
+        fresh_text("$path/eval.seconds","20")?
+    }
+}
+fn equal_loss(i:u64,v:f64,p:u64) -> Series { fake(i,[v,v,v,v],p) }
+
+test "one winner per horizon, unrounded endpoint, no reference or incomplete promotion" {
+    let c=Cohort {protocol:OLD}
+    let b=Book {}
+    b.series.push(equal_loss(0,0.01,0))
+    b.series.push(equal_loss(1,1.0,0))
+    b.series.push(equal_loss(2,0.9,1))
+    b.series.push(equal_loss(3,0.8,2))
+    let early=fake(4,[0.6,0.88,0.86,0.9],1)
+    let w=eligible(b,early,c)?
+    assert w.retain && w.earned==[300u64]
+    b.series.push(early.clone())
+    let late=fake(5,[0.7,0.91,0.99,0.79999999999999],4)
+    assert eligible(b,late,c)?.earned==[3600u64]
+    b.series.push(move late)
+    assert selected(b).unwrap_or(Row {}).run==rid(5)
+    let d=decide(b,c)
+    assert d.best==[4u64,3u64,3u64,5u64]
+    assert d.reference==0 && d.leaders.len()==4
+    let tied=fake(6,[0.6,0.8,0.8,0.79999999999999],1)
+    tied.rows[0].core="1"
+    assert !eligible(b,tied,c)?.retain
+    let duplicate=equal_loss(6,0.1,4)
+    for i in 0..4u64 { duplicate.rows[i].recipe="example-4" }
+    assert eligible(b,duplicate,c)?.reason=="repeat"
+    let other=equal_loss(6,0.1,4)
+    other.rows[1].gsm8k_bpb=""
+    assert !valid(other,c)
+    other.rows[1].gsm8k_bpb="2"
+    other.rows[2].seconds="1700"
+    assert !valid(other,c)
+    assert !valid(early,Cohort {protocol:FRESH})
+    assert !valid(early,Cohort {protocol:OLD,gpu:"other"})
+    b.series.push(move other)
+    assert selected(b).unwrap_or(Row {}).run==rid(5)
+    assert !selected(Book {}).is_some()
+}
+test "graph scales to 100 revisions, keeps values, gaps and four fixed colors" {
+    for n in [1u64,5,20,100] {
+        let b=Book {}
+        b.series.push(equal_loss(0,0.01,0))
+        for i in 1..n+1u64 { b.series.push(equal_loss(i,1.1-0.001*i.to_f64(),i-1u64)) }
+        let drawing=graph(b)
+        assert std.text.split(drawing," data-value=").len()==1+24*n+4*minn(n+1,3)
+        assert std.text.contains(drawing,"data-revision=\"V$n\"")
+        assert std.text.contains(drawing,"Test &lt;&amp;&gt;")
+        assert std.text.contains(drawing,"stroke-dasharray=\"1 6\"")
+        assert !std.text.contains(drawing,"NaN")
+        if n==5 {
+            let d=decide(b,Cohort {protocol:OLD})
+            b.series[3].rows[0].val_bpb=""
+            let svg=""
+            plot(mut svg,b,d,Area{left:77.0,top:72.0,right:647.0,bot:299.0},0)
+            assert std.text.split(svg," data-value=").len()==20
+            assert std.text.split(svg,"data-horizon=\"300\"").len()==5
+        }
+    }
+}
+test "early record checkpoints survive supersession, real pruning and nonchampion parenting" {
+    provide {std.sys.Host} {
+        let tmp=std.r#test.TempDir.with_prefix("lab-keep")?
+        defer {std.r#test.TempDir.close_quiet(move tmp)}
+        let root=std.r#test.TempDir.path(tmp)
+        let c=Cohort {protocol:OLD}
+        let b=Book {}
+        for g in [equal_loss(1,1.2,0),equal_loss(2,1.1,1),equal_loss(3,1.0,2),fake(4,[0.7,1.3,1.4,1.5],1),equal_loss(5,0.6,4)] {
+            fixture(root,g)?
+            let p=apply_result(root,mut b,g,c)?
+            assert p.retain
+        }
+        install(root,b,"")?
+        assert prune(root,rid(4))?>0
+        let p="$root/runs/${rid(4)}"
+        assert has("$p/at-300/model") && has("$p/at-3600/model")
+        assert !has("$p/at-1800/model") && has("$p/at-1800/scores")
+        let winner="$root/runs/${rid(5)}"
+        std.sys.Fs.remove("$winner/at-3600/model")?
+        let chosen=selected(ledger(root)?).unwrap_or(Row {})
+        assert chosen.run==rid(5)
+        assert try { let _=available(root,chosen)?;false } catch { _=>true }
+        assert try { delete_run(root,rid(5),"wrong")?;false } catch { _=>true }
+        delete_run(root,rid(5),identity(winner))?
+        let after=ledger(root)?
+        assert selected(after).unwrap_or(Row {}).run==rid(3)
+        assert decide(after,c).best[0]==3
+        assert graph(after)==exact_text("$root/progress.svg")?
+        delete_run(root,rid(1),identity("$root/runs/${rid(1)}"))?
+        let rest=ledger(root)?
+        assert rest.series.len()==3 && rest.series[2].rows[0].parent==""
+        assert !std.text.contains(dump(rest),rid(1))
+    }
+}
+test "reject changed clock, exposure, incomplete scores and altered evidence" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("lab-trace")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let home=std.r#test.TempDir.path(td)
+        let g=equal_loss(1,0.6,0)
+        let log=clock_rows(g)
+        let c=Cohort {protocol:OLD}
+        fixture(home,g)?
+        let dir="$home/runs/${rid(1)}"
+        let tr=trace(dir,c)?
+        for (a,b) in [("updates\":11","updates\":12"),("900.125","899.0"),("629145600","629145601"),(OLD,FRESH)] {
+            assert try {let _=trace_of(std.text.replace(log,a,b),c)?;false} catch {_=>true}
+        }
+        assert unscored(dir,tr)?.is_empty()
+        std.sys.Fs.remove("$dir/at-900/scores")?
+        assert unscored(dir,tr)?==[900u64]
+        assert try { evidence(home,g,c)?;false } catch {_=>true}
+        fresh_text("$dir/at-900/scores","0.1\t1\t2\t3\t4\t5")?
+        assert try { evidence(home,g,c)?;false } catch {_=>true}
+    }
+}
+
+test "verified rows are visible without a second champion or mixed-protocol ranking" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("lab-queue")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let root=std.r#test.TempDir.path(td)
+        let b=Book {}
+        let original=equal_loss(1,1.2,0)
+        fixture(root,original)?
+        b.series.push(original.clone())
+        let fresh=equal_loss(2,0.4,0)
+        for i in 0..4u64 {
+            fresh.rows[i].recipe=original.rows[i].recipe.clone()
+            fresh.rows[i].revision="V1"
+            fresh.rows[i].protocol=FRESH
+            fresh.rows[i].status="verified"
+        }
+        let graph0=graph(b)
+        fixture(root,fresh)?
+        b.series.push(fresh.clone())
+        validate(b)?
+        assert graph(b)==graph0
+        assert selected(b).unwrap_or(Row {}).run==rid(1)
+        let view=project(root,b,FRESH,"",3600.0,"")?
+        assert view.verifying && view.runs.len()==1 && !view.champion.is_some()
+        assert view.runs[0].evals.len()==4 && view.runs[0].name==rid(2)
+        b.series[1].rows[3].status="revision"
+        assert try {validate(b)?;false} catch {_=>true}
+    }
+}
+test "source paths and pending flags cannot turn an invalid run into a champion" {
+    let sample=equal_loss(1,0.4,0)
+    let g=sample.clone()
+    g.rows[2].source="../wrong"
+    assert !valid(g,Cohort {protocol:OLD})
+    let group=sample.clone()
+    group.rows.truncate(3)
+    assert !valid(group,Cohort {protocol:OLD})
+    let b=Book {}
+    b.series.push(equal_loss(1,0.45,0))
+    remove_entry(mut b,rid(1))
+    assert !selected(b).is_some()
+}
+
+test "a complete cohort replaces verified rows once and cannot consume another cohort" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("lab-backfill")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let root=std.r#test.TempDir.path(td)
+        let b=Book {}
+        let fresh=Cohort {protocol:FRESH}
+        let original=Cohort {protocol:OLD}
+        let group:Vec<Series> = []
+        for i in 0..4u64 {
+            let prior=equal_loss(i,if i==0 {0.04}else{1.2-i.to_f64()/10.0},if i>0 {i-1u64}else{0u64})
+            fixture(root,prior)?
+            let _=apply_result(root,mut b,prior,original)?
+            let next=equal_loss(10u64+i,if i==0 {0.001}else{1.0-i.to_f64()/10.0},if i>1 {9u64+i}else{0u64})
+            for j in 0..4u64 {
+                let same:view Row=prior.rows[j]
+                next.rows[j].protocol=FRESH
+                next.rows[j].revision=same.revision.clone()
+                next.rows[j].recipe=same.recipe.clone()
+                next.rows[j].engine=same.engine.clone()
+                next.rows[j].status=same.status.clone()
+            }
+            fixture(root,next)?
+            group.push(move next)
+            std.time.sleep(std.time.millis(4))
+        }
+        install(root,b,"")?
+        let before=exact_text("$root/progress.svg")?
+        for g in group {record_replay(root,g,fresh)?}
+        let pending=ledger(root)?
+        assert selected(pending).unwrap_or(Row {}).run==rid(3)
+        assert exact_text("$root/progress.svg")?==before
+        assert try {admit(root,mut pending,group.slice(0,3),true,fresh)?;false} catch {_=>true}
+        assert exact_text("$root/progress.svg")?==before
+        let complete=ledger(root)?
+        group.swap(0,3)
+        admit(root,mut complete,group,true,fresh)?
+        install(root,complete,"")?
+        let published=ledger(root)?
+        let rank=decide(published,fresh)
+        assert published.series.len()==8 && rank.ordered.len()==3 && rank.reference!=NONE && !rank.queued
+        assert selected(published).unwrap_or(Row {}).run==rid(13)
+        assert available_model(root)?.unwrap_or(Row {}).run==rid(13)
+        let state=project(root,published,FRESH,"",3800.0,"")?
+        assert state.champion==.Some(rid(13)) && state.runs.len()==4 && state.runs[0].reference
+        assert graph(published)==exact_text("$root/progress.svg")?
+        assert decide(published,original).best[3]==3
+    }
+}
+test "file-less deletion, missing weights and links have different outcomes" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("lab-drop")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let root=std.r#test.TempDir.path(td)
+        let b=Book {}
+        let g=equal_loss(1,0.6,0)
+        fixture(root,g)?
+        let run="$root/runs/${rid(1)}"
+        b.series.push(move g)
+        install(root,b,"")?
+        std.sys.Fs.symlink("../escape","$run/unknown")?
+        assert try {delete_run(root,rid(1),identity(run))?;false} catch {_=>true}
+        std.sys.Fs.remove("$run/unknown")?
+        std.sys.Fs.rename(run,"$root/missing")?
+        assert try {let _=available_model(root)?;false} catch {_=>true}
+        let saved=ledger(root)?
+        assert project(root,saved,OLD,"",100.0,"")?.runs[0].evals.len()==4
+        delete_run(root,rid(1),saved.key)?
+        assert !selected(ledger(root)?).is_some()
+        assert !available_model(root)?.is_some()
+        assert has("$root/missing/at-3600/model")
+    }
+}
+test "a study can release only unearned intermediate weights" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("lab-study")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let root=std.r#test.TempDir.path(td)
+        let c=Cohort {protocol:OLD}
+        let b=Book {}
+        let original=equal_loss(1,1.0,0)
+        fixture(root,original)?
+        let _=apply_result(root,mut b,original,c)?
+        install(root,b,"")?
+        std.time.sleep(std.time.millis(5))
+        let better=fake(2,[0.8,1.2,1.1,1.1],1)
+        let other=equal_loss(3,1.1,1)
+        fixture(root,better)?
+        fixture(root,other)?
+        assert try {let _=release_study(root,better,c)?;false} catch {_=>true}
+        assert has("$root/runs/${rid(2)}/at-300/model")
+        assert release_study(root,other,c)?>0
+        assert !has("$root/runs/${rid(3)}/at-300/model")
+        assert has("$root/runs/${rid(3)}/at-300/scores") && has("$root/runs/${rid(3)}/at-3600/model")
+        assert selected(ledger(root)?).unwrap_or(Row {}).run==rid(1)
+    }
+}
+
+
+
+test "only exact run IDs reach filesystem operations" {
+    assert run_id("20261227T002433Z-3783e2")
+    for s in ["", "20261227T002433Z-3783E2", "20261227T002433Z-../abc", "../", "/etc/passwd", "20261227T002433Z-3783e2/"] {
+        assert !run_id(s)
+    }
+}
+
+test "TSV column and UTF-8 round trip" {
+    let row=Row { run:"20261227T002433Z-3783e2", status:"failed",description:"α β" }
+    let raw="${headed(true)}\n${encode(row,true)}\n"
+    let b=try { parse_table(raw)? } catch { _ => { assert false;return } }
+    assert b.legacy.len()==1
+    assert dump(b)==raw
+    assert !selected(b).is_some()
+}

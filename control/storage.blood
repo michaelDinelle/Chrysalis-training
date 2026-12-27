@@ -1,0 +1,153 @@
+namespace lab
+
+// Standard libzstd frames, identical to native/frames.h. Each frame
+// stores the byte planes of a 4 MiB block. No floating-point conversion.
+extern service HostAbi {
+    fn compress(mut dst:[u8],src:[u8],level:i32) -> u64 = "ZSTD_compress"
+    fn expand(mut dst:[u8],src:[u8]) -> u64 = "ZSTD_decompress"
+    fn frame(src:[u8]) -> u64 = "ZSTD_findFrameCompressedSize"
+    fn logical(src:[u8]) -> u64 = "ZSTD_getFrameContentSize"
+    fn tty(fd:i32) -> i32 = "isatty"
+}
+const BLOCK:u64=4194304u64
+const MAX_FRAME:u64=4325376u64
+fn plain_file(p:str) -> std.sys.Stat needs {std.sys.Fs} fails { Problem } {
+    let st=try { std.sys.Fs.stat(p)? } catch { _=>fail .Invalid { msg:"Unavailable artifact $p" } }
+    check(st.kind==.File && st.len>0 && (std.sys.Fs.resolve(p) ?? "")==p,"Expected nonempty regular file $p")?
+    st
+}
+fn directory(p:str) needs {std.sys.Fs} fails {Problem} {
+    check(folder(p) && (std.sys.Fs.resolve(p) ?? "")==p,"Unsafe directory $p")?
+}
+fn plain_text(p:str) -> str needs {std.sys.Fs} fails {Problem} {
+    let _=plain_file(p)?
+    std.text.trim(exact_text(p)?)
+}
+fn packed(p:str) -> str {
+    if std.text.ends_with(p,"/lexical") || std.text.ends_with(p,"/sense") { "$p.p2.zst" } else { "$p.p4.zst" }
+}
+fn checkpoint_files(r:Row) -> Vec<str> {
+    if r.engine=="nanochat-d6" { ["model.pt"] }
+    else if r.protocol=="" || std.text.starts_with(r.engine,"historical-") { ["model.safetensors","meta.json"] }
+    else { ["model","lexical","sense"] }
+}
+fn weight(base:str) -> str needs {std.sys.Fs} fails {Problem} {
+    let path=if has(base) { base.clone() } else { packed(base) }
+    let _=plain_file(path)?
+    path
+}
+fn available(root:str,r:Row) -> str needs {std.sys.Fs} fails {Problem} {
+    let slot=if r.protocol=="" { "final" } else { "at-${r.target_s}" }
+    check(run_id(r.run) && r.checkpoint=="runs/${r.run}/$slot","Missing checkpoint for ${r.run}")?
+    let dir="$root/${r.checkpoint}"
+    for f in checkpoint_files(r) { let _=weight("$dir/$f")? }
+    dir
+}
+fn exactly(fd:std.os.Fd,at:u64,n:u64,mut dst:std.bytes.Bytes) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    dst.clear()
+    let got=std.sys.Fs.read_at(fd,at,n,mut dst)?
+    check(got==n && dst.len()==n,"Truncated input")?
+}
+fn transpose(src:[u8],mut dst:[u8],n:u64,undo:bool) {
+    let count=src.len()/n
+    for k in 0..n {
+        let start=k*count
+        if undo { for j in 0..count { dst[j*n+k]=src[start+j] } }
+        else { for j in 0..count { dst[start+j]=src[j*n+k] } }
+    }
+    for j in count*n..src.len() { dst[j]=src[j] }
+}
+fn planes(path:str) -> u64 { if std.text.ends_with(path,".p2.zst") { 2 } else { 4 } }
+fn link_file(src:str,dst:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.link_os(std.path.OsPath.from_str(src),std.path.OsPath.from_str(dst))?
+    let at=std.text.rfind(dst,"/") ?? 0u64
+    if at>0 { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dst[0..at]))? }
+}
+fn encode_file(src:str,to:str) needs {std.sys.Fs,HostAbi} fails {Problem,std.sys.IoError} {
+    let size=plain_file(src)?.len
+    let a=std.sys.Fs.open(src,.ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close(move a) ?? () }
+    let tmp="$to.partial"
+    let dest=std.sys.Fs.open(tmp,.CreateNew)?
+    defer { std.sys.Fs.close(move dest) ?? ();std.sys.Fs.remove(tmp) ?? () }
+    let n=planes(to)
+    let input=std.bytes.Bytes.with_capacity(BLOCK)
+    let tmpbuf=std.bytes.Bytes.with_capacity(BLOCK)
+    let out=std.bytes.Bytes.with_capacity(MAX_FRAME)
+    tmpbuf.resize(BLOCK,0);out.resize(MAX_FRAME,0)
+    let pos:u64=0
+    while pos<size {
+        let len=minn(BLOCK,size-pos)
+        exactly(a,pos,len,mut input)?
+        transpose(input.view_of(),mut tmpbuf.slice_mut(0,len),n,false)
+        let wrote=HostAbi.compress(mut out.slice_mut(0,MAX_FRAME),tmpbuf.view_range(0,len),3)
+        check(wrote>0 && wrote<=MAX_FRAME,"Zstd compression failed")?
+        std.sys.Fs.write_all(dest,out.view_range(0,wrote))?
+        pos+=len
+    }
+    std.sys.Fs.sync(dest,.Stable)?
+    link_file(tmp,to)?
+}
+struct Info { header:std.bytes.Bytes,bytes:u64 }
+enum Decode { Inspect,Check,Restore }
+fn unpack(src:str,path:str,mode:Decode) -> Info needs {std.sys.Fs,HostAbi} fails {Problem,std.sys.IoError} {
+    let st=plain_file(src)?
+    let from=std.sys.Fs.open(src,.ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close(move from) ?? () }
+    let tmp="$path.partial"
+    let handle=if mode is .Check { std.sys.Fs.open(path,.ReadNonBlockNoFollow)? }
+        else if mode is .Restore { std.sys.Fs.open(tmp,.CreateNew)? }
+        else { std.sys.Fs.open(src,.ReadNonBlockNoFollow)? }
+    defer { std.sys.Fs.close(move handle) ?? ();if mode is .Restore { std.sys.Fs.remove(tmp) ?? () } }
+    let info=Info { header:std.bytes.Bytes.new(),bytes:0 }
+    let n=planes(src)
+    let data=std.bytes.Bytes.with_capacity(MAX_FRAME)
+    let block=std.bytes.Bytes.with_capacity(BLOCK)
+    let restored=std.bytes.Bytes.with_capacity(BLOCK)
+    let raw=std.bytes.Bytes.with_capacity(BLOCK)
+    block.resize(BLOCK,0);restored.resize(BLOCK,0)
+    let pos:u64=0
+    while pos<st.len {
+        exactly(from,pos,minn(MAX_FRAME,st.len-pos),mut data)?
+        let len=HostAbi.frame(data.view_of())
+        check(len>0 && len<=data.len(),"Invalid Zstd frame")?
+        let total=HostAbi.logical(data.view_range(0,len))
+        check(total>0 && total<=BLOCK && (total==BLOCK || pos+len==st.len),"Invalid logical frame length")?
+        if pos==0 || !(mode is .Inspect) {
+            let size=HostAbi.expand(mut block.slice_mut(0,BLOCK),data.view_range(0,len))
+            check(size==total,"Invalid compressed weights")?
+            transpose(block.view_range(0,size),mut restored.slice_mut(0,size),n,true)
+            if pos==0 { info.header.push_bytes(restored.view_range(0,minn(size,48))) }
+            if mode is .Check {
+                exactly(handle,info.bytes,size,mut raw)?
+                check(std.bytes.eq(raw.view_of(),restored.view_range(0,size)),"Weights differ after decompression")?
+            }
+            if mode is .Restore { std.sys.Fs.write_all(handle,restored.view_range(0,size))? }
+        }
+        info.bytes+=total;pos+=len
+    }
+    if mode is .Restore { std.sys.Fs.sync(handle,.Stable)?;link_file(tmp,path)? }
+    info
+}
+fn checkpoint_info(path:str) -> Info needs {std.sys.Fs,HostAbi} fails {Problem,std.sys.IoError} {
+    if !has(path) {
+        let info=unpack(packed(path),path,.Inspect)?
+        check(info.bytes>=40,"Invalid compressed header")?
+        return info
+    }
+    let bytes=plain_file(path)?.len
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let header=std.bytes.Bytes.new()
+    exactly(fd,0,40,mut header)?
+    Info { header:move header,bytes }
+}
+fn pack_verified(path:str) -> u64 needs {std.sys.Fs,HostAbi} fails {Problem,std.sys.IoError} {
+    let old=plain_file(path)?
+    let dest=packed(path)
+    if !has(dest) { encode_file(path,dest)? }
+    let result=unpack(dest,path,.Check)?
+    let st=plain_file(path)?
+    check(result.bytes==old.len && old.dev==st.dev && old.inode==st.inode && old.modified.ns==st.modified.ns,"Changed original file")?
+    plain_file(dest)?.len
+}

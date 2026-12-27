@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
+# Native listeners are loopback only. They never start a GPU job on boot.
 set -euo pipefail
-cd "$(dirname "$0")/dashboard"
-if [[ ! -x ./bun ]]; then
-  tmp=$(mktemp -d)
-  trap 'rm -rf -- "$tmp"' EXIT
-  curl -fsSL --retry 3 https://github.com/oven-sh/bun/releases/download/bun-v1.5.0/bun-linux-x64.zip -o "$tmp/bun.zip"
-  (
-    cd "$tmp"
-    echo 'a88270d43012c3dd0bf41f1977af753851c383b179c889ae1dba822c43533b8e  bun.zip' | sha256sum -c -
-    cmake -E tar xf bun.zip bun-linux-x64/bun
-  )
-  install -m 755 "$tmp/bun-linux-x64/bun" ./bun
-  rm -rf -- "$tmp"
-  trap - EXIT
-fi
-./bun install --frozen-lockfile --ignore-scripts
-(cd ../playground && ../dashboard/bun install --frozen-lockfile --ignore-scripts)
-mkdir -p ../runs ../logs
-exec ./bun run src/server.ts
+cd "$(dirname "$0")"
+[[ -x lab && -s .cache/app/board.wasm ]] || make app
+mkdir -p logs runs
+case ${1:-dashboard} in
+    dashboard)
+        exec ./lab dashboard --telemetry ;;
+    playground)
+        CH_PLAY_PORT=8687 ./lab playground &
+        api=$!
+        ./lab playground &
+        web=$!
+        trap 'kill "$api" "$web" 2>/dev/null || true; wait || true' EXIT
+        trap 'exit 0' TERM INT HUP
+        wait -n "$api" "$web" ;;
+    *) echo 'Usage: dashboard.sh [dashboard|playground]' >&2;exit 2 ;;
+esac

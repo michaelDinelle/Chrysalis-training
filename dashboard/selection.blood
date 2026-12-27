@@ -1,0 +1,149 @@
+namespace board
+
+const NONE: u64 = std.u64.MAX
+const REF: u32 = 0x98a5b9u32
+const SWATCH: [u32; 7] = [0xf6a65cu32,0x45cfb0u32,0xbd9affu32,0x67b4ffu32,0xe7d666u32,0xff7993u32,0x6dd3ebu32]
+
+struct Swatch { key: str, rgb: u32 }
+struct Selection {
+    live: u64 = NONE, hero: u64 = NONE, saved: Vec<u64> = [], measured: Vec<u64> = []
+    traces: Vec<u64> = [], colors: Vec<u32> = []
+}
+struct Options {
+    axis: str = "min", smooth: f64 = 0.6, log: bool = false, trace: str = ""
+    tab: str = "Overview", theme: str = "dark"
+    source: bool = false, cumulative: bool = false, selected_run: str = ""
+    online: bool = true
+}
+struct Clock {
+    live: bool = false, scoring: bool = false, elapsed: f64 = NULL, budget: f64 = 3600.0
+    limit: f64 = 3600.0, observed: f64 = NULL, now: f64 = 0.0
+    rate: f64 = NULL, cost: f64 = NULL, eval_begin: f64 = NULL, scored: u64 = 0
+}
+struct Reading {
+    time: str, remaining: str, pct: str, note: str, stale: bool
+    status: str, price: str, title: str
+}
+fn channel(x: f64) -> u32 { (155.0+88.0*std.f64.cos(6.283185307179586*x)).round().to_u32() }
+fn pick_color(used: Vec<u32>, rev: str) -> u32 {
+    let n = if rev.len()>1 && std.text.starts_with(rev,"V") { std.num.parse_u64(rev[1..rev.len()]) ?? 0u64 } else { 0u64 }
+    if n>0 && !used.contains(SWATCH[(n-1u64)%7u64]) { return SWATCH[(n-1u64)%7u64] }
+    for ink in SWATCH { if !used.contains(ink) { return ink } }
+    let j: f64 = 0.0
+    loop {
+        j += 0.618034
+        let rgb = (channel(j)<<16u32) | (channel(j+2.0/3.0)<<8u32) | channel(j+1.0/3.0)
+        if !used.contains(rgb) { return rgb }
+    }
+}
+fn select_runs(runs: std.json.DocNode, state: std.json.DocNode, opt: Options, mut palette: Vec<Swatch>) -> Selection {
+    let chosen = Selection {}
+    let used: Vec<u32> = [REF]
+    let keys: Vec<str> = []
+    let champ = field(state,"champion")
+    let trace = NONE
+    for i in 0..runs.len() {
+        let .Some(r) = runs.at(i) else { continue }
+        let key = field(r,"name")
+        if active(r) {
+            if chosen.live==NONE { chosen.live=i }
+        } else {
+            chosen.saved.push(i)
+            if opt.trace==key { trace=i }
+        }
+        if key == champ { chosen.hero=i }
+        let color: u32 = 0
+        if flag(r,"reference") { color=REF }
+        else {
+            for c in palette {
+                if c.key==key && !used.contains(c.rgb) { color=c.rgb; break }
+            }
+        }
+        if color>0 { used.push(color) } else { keys.push(key) }
+        chosen.colors.push(color)
+    }
+    keys.sort()
+    for name in keys {
+        for i in 0..runs.len() {
+            let .Some(r) = runs.at(i) else { continue }
+            if field(r,"name")!=name { continue }
+            let rgb=pick_color(used,field(r,"revision"))
+            chosen.colors[i]=rgb; used.push(rgb)
+            palette.push(Swatch { key:name.clone(),rgb })
+        }
+    }
+    chosen.measured=chosen.saved.clone()
+    if runs.at(chosen.live) is .Some(live) {
+        if count(live,"evals")>0 && field(live,"protocol")==field(state,"protocol") {
+            chosen.measured.push(chosen.live)
+        }
+    }
+    if chosen.live!=NONE { chosen.hero=chosen.live }
+    else if chosen.hero==NONE && flag(state,"verifying") && runs.len()>0 { chosen.hero=runs.len()-1 }
+    if trace==NONE && opt.trace!="all" { trace=chosen.live }
+    if trace!=NONE { chosen.traces.push(trace) } else { chosen.traces=chosen.saved.clone() }
+    chosen
+}
+fn option(value: str,title: str,yes: bool) -> str {
+    let mark = if yes { " selected" } else { "" }
+    "<option value='${esc(value)}'$mark>${esc(title)}</option>"
+}
+fn button(action: str,title: str,yes: bool) -> str {
+    "<button data-action='${esc(action)}' aria-pressed='$yes'>${esc(title)}</button>"
+}
+fn saved_at(r: std.json.DocNode, h: u64) -> bool {
+    let .Some(list) = r.get("saved") else { return false }
+    let it=list.elems()
+    while it.next(list) is .Some(a) { if (a.as_u64() ?? 0u64)==h { return true } }
+    false
+}
+struct Endpoint { score:f64,step:f64,elapsed:f64 }
+fn at(r: std.json.DocNode, h: u64) -> Option<Endpoint> {
+    let .Some(list) = r.get("evals") else { return .None }
+    let it=list.elems()
+    while it.next(list) is .Some(e) { if num(e,"horizon")==h.to_f64() { return .Some(Endpoint { score:metric(e,PRIMARY),step:num(e,"step"),elapsed:num(e,"seconds") }) } }
+    .None
+}
+fn score_at(r: std.json.DocNode,h: u64) -> f64 {
+    if at(r,h) is .Some(e) { e.score } else { NULL }
+}
+fn change(r: std.json.DocNode) -> f64 { score_at(r,1800)-score_at(r,900) }
+fn hourly(rate: f64) -> str { if ok(rate) && rate>0.0 { "US$$${fixed(rate,4)}/h" } else { "" } }
+fn money(x: f64) -> str { if ok(x) { "$$${fixed(x,3)}" } else { "—" } }
+fn clock(r: std.json.DocNode,now: f64) -> Clock {
+    let c = Clock {
+        live: active(r), elapsed:num(r,"elapsed"), observed:num(r,"observed"), now
+        budget: num(r,"budget"), rate:num(r,"rate"), cost:num(r,"cost")
+    }
+    if !ok(c.budget) || c.budget<=0.0 { c.budget=3600.0 }
+    c.limit=c.budget
+    for h in BUDGETS {
+        if !saved_at(r,h) && h.to_f64()>=c.elapsed { c.limit=low(c.limit,h.to_f64());break }
+    }
+    if r.get("evaluating") is .Some(e) {
+        if e.is_object() { c.scoring=true; c.scored=num(e,"scored").to_u64(); c.eval_begin=num(e,"started") }
+    }
+    c
+}
+fn reading(c: Clock,delta: f64,online: bool) -> Reading {
+    let dt: f64 = if online && c.live { high(delta,0.0) } else { 0.0 }
+    let age=if ok(c.observed) { high(c.now+dt-c.observed,0.0) } else { 0.0 }
+    let running=c.live && !c.scoring && ok(c.observed) && ok(c.elapsed) && c.elapsed>0.0
+    let stale=running && (age>15.0 || !online)
+    let estimated=running && !stale
+    let secs=if estimated { low(c.elapsed+age,c.limit) } else { c.elapsed }
+    let phase=if c.scoring { "Post-training wall clock" } else if estimated { "Estimated clock" } else { "Confirmed clock" }
+    let detail=if c.scoring { "weights fixed" } else { "sample ${age.to_u64()}s ago" }
+    let status=if !c.scoring { "The full suite runs after training." }
+        else if c.scored==4 { "Verifying measurements" }
+        else { "${c.scored} / 4 scored · ${stamp(c.now+dt-c.eval_begin)} elapsed" }
+    let price=c.cost+(if ok(c.rate) { dt*c.rate/3600.0 } else { 0.0 })
+    Reading {
+        time:stamp(secs),title:"Confirmed training time ${stamp(c.elapsed)} · sample age ${age.to_u64()}s"
+        remaining: if stale { "Awaiting sample" } else if c.scoring { "Training complete" }
+            else if !estimated { "" } else if secs>=c.budget { "Confirming finish" } else { "~${stamp(c.budget-secs.floor())} left" }
+        pct:if ok(secs) { "${clip(100.0*secs/c.budget,0.0,100.0)}%" } else { "0%" }
+        note:"$phase · $detail", stale, status
+        price:if ok(price) { "Est. ${money(price)} USD" } else { "Cost unavailable" }
+    }
+}

@@ -1,0 +1,173 @@
+namespace lab
+
+// This service is provided only by the short-lived inference worker.
+// Neither HTTP listener links the CUDA trainer or creates a device context.
+pub service Weights {
+    fn open() -> i32
+    fn restore(mut state:[u64]) -> i32
+    fn logits(ids:[i32],mut raw:[f32]) -> i32
+    fn close() -> i32
+}
+
+fn alternatives(t:Lexicon,raw:[f32],limit:u64) -> std.json.Value {
+    let top:Vec<u64> = []
+    if limit>0 {
+        for i in 0..raw.len() {
+            if top.len()==limit && raw[top[limit-1u64]]>=raw[i] {continue}
+            let j=top.len()
+            while j>0 && raw[top[j-1u64]]<raw[i] {j-=1}
+            top.insert(j,i) ?? ()
+            if top.len()>limit {top.truncate(limit)}
+        }
+    }
+    let values=std.json.object()
+    for i in top {
+        let token=std.text.from_utf8_lossy(token_bytes(t,i.to_u16()))
+        values.push(token,number(maxf(std.f64.ln(1e-30),raw[i].to_f64())))
+    }
+    values.finish()
+}
+fn leading_complete(bytes:[u8]) -> u64 {
+    let n=bytes.len()
+    if n==0 {return 0}
+    let begin=n-1u64
+    while begin>0 && bytes[begin]>=128 && bytes[begin]<192 && n-begin<4 {begin-=1}
+    let b=bytes[begin]
+    let need=if b>=240 && b<=244 {4u64}else if b>=224 && b<240 {3u64}else if b>=194 && b<224 {2u64}else{1u64}
+    if n-begin<need {begin}else{n}
+}
+struct Output {pending:std.bytes.Bytes=std.bytes.Bytes.new(), started:bool=false, reason:str=""}
+fn emit_part(mut output:Output,bytes:[u8],stops:Vec<str>) -> str {
+    output.pending.push_bytes(bytes)
+    let slice=output.pending.view_of()
+    let end=if output.reason=="" {leading_complete(slice)}else{slice.len()}
+    let piece=std.text.from_utf8_lossy(slice[0..end])
+    if !output.started && piece.len()>0 {
+        output.started=true
+        piece=std.text.strip_prefix(piece,"﻿") ?? piece.clone()
+    }
+    let cut=piece.len()
+    for stop in stops {
+        let at=std.text.find(piece,stop) ?? NONE
+        if at!=NONE {output.reason="stop";cut=minn(cut,at)}
+    }
+    if output.reason=="" {
+        for stop in stops {
+            if stop=="" {continue}
+            let k=minn(stop.len()-1u64,piece.len())
+            while k>0 {
+                if stop.is_char_boundary(k) && std.text.ends_with(piece,stop[0..k]) {cut=minn(cut,piece.len()-k);break}
+                k-=1
+            }
+        }
+    }
+    let next=std.bytes.Bytes.new()
+    if output.reason=="" {
+        next.push_bytes(piece[cut..piece.len()])
+        next.push_bytes(slice[end..slice.len()])
+    }
+    output.pending=move next
+    piece[0..cut].clone()
+}
+@derive(std.Json)
+struct LogProbs {
+    tokens:Vec<str> = []
+    token_logprobs:Vec<f64> = []
+    top_logprobs:Vec<std.json.Value> = []
+}
+@derive(std.Json)
+struct Completion { index:u64=0,text:str,finish_reason:Option<str>,logprobs:Option<LogProbs> }
+@derive(std.Json)
+struct Counts {prompt_tokens:u64,completion_tokens:u64,total_tokens:u64}
+@derive(std.Json)
+struct Timing {first_token_ms:u64,prompt_tokens_per_s:f64,tokens_per_s:f64}
+fn reply(job:Job,id:str,items:Vec<Completion>,stats:str) needs {std.sys.Stdio} fails {std.sys.IoError} {
+    let s="{\"id\":${json(id)},\"object\":\"text_completion\",\"created\":${job.start/1000},\"model\":${json(job.model)},\"choices\":${json(items)}$stats}"
+    if job.stream {std.sys.Stdio.write_out("data: $s\n\n")?} else {log_line(s)?}
+}
+fn completion(text:str,reason:str,move logprobs:LogProbs,want:bool) -> Completion {
+    Completion { text:text.clone(),finish_reason:if reason=="" {.None}else{.Some(reason.clone())},
+        logprobs:if want {.Some(move logprobs)}else{.None}}
+}
+fn generate(job:Job,t:Lexicon) needs {Weights,std.sys.Stdio,std.sys.Clock,std.sys.Random} fails {Problem,std.sys.IoError} {
+    let nonce=std.sys.Random.bytes(8) ?? fail .Invalid {msg:"Unable to create response ID"}
+    let id="cmpl-${std.enc.hex_str(nonce.view_of())}"
+    let watch=std.time.Timer.start()
+    let prompt=encode_text(t,job.prompt)
+    let n=minn(prompt.len(),CONTEXT-1u64)
+    let max=minn(job.max,CONTEXT-n)
+    let ids:Vec<i32> = Vec.with_capacity(CONTEXT)
+    for i in prompt.len()-n..prompt.len() {ids.push(prompt[i].to_i32())}
+    let raw=Vec.filled(VOCAB,0.0f32)
+    let seed=(job.seed.to_u64() & 0xffffffffu64).to_u32()
+    let first:u64=0
+    let first_ms:u64=0
+    let output=Output {}
+    let logs=LogProbs {}
+    let text=""
+    for i in 0..max {
+        check(Weights.logits(ids.view_of(),mut raw.slice_mut(0,VOCAB))==0,"CUDA inference failed")?
+        let next=sample_token(job.s,t,raw.view_of(),ids.view_of(),n,mut seed)?
+        ids.push(next.to_i32())
+        if i==0 {
+            first=watch.elapsed_ns()
+            first_ms=(maxf(0.0,now()*1000.0-job.start.to_f64())).round().to_u64()
+        }
+        if next==0 {output.reason="stop"}
+        else if i+1u64==max {output.reason="length"}
+        else if job.s.stop_loops && looping(ids.view_of()[n..ids.len()]) {output.reason="loop"}
+        let bytes=token_bytes(t,next.to_u16())
+        let len=if next<16 {0u64}else{bytes.len()}
+        let part=emit_part(mut output,bytes[0..len],job.stop)
+        if job.want is .Some(limit) {
+            logs.tokens.push(part.clone())
+            logs.token_logprobs.push(maxf(std.f64.ln(1e-30),raw[next].to_f64()))
+            logs.top_logprobs.push(alternatives(t,raw.view_of(),limit))
+        }
+        if job.stream {
+            let item=completion(part,output.reason,move logs,job.want.is_some())
+            logs=LogProbs {}
+            reply(job,id,[move item],"")?
+        } else {text.push(part)}
+        if output.reason!="" {break}
+    }
+    let size=ids.len()-n
+    let usage=Counts {prompt_tokens:prompt.len(),completion_tokens:size,total_tokens:prompt.len()+size}
+    let ms=watch.elapsed_ns()-first
+    let timing=Timing {first_token_ms:first_ms,prompt_tokens_per_s:(n.to_f64()*1e9/maxf(1000.0,first.to_f64())).round(),
+        tokens_per_s:if size<2 {NAN}else{((size-1u64).to_f64()*1e10/maxf(1000.0,ms.to_f64())).round()/10.0}}
+    let stats=",\"usage\":${json(usage)},\"timing\":${json(timing)}"
+    if job.stream {
+        reply(job,id,[],stats)?
+        std.sys.Stdio.write_out("data: [DONE]\n\n")?
+    } else {
+        let item=completion(text,output.reason,move logs,job.want.is_some())
+        reply(job,id,[move item],stats)?
+    }
+}
+fn infer(job:Job) needs {Weights,std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.sys.Random} fails {Problem,std.sys.IoError} {
+    let t=lexicon(root_dir()?)?
+    check(Weights.open()==0,"Unable to load champion")?
+    defer {let _=Weights.close()}
+    let counters=[0u64;5]
+    check(Weights.restore(mut counters)==0 && counters[0]==job.steps && counters[2]==job.tokens,"Checkpoint and results.tsv disagree")?
+    generate(job,t)?
+}
+pub fn inference() -> u8 needs {Weights,std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.sys.Random} {
+    let stream=false
+    try {
+        let raw=read_input(4194304)?
+        let job=std.json.decode<Job>(raw) ?? fail Problem.Invalid {msg:"Invalid job"}
+        stream=job.stream
+        infer(job)?
+        0u8
+    } catch {
+        Problem.Invalid {msg}=>{
+            let body="{\"error\":{\"type\":\"server_error\",\"message\":${json(msg)}}}"
+            let s=if stream {"data: $body\n\n"}else{"$body\n"}
+            std.sys.Stdio.write_out(s) ?? ()
+            1u8
+        }
+        _=>1u8
+    }
+}

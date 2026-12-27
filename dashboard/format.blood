@@ -1,0 +1,105 @@
+namespace board
+
+// Missing measurements are never treated as zero. Only finite numbers reach
+// the plotting transform. Browser-specific date formatting stays with Intl.
+const NULL: f64 = std.f64.NAN
+const PRIMARY: str = "Validation bits per byte"
+const BUDGETS: [u64; 4] = [300u64,900u64,1800u64,3600u64]
+
+fn field(j: std.json.DocNode, k: str) -> str {
+    let .Some(v) = j.get(k) else { return "" }
+    v.as_str() ?? ""
+}
+fn num(j: std.json.DocNode, k: str) -> f64 {
+    let .Some(v) = j.get(k) else { return NULL }
+    v.as_f64() ?? NULL
+}
+fn count(j: std.json.DocNode, k: str) -> u64 {
+    let .Some(v) = j.get(k) else { return 0u64 }
+    v.len()
+}
+fn flag(j: std.json.DocNode, k: str) -> bool {
+    let .Some(v) = j.get(k) else { return false }
+    v.as_bool() ?? false
+}
+fn esc(s: str) -> str { html.escape_attr(s) }
+fn text(j: std.json.DocNode, k: str) -> str { esc(field(j,k)) }
+fn active(r: std.json.DocNode) -> bool {
+    let st = field(r,"status")
+    st == "running" || st == "scoring"
+}
+fn ok(x: f64) -> bool { x.is_finite() }
+fn clip(x: f64, lo: f64, hi: f64) -> f64 { std.num.clamp<f64>(x,lo,hi) }
+fn low(a: f64,b: f64) -> f64 { std.num.min<f64>(a,b) }
+fn high(a: f64,b: f64) -> f64 { std.num.max<f64>(a,b) }
+fn fixed(x: f64, n: u64) -> str {
+    if ok(x) { std.text.fmt_f64_fixed(x,n) } else { "—" }
+}
+fn fmt(x: f64, n: u64) -> str {
+    if !ok(x) { return "—" }
+    let a = x.abs()
+    if a >= 1e9 { "${fixed(x/1e9,2)}B" }
+    else if a >= 1e6 { "${fixed(x/1e6,1)}M" }
+    else if a >= 1e4 { "${fixed(x/1e3,1)}k" }
+    else { fixed(x,n) }
+}
+fn params(x: f64) -> str {
+    if !ok(x) || x <= 0.0 { "—" }
+    else if x >= 1e8 { fmt(x,2u64) }
+    else if x >= 1e6 { "${fixed(x/1e6,2)}M" }
+    else if x >= 1e3 { "${fixed(x/1e3,1)}k" } else { fixed(x,0u64) }
+}
+fn group(x: f64) -> str {
+    if !ok(x) { return "—" }
+    let plain = fixed(x.abs(),0)
+    let s: str = if x < 0.0 { "-" } else { "" }
+    for i in 0..plain.len() {
+        if i > 0 && (plain.len()-i)%3 == 0 { s.push(",") }
+        s.push(plain[i..i+1u64])
+    }
+    s
+}
+fn short(x: f64, places: u64) -> str {
+    if !ok(x) { return "—" }
+    if x == 0.0 { return "0" }
+    let a = x.abs()
+    let div: f64 = if a >= 1e9 { 1e9 } else if a >= 1e6 { 1e6 } else if a >= 1e4 { 1e3 } else { 1.0 }
+    let n = if a >= 1e9 { 2u64 } else if a >= 1e4 { 1u64 } else { clip(places.to_f64() - 1.0 - a.log10().floor(),0.0,14.0).to_u64() }
+    let s = fixed(x/div,n)
+    let end = s.len()
+    if n > 0 {
+        while end > 0 && std.text.byte(s,end-1u64) == '0' { end -= 1u64 }
+        if end > 0 && std.text.byte(s,end-1u64) == '.' { end -= 1u64 }
+    }
+    let unit = if div == 1e9 { "B" } else if div == 1e6 { "M" } else if div == 1e3 { "k" } else { "" }
+    "${s[0..end]}$unit"
+}
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+fn stamp(t: f64) -> str {
+    if !ok(t) { return "—" }
+    let n = high(0.0,t).to_u64()
+    "${n/60}:${two(n%60)}"
+}
+fn dur(t: f64) -> str {
+    if !ok(t) { return "—" }
+    let n = high(0.0,t).round().to_u64()
+    if n >= 86400 { "${n/86400}d ${n/3600%24}h" }
+    else if n >= 3600 { "${n/3600}h ${two(n/60%60)}m" }
+    else { "${n/60}m ${two(n%60)}s" }
+}
+fn dataset(k: str) -> str {
+    if k == "standalone" { "Original · 5 min" }
+    else if k == "fresh-60-v4" { "Fresh data · 1 h" }
+    else if k == "causal-60-v1" { "Previous data · 1 h" }
+    else if k == "" { "Preparing" } else { esc(k) }
+}
+
+@export("dash_copy")
+pub fn copy_reply(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<State>(handle) else { return 0u32 }
+    defer { std.hot.box_put<State>(handle, move s) }
+    let source: [u8] = s.model.reply
+    if out.len() < source.len() { return 0u32 }
+    for i in 0..source.len() { out[i] = source[i] }
+    source.len().to_u32()
+}

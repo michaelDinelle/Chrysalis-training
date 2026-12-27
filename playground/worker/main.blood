@@ -1,0 +1,17 @@
+namespace worker
+
+priv extern service CUDA {
+    fn init(mode:i32) -> i32 = "ch_init"
+    fn restore(mut state:[u64]) -> i32 = "ch_restore"
+    fn logits(@ptr ids:[i32],n:i32,@ptr mut scores:[f32]) -> i32 = "ch_logits"
+    fn close() -> i32 = "ch_close"
+}
+priv layer Device: lab.Weights needs { CUDA } {
+    fn open() -> i32 {CUDA.init(2)}
+    fn restore(mut state:[u64]) -> i32 {CUDA.restore(mut state)}
+    fn logits(ids:[i32],mut raw:[f32]) -> i32 {CUDA.logits(ids,ids.len().to_i32(),mut raw)}
+    fn close() -> i32 {CUDA.close()}
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host, CUDA, Device } { lab.inference() }
+}

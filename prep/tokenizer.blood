@@ -1,0 +1,244 @@
+namespace lab
+
+// One byte-level BPE and the original NumPy scaffold serve both preparation
+// and inference. The source IDs are not the model's 65,536 token IDs.
+struct Lexicon {
+    single:Vec<u64>,join:std.Map<u64,u64>,classes:Vec<u8>
+    off:Vec<u64>,flat:Vec<u16>,back:Vec<u64>,spell:Vec<Vec<u8>>
+}
+struct Scaffold { offsets:Vec<u64> = [],flat:Vec<u16> = [],back:Vec<u64> = [] }
+fn array_u16(b:[u8],p:u64) -> u64 { std.bytes.load_u16_le(b,p).to_u64() }
+fn array_u32(b:[u8],p:u64) -> u64 { std.bytes.load_u32_le(b,p).to_u64() }
+
+fn scaffold(b:[u8]) -> Scaffold fails {Problem} {
+    let i:u64=0
+    let out=Scaffold {}
+    while i+30u64<=b.len() && array_u32(b,i)==0x04034b50u64 {
+        let name_len=array_u16(b,i+26u64)
+        let extra=array_u16(b,i+28u64)
+        let at=i+30u64+name_len+extra
+        check(at+10u64<=b.len() && array_u16(b,i+8u64)==0,"Expected uncompressed NumPy archive")?
+        let file=std.bytes.to_str(b[i+30u64..i+30u64+name_len]) ?? ""
+        let n=array_u32(b,i+18u64)
+        if n==4294967295u64 {
+            check(extra>=12u64,"Invalid ZIP64 extra field")?
+            n=std.bytes.load_u64_le(b,i+34u64+name_len)
+        }
+        check(n<=b.len()-at && std.bytes.eq(b[at+1u64..at+6u64],"NUMPY") && b[at+6u64]==1,"Invalid NumPy metadata")?
+        let data=at+10u64+array_u16(b,at+8u64)
+        check(data<=at+n,"Missing array header")?
+        let header=std.bytes.to_str(b[at+10u64..data]) ?? ""
+        let count=integer(between(header,"'shape'","(",",")?)
+        let width=if std.text.contains(header,"'<i8'") { 8u64 } else if std.text.contains(header,"'<i4'") {4u64} else {0u64}
+        check(width>0 && count<10000000 && count*width==at+n-data,"Wrong scaffold shape")?
+        for j in 0..count {
+            let v=array_u32(b,data+j*width)
+            if file=="off.npy" {out.offsets.push(v)}
+            else if file=="flat.npy" {check(v<65536,"Out-of-vocabulary ID")?;out.flat.push(v.to_u16())}
+            else if file=="to_hf.npy" {out.back.push(v)}
+        }
+        i=at+n
+    }
+    check(out.back.len()==65536 && out.offsets.len()>65536 && out.offsets[out.offsets.len()-1u64]==out.flat.len(),"Incomplete scaffold")?
+    for j in 0..out.back.len() {
+        let h=out.back[j]
+        check(h+1u64<out.offsets.len() && out.offsets[h]<out.flat.len() && out.offsets[h+1u64]==out.offsets[h]+1u64 &&
+            out.flat[out.offsets[h]].to_u64()==j,"Tokenizer is not invertible")?
+    }
+    for j in 1..out.offsets.len() {check(out.offsets[j]>out.offsets[j-1],"Bad token expansion")?}
+    out
+}
+
+fn byte_alphabet() -> Vec<u8> {
+    let map=Vec.filled(512u64,0u8)
+    let next:u64=256
+    for b in 0..256u64 {
+        if b>=33 && b<=126 || b>=161 && b<=172 || b>=174 {map[b]=b.to_u8()}
+        else {map[next]=b.to_u8();next+=1}
+    }
+    map
+}
+fn unicode_classes() -> Vec<u8> {
+    let classes=Vec.filled(1114112u64,0u8)
+    for (name,id) in [("L",1u8),("N",2u8),("space",3u8)] {
+        let ranges=if id==3 {regex.ucd.space_ranges()}else{regex.ucd.general_ranges(name)}
+        for j in 0..ranges.len() {
+            let pair=ranges.get(j)
+            for k in pair.lo..pair.hi { classes[k]=id }
+        }
+    }
+    classes[10]=4u8;classes[13]=4u8
+    classes
+}
+fn merge_key(x:u64,y:u64) -> u64 { (x<<20u64)|y }
+
+fn lexicon(root:str) -> Lexicon needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let file=std.sys.Fs.read("$root/tokenizer/scaffold.npz")?
+    let map=scaffold(file.view_of())?
+    let tok=object(plain_text("$root/tokenizer/tokenizer.json")?)
+    check(!tok.is_empty(),"No tokenizer definition")?
+    let .Some(model)=tok.root().get("model") else {fail .Invalid {msg:"Missing BPE"}}
+    let .Some(vocab)=model.get("vocab") else {fail .Invalid {msg:"Missing vocabulary"}}
+    let .Some(merges)=model.get("merges") else {fail .Invalid {msg:"Missing merges"}}
+    check(field(model,"type")=="BPE" && vocab.len()+1u64==map.offsets.len() &&
+        vocab.len()==merges.len()+272u64 && vocab.len()<1048576,"Incompatible byte-level tokenizer")?
+    let single=Vec.filled(256u64,NONE)
+    let spelling=Vec.filled(vocab.len(),Vec.new<u8>())
+    let chars=byte_alphabet()
+    let lookup=std.Map.with_capacity<str,u64>(vocab.len())
+    let it=vocab.fields()
+    while it.next(vocab) is .Some(e) {
+        let token=e.key_str()
+        let id=e.value.as_u64() ?? NONE
+        check(id<vocab.len(),"Invalid vocabulary ID")?
+        let raw:Vec<u8> = []
+        let i:u64=0
+        while i<token.len() {
+            let d=std.text.decode_char_bounded(token,i,token.len())
+            let c=d.c.to_u64()
+            check(c<chars.len(),"Non-byte token")?
+            raw.push(chars[c])
+            i+=d.len
+        }
+        if raw.len()==1 { single[raw[0].to_u64()]=id }
+        spelling[id]=move raw
+        lookup.insert(move token,id)
+    }
+    check(!single.contains(NONE) && (lookup.get("<|bos|>") ?? NONE)==0,"Invalid byte alphabet")?
+    let ranks=std.Map.with_capacity<u64,u64>(merges.len())
+    let entries=merges.elems()
+    let index:u64=272
+    while entries.next(merges) is .Some(pair) {
+        let .Some(a)=pair.at(0) else {fail .Invalid {msg:"Missing left symbol"}}
+        let .Some(b)=pair.at(1) else {fail .Invalid {msg:"Missing right symbol"}}
+        let left=a.as_str() ?? "";let right=b.as_str() ?? ""
+        let x=lookup.get(left) ?? NONE;let y=lookup.get(right) ?? NONE
+        check(x<index && y<index && (lookup.get("$left$right") ?? NONE)==index,"Unexpected merge rank")?
+        ranks.insert(merge_key(x,y),index)
+        index+=1
+    }
+    Lexicon { single:move single,join:move ranks,classes:unicode_classes(),off:map.offsets,
+        flat:map.flat,back:map.back,spell:move spelling }
+}
+
+fn token_bytes(t:Lexicon,id:u16) -> [u8] from {t} { t.spell[t.back[id.to_u64()]].view_of() }
+fn decoded(t:Lexicon,ids:[u16],skip:bool) -> str {
+    let b=std.bytes.Bytes.new()
+    for id in ids { if !skip || id>=16 { b.push_bytes(token_bytes(t,id)) } }
+    b.into_str_lossy()
+}
+
+@derive(Copy)
+struct Symbol { id:u64,prev:u64,next:u64 }
+struct MergeState {
+    parts:Vec<Symbol> = []
+    ranks:std.BinaryHeap<std.Reverse<u64>> = std.BinaryHeap.new<std.Reverse<u64>>()
+}
+fn offer(t:Lexicon,mut w:MergeState,i:u64) {
+    if i==NONE {return}
+    let j=w.parts[i].next
+    if j==NONE {return}
+    let rank=t.join.get(merge_key(w.parts[i].id,w.parts[j].id)) ?? NONE
+    if rank!=NONE { w.ranks.push(std.Reverse.new((rank<<32u64)|i)) }
+}
+fn push_id(t:Lexicon,id:u64,mut out:Vec<u16>) {
+    for i in t.off[id]..t.off[id+1u64] { out.push(t.flat[i]) }
+}
+fn merge_word(t:Lexicon,mut w:MergeState,src:[u8],mut out:Vec<u16>) {
+    let n=src.len()
+    if n==0 { return }
+    if n==1 { push_id(t,t.single[src[0].to_u64()],mut out);return }
+    w.parts.clear()
+    for i in 0..n {
+        let id=t.single[src[i].to_u64()]
+        w.parts.push(Symbol {id,prev:if i==0 {NONE}else{i-1u64},next:if i+1u64==n {NONE}else{i+1u64}})
+        if i>0 { offer(t,mut w,i-1u64) }
+    }
+    while w.ranks.pop() is .Some(best) {
+        let i=best.value&0xffffffffu64
+        let rank=best.value>>32u64
+        let j=w.parts[i].next
+        if j==NONE || (t.join.get(merge_key(w.parts[i].id,w.parts[j].id)) ?? NONE)!=rank { continue }
+        let next=w.parts[j].next
+        let prev=w.parts[i].prev
+        w.parts[j].next=NONE
+        w.parts[i].next=next;w.parts[i].id=rank
+        if next!=NONE { w.parts[next].prev=i }
+        offer(t,mut w,prev)
+        offer(t,mut w,i)
+    }
+    let i:u64=0
+    while i!=NONE { push_id(t,w.parts[i].id,mut out);i=w.parts[i].next }
+}
+@derive(Copy)
+struct Rune { category:u8,next:u64 }
+fn rune(t:Lexicon,s:str,i:u64) -> Rune {
+    if i>=s.len() { return Rune {category:5,next:i} }
+    let b=std.text.byte(s,i)
+    if b<128 { return Rune {category:t.classes[b.to_u64()],next:i+1u64} }
+    let d=std.text.decode_char_bounded(s,i,s.len())
+    Rune {category:t.classes[d.c.to_u64()],next:i+d.len}
+}
+fn contraction(s:str,i:u64) -> u64 {
+    if i+1u64>=s.len() || std.text.byte(s,i)!=39 {return i}
+    let a=std.text.byte(s,i+1u64)|32u8
+    if a=='s' || a=='t' || a=='m' || a=='d' {return i+2u64}
+    if i+2u64<s.len() {
+        let b=std.text.byte(s,i+2u64)|32u8
+        if ((a=='r'||a=='v') && b=='e') || (a=='l' && b=='l') {return i+3u64}
+        if a==0xe5u8 && std.text.byte(s,i+1u64)==0xc5u8 && std.text.byte(s,i+2u64)==0xbfu8 {return i+3u64}
+    }
+    i
+}
+
+// Same ordered alternatives as the pinned Split rule. The numeric lookahead
+// groups Unicode numbers from the right. Count the run once, in linear time.
+fn encode_text(t:Lexicon,s:str) -> Vec<u16> {
+    let out:Vec<u16> = [0u16]
+    let word=MergeState {}
+    let a:u64=0
+    let bytes:[u8]=s
+    while a<s.len() {
+        let h=rune(t,s,a)
+        let stop=contraction(s,a)
+        if stop>a {
+            merge_word(t,mut word,bytes[a..stop],mut out);a=stop;continue
+        }
+        let b=h.next
+        if h.category==2 {
+            let digits:u64=1
+            while b<s.len() {
+                let z=rune(t,s,b)
+                if z.category!=2 { break }
+                digits+=1;b=z.next
+            }
+            let take=1u64+(digits-1u64)%3u64
+            while a<b {
+                let start=a
+                for _ in 0..take { a=rune(t,s,a).next }
+                merge_word(t,mut word,bytes[start..a],mut out)
+                take=3
+            }
+            continue
+        }
+        let following=rune(t,s,b)
+        if h.category==1 || (h.category!=4 && following.category==1) {
+            while b<s.len() {let z=rune(t,s,b);if z.category!=1 {break};b=z.next}
+        } else if h.category==0 || (std.text.byte(s,a)==32 && following.category==0) {
+            while b<s.len() {let z=rune(t,s,b);if z.category!=0 {break};b=z.next}
+        } else {
+            let nl=if h.category==4 { b } else { 0u64 }
+            let previous=a
+            while b<s.len() {
+                let z=rune(t,s,b)
+                if z.category<3 { break }
+                previous=b;b=z.next
+                if z.category==4 {nl=b}
+            }
+            if nl!=0 { b=nl } else if b<s.len() && previous>a { b=previous }
+        }
+        merge_word(t,mut word,bytes[a..b],mut out)
+        a=b
+    }
+    out
+}

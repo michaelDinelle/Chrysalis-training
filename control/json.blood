@@ -1,0 +1,93 @@
+namespace lab
+
+fn now() -> f64 needs { std.sys.Clock } { std.time.wall_ns().to_f64()/1e9 }
+fn maxf(x:f64,y:f64) -> f64 { std.num.max<f64>(x,y) }
+fn minf(x:f64,y:f64) -> f64 { std.num.min<f64>(x,y) }
+fn maxn(x:u64,y:u64) -> u64 { std.num.max<u64>(x,y) }
+fn minn(x:u64,y:u64) -> u64 { std.num.min<u64>(x,y) }
+fn fix(x:f64,n:u64) -> str { std.text.fmt_f64_fixed(x,n) }
+fn iff(val:f64,missing:f64) -> f64 { if finite(val) { val } else { missing } }
+fn comma(x:f64) -> str {
+    let t=fix(x,0)
+    let s=""
+    for i in 0..t.len() { if i>0 && (t.len()-i)%3u64==0 { s.push(",") };s.push(t[i..i+1u64]) }
+    s
+}
+fn field(j:std.json.DocNode,k:str) -> str {
+    if j.get(k) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+fn num(j:std.json.DocNode,k:str) -> f64 {
+    if j.get(k) is .Some(v) { v.as_f64() ?? NAN } else { NAN }
+}
+fn uint(j:std.json.DocNode,k:str) -> u64 {
+    if j.get(k) is .Some(v) { v.as_u64() ?? 0u64 } else { 0u64 }
+}
+fn flag(j:std.json.DocNode,k:str) -> bool {
+    if j.get(k) is .Some(v) { v.as_bool() ?? false } else { false }
+}
+fn node_text(s:str) -> std.json.Value { .Str { value:s.clone() } }
+fn number(x:f64) -> std.json.Value {
+    if !finite(x) { return .Null }
+    .Number { value:std.json.Number {text:"$x"} }
+}
+fn json<T:std.Json>(x:T) -> str { std.json.encode<T>(x) }
+fn object(s:str) -> std.json.Doc {
+    let doc=std.json.Doc.new()
+    try { doc.parse_into(s)? } catch { _=>doc.reset() }
+    doc
+}
+fn tail_from(n:u64,limit:u64) -> u64 { if n>limit { n-limit } else { 0 } }
+fn lines_at(s:str) -> str {
+    let end=std.text.rfind(s,"\n") ?? 0u64
+    let whole=std.text.trim(s[0..end])
+    if whole=="" { return "[]" }
+    let raw="[${std.text.replace(whole,"\n",",")}]"
+    raw
+}
+fn log_array(raw:str) -> str {
+    // Never consume torn writes. Ignore malformed log records; preserve valid
+    // records around them, including nonfinite trainer readings as null.
+    let raw_json=lines_at(raw)
+    let valid=try { let _=std.json.Doc.parse(raw_json)?;true } catch { _=>false }
+    if valid { return raw_json }
+    let segments=std.text.split(raw,"\n")
+    let clean:Vec<str> = []
+    for i in 0..segments.len()-1u64 {
+        let line=std.text.replace(std.text.replace(std.text.replace(segments[i],"-Infinity","null"),"Infinity","null"),"NaN","null")
+        let d=object(line)
+        if !d.is_empty() && d.root().is_object() { clean.push(move line) }
+    }
+    "[${std.text.join(clean,",")}]"
+}
+
+fn regular_len(path:str) -> u64 needs { std.sys.Fs } {
+    let st=try { std.sys.Fs.stat(path)? } catch { _ => return 0 }
+    if st.kind==.File { st.len } else { 0 }
+}
+fn folder(path:str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind==.Dir } catch { _ => false }
+}
+fn identity(path:str) -> str needs { std.sys.Fs } {
+    let st=try { std.sys.Fs.stat(path)? } catch { _ => return "" }
+    if st.kind!=.Dir { return "" }
+    "${st.dev}-${st.inode}-${st.changed.ns}"
+}
+fn snapshot_file(path:str) -> str needs { std.sys.Fs } {
+    let st=try { std.sys.Fs.stat(path)? } catch { _ => return "" }
+    "${st.inode}.${st.modified.ns}.${st.len}"
+}
+
+fn last_lines(path:str,limit:u64) -> str needs { std.sys.Fs } {
+    let f=try { std.sys.Fs.open(path,.ReadNonBlockNoFollow)? } catch { _=>return "" }
+    defer { std.sys.Fs.close(move f) ?? () }
+    let st=try { std.sys.Fs.stat_fd(f)? } catch { _=>return "" }
+    if st.kind!=.File || st.len==0 { return "" }
+    let start=tail_from(st.len,limit)
+    let buf=std.bytes.Bytes.new()
+    let n=std.sys.Fs.read_at(f,start,st.len-start,mut buf) ?? 0u64
+    if n==0 { return "" }
+    let s=buf.into_str_lossy()
+    if start==0 { return s }
+    let first=std.text.find(s,"\n") ?? s.len()-1u64
+    s[first+1u64..s.len()].clone()
+}

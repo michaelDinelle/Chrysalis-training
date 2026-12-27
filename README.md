@@ -30,11 +30,11 @@ make verify
 
 `make stream` retrieves revision-pinned upstream shards on the rental, filters and packs them in bounded batches, then verifies at least 20 billion eligible text targets across 20 sources. Allow room for the packed files and a protected copy. After an interruption the same command reuses completed sources. No setup command trains a model.
 
-The [stream builder](prep/stream.mjs) keeps the original 640 validation rows and checks their inputs and labels against the frozen scorer. It rejects exact held-out segments and contiguous 64-token validation matches, filters evaluation text, and checks packed text segments for exact duplicates across the corpus. Similar paraphrases can still occur. V4 streams from local read-only mappings with sequential lookahead. A source that runs out ends the trial with an error.
+The [stream builder](prep/stream.blood) keeps the original 640 validation rows and checks their inputs and labels against the frozen scorer. It rejects exact held-out segments and contiguous 64-token validation matches, filters evaluation text, and checks packed text segments for exact duplicates across the corpus. Similar paraphrases can still occur. V4 streams from local read-only mappings with sequential lookahead. A source that runs out ends the trial with an error.
 
 The historical cohort used `data/train` and allowed row reuse. Its recorded scores and weights stay intact. New trials use `data/v4` under `fresh-60-v4`. The chart and playground stay on the prior cohort until its full comparison set is remeasured and admitted together. Never compare scores across those protocols as a model improvement.
 
-The native engine uses a [Blood controller](main.blood) and [CUDA kernels](native). [The recipe](recipe.env) and [recipe identity](identity) identify this revision. [The shared runner](dashboard/src/trial.ts) takes an explicit engine name and a fresh UTC run ID of the form `YYYYMMDDTHHMMSSZ-xxxxxx`, where the suffix is six lowercase hexadecimal digits.
+The native engine uses a [Blood controller](main.blood) and [CUDA kernels](native). [The recipe](recipe.env) and [recipe identity](identity) identify this revision. [The shared runner](control/trial.blood) takes an explicit engine name and a fresh UTC run ID of the form `YYYYMMDDTHHMMSSZ-xxxxxx`, where the suffix is six lowercase hexadecimal digits.
 
 From the checkout root, run one authorized trial in an interactive terminal with `HOURLY_USD` set to the actual hourly rate. Pass the full path to the chosen, built revision as the last argument for native engines. The archival engines use the original source pinned in Git.
 
@@ -46,7 +46,13 @@ From the checkout root, run one authorized trial in an interactive terminal with
 | `v3` | The frozen sparse recurrent model in this checkout |
 | `adaptive` | The hierarchical research model when its source is selected |
 
-Use `dashboard/bun dashboard/src/trial.ts run ENGINE RUN_ID [NATIVE_SOURCE]` for one fresh hour. For an evaluation retry on the original rental, use `dashboard/bun dashboard/src/trial.ts eval RUN_ID`. The desktop only needs a private SSH connection. Start `bash dashboard.sh` on the rental for [the dashboard](http://127.0.0.1:8686/) and `dashboard/bun run playground/src/server.ts` for [the playground](http://127.0.0.1:8688/). The playground reports that the GPU is busy during training and evaluation.
+Use `./lab run ENGINE RUN_ID [NATIVE_SOURCE]` for one fresh hour. For an evaluation retry on the original rental, use `./lab eval RUN_ID`. The desktop only needs a private SSH connection. Start `bash dashboard.sh` on the rental for [the dashboard](http://127.0.0.1:8686/) and `bash dashboard.sh playground` for [the playground](http://127.0.0.1:8688/). The playground reports that the GPU is busy during training and evaluation.
+
+## Live interfaces
+
+`make app` builds the native Blood services and the WebAssembly client. [Blood’s browser host](https://github.com/anomalyco/blood/tree/f3fc22cb0beab5bef698feaf274a7d472deb61af/pkg/ui/web) draws the charts. Browser bindings handle input, accessibility, networking and graphics. Both services bind to loopback. The dashboard reads measured scores from the same [results reader](control/results.blood) as the graph and playground. The live clock is an estimate between trainer samples.
+
+`./lab audit` verifies retained files and measurements on the rental. `./lab graph` prints the current SVG. The playground loads weights only when someone requests a completion.
 
 ## Scaling
 

@@ -1,0 +1,74 @@
+namespace lab
+
+fn invoke(program:str,args:Vec<str>,dir:str) -> std.sys.Output needs {std.sys.Process} fails {std.sys.IoError} {
+    let command=std.sys.command(program)
+    command.args=args.clone();command.cwd=dir.clone()
+    std.sys.Process.run_status(command)?
+}
+fn command(program:str,args:Vec<str>,dir:str) -> str needs {std.sys.Process} fails {Problem,std.sys.IoError} {
+    let result=invoke(program,args,dir)?
+    check(result.status==std.sys.Exit.Code(0u8),"$program failed: ${result.stderr}")?
+    result.stdout
+}
+fn root_dir() -> str needs {std.sys.Fs} fails {std.sys.IoError} { std.sys.Fs.resolve(".")? }
+fn copy_path(src:str,dst:str) needs {std.sys.Process,std.sys.Fs} fails {Problem,std.sys.IoError} {
+    check(!has(dst),"Refusing to replace $dst")?
+    let k=std.text.rfind(dst,"/") ?? fail .Invalid {msg:"Expected a path"}
+    make_path(dst[0..k])?
+    let _=command("cp",["-a","-T","--",src.clone(),dst.clone()],"")?
+}
+fn equal_file(a:str,b:str) -> bool needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let x=std.sys.Fs.stat(a)?
+    let y=std.sys.Fs.stat(b)?
+    check(x.kind==.File && y.kind==.File && std.sys.Fs.resolve(a)?==a && std.sys.Fs.resolve(b)?==b,"Invalid input path")?
+    if x.len!=y.len { return false }
+    let result=invoke("cmp",["-s","--",a.clone(),b.clone()],"")?
+    if result.status==std.sys.Exit.Code(1u8) { return false }
+    check(result.status==std.sys.Exit.Code(0u8),"Cannot compare $a")?
+    true
+}
+fn listing(p:str) -> Vec<str> needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    directory(p)?
+    let ls=std.sys.Fs.list_lossless(p)?
+    check(ls.invalid.is_empty(),"Non-UTF-8 path")?
+    let names:Vec<str> = []
+    for item in ls.entries { names.push(item.name.clone()) }
+    names.sort()
+    names
+}
+fn same_tree(a:str,b:str) needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    if folder(a) {
+        let names=listing(a)?
+        check(!names.is_empty() && names==listing(b)?,"Directory changed: $a")?
+        for k in names { same_tree("$a/$k","$b/$k")? }
+    } else { check(equal_file(a,b)?,"Protected input changed at $a")? }
+}
+fn log_line(s:str) needs {std.sys.Stdio} fails {std.sys.IoError} { std.sys.Stdio.write_out("$s\n")? }
+
+fn wait_child(move child:std.sys.IoChild,lease:std.os.Fd) -> bool needs {std.sys.Process,std.sys.Fs} {
+    loop {
+        let alive=try {
+            std.sys.Fs.lock(lease,.SharedNonBlocking)?
+            std.sys.Fs.lock(lease,.Unlock)?
+            true
+        } catch { _=>false }
+        if !alive { child.abort(); return false }
+        let state=try { child.wait_within(500000000u64)? } catch { _=>{ child.abort();return false } }
+        if state is .Some(code) {
+            let exit=child.wait() ?? std.sys.Exit.Unknown
+            return exit==std.sys.Exit.Code(0u8) && code==std.sys.Exit.Code(0u8)
+        }
+    }
+}
+fn supervise(command:std.sys.Command,lease:std.os.Fd) -> f64 needs {std.sys.Clock,std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    std.sys.Fs.lock(lease,.SharedNonBlocking)?
+    std.sys.Fs.lock(lease,.Unlock)?
+    let start=std.time.Timer.start()
+    let child=std.sys.spawn_io(command,std.sys.SpawnOptions {
+        stdin:.Null,stdout:command.stdout.clone(),stderr:command.stderr.clone(),own_group:true,reset_sigpipe:true
+    })?
+    check(wait_child(move child,lease),"Engine failed or was cancelled. Run files preserved.")?
+    std.sys.Fs.lock(lease,.SharedNonBlocking)?
+    std.sys.Fs.lock(lease,.Unlock)?
+    start.elapsed_ns().to_f64()/1e9
+}

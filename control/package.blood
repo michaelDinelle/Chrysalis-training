@@ -1,0 +1,20 @@
+Package {
+    name: "lab"
+    entry: "lab.main"
+    caps: [.Stdio,.Fs,.Net,.Process,.Env,.Clock,.Random,.Scheduler]
+    deps: [
+        Dep { name: "http", caps: [.Clock,.Fs,.Net,.Process,.Random,.Scheduler] }
+        Dep { name: "html" }
+        Dep { name: "parquet" }
+        Dep { name: "regex" }
+        Dep { name: "packing", allow_ffi:true }
+    ]
+    ffi: Ffi {
+        symbols: ["ZSTD_compress", "ZSTD_decompress", "ZSTD_findFrameCompressedSize", "ZSTD_getFrameContentSize", "isatty"]
+        linux: Link { lib_dirs: ["lib"], libs: ["zstd"] }
+    }
+    batches: [
+        Batch { name: "lab", include: ["pkg/lab/*.blood"], exclude: ["pkg/lab/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test,.Leaf], include: ["pkg/lab/*_tests.blood"] }
+    ]
+}

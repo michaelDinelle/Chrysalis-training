@@ -1,0 +1,327 @@
+namespace lab
+
+// All surfaces use the same typed measurements and eligibility rules. Keep
+// original decimal strings when round-tripping the file. Rank full f64 BPB.
+const OLD: str="causal-60-v1"
+const FRESH: str="fresh-60-v4"
+const GPU: str="NVIDIA GeForce RTX 5090"
+const LEGACY: str="standalone"
+const H: [u64;4]=[300u64,900u64,1800u64,3600u64]
+const NONE: u64=std.u64.MAX
+const NAN: f64=std.f64.NAN
+const SCORE: [str;6]=["Validation bits per byte","CORE","MMLU bits per byte","GSM8K bits per byte","MATH bits per byte","HumanEval bits per byte"]
+const BASE: str="run\tparent\tstatus\tval_bpb\tcore\tmmlu_bpb\tgsm8k_bpb\tmath_bpb\thumaneval_bpb\tdiag_state\tsteps\ttokens\tseconds\twall_s\tdiag_s\tpositions_s\tflops\tusd_h\tcad\tdiag_cad\tgpu\tsource\tcheckpoint\tgeometry\tdescription"
+const HOUR: str="protocol\trevision\trecipe\ttarget_s\tprevious_s\tsave_s\trecord_at_entry\tengine"
+enum Problem { Invalid { msg:str } }
+fn check(good:bool,why:str) fails { Problem } {
+    if !good { fail .Invalid { msg:why.clone() } }
+}
+
+@derive(Eq)
+struct Row {
+    run:str="", parent:str="", status:str="", val_bpb:str="",
+    core:str="", mmlu_bpb:str="", gsm8k_bpb:str="", math_bpb:str="",
+    humaneval_bpb:str="", diag_state:str="", steps:str="", tokens:str="",
+    seconds:str="", wall_s:str="", diag_s:str="", positions_s:str="",
+    flops:str="", usd_h:str="", cad:str="", diag_cad:str="",
+    gpu:str="", source:str="", checkpoint:str="", geometry:str="",
+    description:str="", protocol:str="", revision:str="", recipe:str="",
+    target_s:str="", previous_s:str="", save_s:str="", record_at_entry:str="",
+    engine:str=""
+}
+struct Series { rows:Vec<Row> = [] }
+struct Book {
+    key:str=""
+    legacy:Vec<Row> = []
+    matched:bool=true
+    series:Vec<Series> = []
+}
+struct Cohort {
+    protocol:str
+    gpu:str=GPU
+}
+struct Decision {
+    ordered:Vec<u64> = []
+    leaders:Vec<u64> = []
+    best:[u64;4]=[NONE,NONE,NONE,NONE]
+    reference:u64=NONE
+    queued:bool=false
+}
+fn decimal(s:str) -> f64 { std.num.parse_f64(s) ?? NAN }
+fn integer(s:str) -> u64 { std.num.parse_u64(s) ?? 0u64 }
+fn finite(x:f64) -> bool { x.is_finite() }
+fn positive(s:str) -> bool { let x=decimal(s); finite(x) && x>0.0 }
+fn is_reference(r:Row) -> bool { r.status=="reference" || r.engine=="nanochat-d6" }
+fn compare(r:Row,c:Cohort) -> bool { r.protocol==c.protocol && r.gpu==c.gpu }
+fn measures(r:Row) -> [f64;6] {
+    [decimal(r.val_bpb),decimal(r.core),decimal(r.mmlu_bpb),decimal(r.gsm8k_bpb),decimal(r.math_bpb),decimal(r.humaneval_bpb)]
+}
+fn complete(r:Row) -> bool {
+    r.diag_state=="complete" && positive(r.val_bpb) && finite(decimal(r.core)) &&
+        positive(r.mmlu_bpb) && positive(r.gsm8k_bpb) && positive(r.math_bpb) && positive(r.humaneval_bpb)
+}
+fn headed(matched:bool) -> str { if matched { "$BASE\t$HOUR" } else { BASE.clone() } }
+fn row_from(line:str,matched:bool) -> Row fails { Problem } {
+    let v=std.text.split(line,"\t")
+    check(v.len()==(if matched { 33u64 } else { 25u64 }) && !std.text.contains(line,"\r"),"Malformed row")?
+    if !matched { for _ in 0..8u64 { v.push("") } }
+    Row {
+        run:v[0].clone(), parent:v[1].clone(), status:v[2].clone(), val_bpb:v[3].clone(),
+        core:v[4].clone(), mmlu_bpb:v[5].clone(), gsm8k_bpb:v[6].clone(), math_bpb:v[7].clone(),
+        humaneval_bpb:v[8].clone(), diag_state:v[9].clone(), steps:v[10].clone(), tokens:v[11].clone(),
+        seconds:v[12].clone(), wall_s:v[13].clone(), diag_s:v[14].clone(), positions_s:v[15].clone(),
+        flops:v[16].clone(), usd_h:v[17].clone(), cad:v[18].clone(), diag_cad:v[19].clone(),
+        gpu:v[20].clone(), source:v[21].clone(), checkpoint:v[22].clone(), geometry:v[23].clone(),
+        description:v[24].clone(), protocol:v[25].clone(), revision:v[26].clone(), recipe:v[27].clone(),
+        target_s:v[28].clone(), previous_s:v[29].clone(), save_s:v[30].clone(), record_at_entry:v[31].clone(),
+        engine:v[32].clone()
+    }
+}
+fn encode(r:Row,matched:bool) -> str {
+    let cols:Vec<str> = [
+        r.run.clone(), r.parent.clone(), r.status.clone(), r.val_bpb.clone(),
+        r.core.clone(), r.mmlu_bpb.clone(), r.gsm8k_bpb.clone(), r.math_bpb.clone(),
+        r.humaneval_bpb.clone(), r.diag_state.clone(), r.steps.clone(), r.tokens.clone(),
+        r.seconds.clone(), r.wall_s.clone(), r.diag_s.clone(), r.positions_s.clone(),
+        r.flops.clone(), r.usd_h.clone(), r.cad.clone(), r.diag_cad.clone(),
+        r.gpu.clone(), r.source.clone(), r.checkpoint.clone(), r.geometry.clone(),
+        r.description.clone(), r.protocol.clone(), r.revision.clone(), r.recipe.clone(),
+        r.target_s.clone(), r.previous_s.clone(), r.save_s.clone(), r.record_at_entry.clone(),
+        r.engine.clone()
+    ]
+    if matched { std.text.join(cols,"\t") } else { std.text.join(cols.slice(0,25),"\t") }
+}
+fn dump(book:Book) -> str {
+    let output=headed(book.matched)
+    output.push("\n")
+    for r in book.legacy { output.push(encode(r,book.matched));output.push("\n") }
+    for series in book.series { for r in series.rows { output.push(encode(r,true));output.push("\n") } }
+    output
+}
+fn timestamp(id:str) -> f64 {
+    if !run_id(id) { return NAN }
+    let iso="${id[0..4]}-${id[4..6]}-${id[6..11]}:${id[11..13]}:${id[13..16]}"
+    let t=try { std.time.parse_rfc3339(iso)? } catch { _ => return NAN }
+    t.ns.to_f64()/1e9
+}
+fn revision(label:str) -> u64 {
+    if label.len()<2 || !std.text.starts_with(label,"V") { return 0 }
+    let n=integer(label[1..label.len()])
+    if label=="V$n" { n } else { 0 }
+}
+fn valid(g:Series,c:Cohort) -> bool {
+    if g.rows.len()!=4 { return false }
+    let a:view Row=g.rows[0]
+    let pending=a.status=="verified"
+    let ref=a.status=="hour-reference" || (pending && a.engine=="nanochat-d6")
+    if !compare(a,c) || !finite(timestamp(a.run)) || std.text.trim(a.recipe)=="" || std.text.trim(a.engine)=="" { return false }
+    if a.parent!="" && (!run_id(a.parent) || a.parent==a.run) { return false }
+    if ref {
+        if a.revision!="nanochat" || a.parent!="" || a.engine!="nanochat-d6" { return false }
+    } else if (!pending && a.status!="revision") || revision(a.revision)==0 || a.engine=="nanochat-d6" { return false }
+    for i in 0..4u64 {
+        let r:view Row=g.rows[i]
+        let target=H[i]
+        if r.run!=a.run || r.recipe!=a.recipe || r.revision!=a.revision || !compare(r,c) || r.parent!=a.parent ||
+          r.engine!=a.engine || r.status!=a.status || r.source!=a.source || r.geometry!=a.geometry || integer(r.target_s)!=target ||
+          !complete(r) || !positive(r.diag_s) || !positive(r.save_s) || !positive(r.wall_s) || !positive(r.previous_s) ||
+          !positive(r.seconds) || decimal(r.wall_s)<decimal(r.seconds) || decimal(r.previous_s)>=target.to_f64() ||
+          decimal(r.seconds)<target.to_f64() { return false }
+        let steps=integer(r.steps)
+        let tokens=integer(r.tokens)
+        if steps<=11 || steps>9007199254740991 || tokens>9007199254740991 || tokens%262144!=0 ||
+           tokens/262144<steps || tokens/262144>8*steps { return false }
+        if i>0 {
+            let last:view Row=g.rows[i-1]
+            if decimal(last.seconds)>decimal(r.previous_s) || integer(last.steps)>=steps || integer(last.tokens)>=tokens { return false }
+        }
+        if r.record_at_entry!="" && (r.record_at_entry!="1" || ref || pending) { return false }
+        if pending && r.checkpoint=="" { return false }
+        if r.source!="runs/${a.run}/source" || (r.checkpoint!="" && r.checkpoint!="runs/${a.run}/at-$target") { return false }
+    }
+    true
+}
+
+fn cohort(book:Book) -> Cohort {
+    for g in book.series {
+        let r:view Row=g.rows[0]
+        if r.protocol==FRESH && r.gpu==GPU && r.status!="verified" { return Cohort { protocol:FRESH } }
+    }
+    Cohort { protocol:OLD }
+}
+fn beats(g:Series,book:Book,prior:Decision,i:u64) -> bool {
+    let leader=prior.best[i]
+    leader==NONE || decimal(g.rows[i].val_bpb)<decimal(book.series[leader].rows[i].val_bpb)
+}
+fn decide(book:Book,c:Cohort) -> Decision {
+    let out=Decision {}
+    let seen:Vec<str> = []
+    for k in 0..book.series.len() {
+        let g:view Series=book.series[k]
+        if !valid(g,c) { continue }
+        let r:view Row=g.rows[0]
+        if r.status=="verified" { out.queued=true }
+        if is_reference(r) { if out.reference==NONE { out.reference=k }; continue }
+        if seen.contains(r.recipe) { continue }
+        seen.push(r.recipe.clone())
+        out.ordered.push(k)
+        if r.status=="verified" { continue }
+        for i in 0..4u64 {
+            if beats(g,book,out,i) {
+                out.best[i]=k
+                if i==3 { out.leaders.push(k) }
+            }
+        }
+    }
+    out
+}
+fn legacy_winner(book:Book) -> u64 {
+    let winner=NONE
+    for i in 0..book.legacy.len() { if book.legacy[i].status=="keep" { winner=i } }
+    winner
+}
+fn selected(book:Book) -> Option<Row> {
+    if !book.matched {
+        let k=legacy_winner(book)
+        if k!=NONE { return .Some(book.legacy[k].clone()) }
+    } else {
+        let d=decide(book,cohort(book))
+        if d.best[3]!=NONE { return .Some(book.series[d.best[3]].rows[3].clone()) }
+    }
+    .None
+}
+
+fn history_row(book:Book,r:Row) fails { Problem } {
+    let key=r.run.clone()
+    if r.status=="reference" {
+        check(book.legacy.len()==0 && key=="nanochat-d6" && r.parent=="" && r.checkpoint=="" && r.gpu!="" &&
+            complete(r) && integer(r.steps)>0 && integer(r.tokens)>0 && positive(r.seconds) && positive(r.diag_s),"Invalid reference")?
+        return
+    }
+    check(finite(timestamp(key)),"Invalid historical ID")?
+    check(r.source=="" || r.source=="runs/$key/chrysalis" || r.source=="runs/$key/native","Invalid historical source")?
+    check(r.checkpoint=="" || r.checkpoint=="runs/$key/final","Invalid checkpoint path")?
+    let leader=legacy_winner(book)
+    check(r.parent=="" || (leader!=NONE && book.legacy[leader].run==r.parent),"Invalid historical parent")?
+    if r.status=="failed" {
+        check(r.val_bpb=="" && r.checkpoint=="" && r.core=="" && r.mmlu_bpb=="" && r.gsm8k_bpb=="" && r.math_bpb=="" && r.humaneval_bpb=="","Failed run has scores")?
+        return
+    }
+    check(positive(r.val_bpb) && (r.diag_state=="pending" || r.diag_state=="incomplete" || complete(r)),"Invalid evaluation")?
+    if r.status=="keep" {
+        check(r.checkpoint!="" && (leader==NONE || decimal(r.val_bpb)<decimal(book.legacy[leader].val_bpb)),"Invalid legacy champion")?
+    } else {
+        check(r.status=="discard" && (r.parent=="" || decimal(r.val_bpb)>=decimal(book.legacy[leader].val_bpb)),"Invalid legacy discard")?
+    }
+}
+fn index_of(book:Book,id:str) -> u64 {
+    for j in 0..book.series.len() { if book.series[j].rows[0].run==id { return j } }
+    NONE
+}
+fn original_index(book:Book,id:str) -> u64 {
+    for i in 0..book.legacy.len() { if book.legacy[i].run==id { return i } }
+    NONE
+}
+fn validate(book:Book) fails { Problem } {
+    let admitted=false; let waiting=false
+    for k in 0..book.series.len() {
+        let g:view Series=book.series[k]
+        check(g.rows.len()==4,"Incomplete trajectory")?
+        let first:view Row=g.rows[0]
+        let c=Cohort {protocol:first.protocol.clone(),gpu:first.gpu.clone()}
+        let id=first.run.clone()
+        check(original_index(book,id)==NONE && valid(g,c),"Invalid trajectory $id")?
+        check(first.protocol!="" && first.gpu!="","Missing hardware or protocol")?
+        if first.status=="verified" {
+            check(c.protocol==FRESH && c.gpu==GPU,"Wrong verification cohort")?
+            waiting=true
+        } else if c.protocol==FRESH && c.gpu==GPU { admitted=true }
+        let parent=first.parent==""
+        for j in 0..k {
+            let prior:view Row=book.series[j].rows[0]
+            check(prior.run!=id,"Duplicate run")?
+            if !compare(prior,c) { continue }
+            if first.parent==prior.run && !is_reference(prior) { parent=true }
+            check(prior.recipe!=first.recipe && prior.revision!=first.revision,"Duplicate revision or recipe")?
+        }
+        check(parent,"Missing or incompatible parent")?
+        for r in g.rows {
+            if r.target_s=="3600" || r.record_at_entry=="1" { check(r.checkpoint!="","Missing checkpoint locator")? }
+        }
+    }
+    check(!(waiting && admitted),"Cannot mix verified and admitted results")?
+}
+fn parse_table(raw:str) -> Book fails { Problem } {
+    let lines=std.text.split(std.text.replace(raw,"\r\n","\n"),"\n")
+    check(lines.len()>0,"Missing header")?
+    let book=Book { matched:lines[0]==headed(true) }
+    check(book.matched || lines[0]==BASE,"Invalid results header")?
+    for i in 1..lines.len() {
+        if lines[i]=="" && (i+1u64==lines.len() || !book.matched) { continue }
+        let r=row_from(lines[i],book.matched)?
+        if r.protocol=="" {
+            check(r.revision=="" && r.recipe=="" && r.target_s=="" && r.previous_s=="" && r.save_s=="" &&
+                r.record_at_entry=="" && r.engine=="" && original_index(book,r.run)==NONE,"Invalid historical row")?
+            history_row(book,r)?
+            book.legacy.push(move r)
+        } else {
+            let pos=index_of(book,r.run)
+            if pos==NONE { book.series.push(Series { rows:[move r] }) }
+            else { book.series[pos].rows.push(move r) }
+        }
+    }
+    validate(book)?
+    book
+}
+fn exact_text(path:str) -> str needs { std.sys.Fs } fails { Problem } {
+    let f=try { std.sys.Fs.open(path,.ReadNonBlockNoFollow)? } catch { _ => fail .Invalid { msg:"Cannot open $path" } }
+    defer { std.sys.Fs.close(move f) ?? () }
+    let st=try { std.sys.Fs.stat_fd(f)? } catch { _ => fail .Invalid { msg:"Cannot inspect $path" } }
+    check(st.kind==.File && st.len<=268435456,"Expected a regular text file at $path")?
+    let bytes=std.bytes.Bytes.with_capacity(st.len)
+    let n=std.sys.Fs.read_at(f,0,st.len,mut bytes) ?? 0u64
+    check(n==st.len,"Short read at $path")?
+    try { bytes.into_str()? } catch { _ => fail .Invalid { msg:"Invalid text in $path" } }
+}
+fn has(path:str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+fn optional_text(path:str) -> str needs { std.sys.Fs } { exact_text(path) ?? "" }
+fn ledger(root:str) -> Book needs { std.sys.Fs } fails { Problem } {
+    let p="$root/results.tsv"
+    let first=try { std.sys.Fs.stat(p)? } catch {
+        std.sys.IoError { kind:.NotFound,.. } => return Book { matched:false }
+        _ => fail .Invalid { msg:"Cannot inspect results.tsv" }
+    }
+    let data=exact_text(p)?
+    let st=try { std.sys.Fs.stat(p)? } catch { _ => fail .Invalid { msg:"Results moved" } }
+    check(first.inode==st.inode && st.dev==first.dev && first.len==st.len && st.modified.ns==first.modified.ns && st.kind==.File,"Results changed during read")?
+    let book=parse_table(data)?
+    book.key="record-${st.inode}"
+    book
+}
+fn live_id(root:str) -> str needs { std.sys.Fs } {
+    let p="$root/logs/trial.lock"
+    let f=try { std.sys.Fs.open(p,.ReadNonBlockNoFollow)? } catch { _ => return "" }
+    defer { std.sys.Fs.close(move f) ?? () }
+    let free=try {
+        std.sys.Fs.lock(f,.RangeTestExclusive { start:0,len:0 })?
+        std.sys.Fs.lock(f,.SharedNonBlocking)?
+        true
+    } catch { _ => false }
+    if free { return "" }
+    let id=std.text.trim(optional_text(p))
+    if run_id(id) { id } else { "" }
+}
+
+
+
+fn run_id(key:str) -> bool {
+    if key.len()!=23 { return false }
+    for i in 0..23u64 {
+        let c=std.text.byte(key,i)
+        if i==8 { if c!='T' { return false } }
+        else if i==15 { if c!='Z' { return false } }
+        else if i==16 { if c!='-' { return false } }
+        else if (c<'0' || c>'9') && !(i>16 && c>='a' && c<='f') { return false }
+    }
+    true
+}
