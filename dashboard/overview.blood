@@ -47,7 +47,7 @@ fn graph(mut page: Page,runs: std.json.DocNode,sel: Selection,opt: Options,key: 
     for i in sel.traces {
         let .Some(r)=runs.at(i) else { continue }
         if key=="lr" && (flag(r,"reference")!=(title=="LR multiplier")) { continue }
-        trace(mut p,r,sel.colors[i],key,if loss { opt.smooth } else { 0.0 },sel.traces.len()==1)
+        trace(mut p,r,sel.colors[i],key,if loss { opt.smooth } else { 0.0 })
         if active(r) { live=true }
     }
     if loss {

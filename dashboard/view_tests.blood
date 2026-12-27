@@ -236,3 +236,32 @@ test "smoothing has a raw layer, never modifies source values and never creates 
     training_line(mut p,move data,0.0)
     assert p.lines.len()==1 && !p.lines[0].faint && p.lines[0].data[1].y==5.0
 }
+
+test "every displayed run gets its own phase rail on loss and validation" {
+    let a=std.json.Doc.parse(r#"{"label":"V1","revision":"V1","name":"a","schedule":{"bag":8},"step":40,"tokens":400,"elapsed":60,"transitions":[{"step":0,"tokens":0,"elapsed":0,"phase":"bag","label":"Bags of 8","short":"Bags"},{"step":12,"tokens":155,"elapsed":12,"phase":"tok","short":"Token","label":"Next token"}],"train":[{"step":1,"elapsed":2,"tokens":100,"loss":3.0},{"step":40,"elapsed":60,"tokens":400,"loss":1.0}],"evals":[{"step":40,"horizon":60,"elapsed":60,"tokens":400,"bench":{"Validation bits per byte":0.8}}]}"#)?
+    let b=std.json.Doc.parse(r#"{"label":"V3","revision":"V3","name":"b","schedule":{"bag":1},"step":40,"tokens":400,"elapsed":60,"transitions":[{"step":0,"tokens":0,"elapsed":0,"phase":"tok","short":"Token","label":"Next token"},{"step":16,"tokens":160,"elapsed":24,"short":"Loop ×2","label":"Two passes"}],"train":[{"step":1,"elapsed":2,"tokens":100,"loss":4.0},{"step":40,"elapsed":60,"tokens":400,"loss":2.0}],"evals":[{"step":40,"horizon":60,"elapsed":60,"tokens":400,"bench":{"Validation bits per byte":0.7}}]}"#)?
+    for (axis,edge) in [("step",12.0f64),("slots",155.0f64),("min",0.2f64)] {
+        for live in [true,false] {
+            let p=Plot {id:"Loss",axis:axis.clone(),link:"test",width:600.0}
+            if live {
+                trace(mut p,a.root(),SWATCH[0],"loss",0.6)
+                trace(mut p,b.root(),SWATCH[2],"loss",0.6)
+            } else {
+                score(mut p,a.root(),SWATCH[0],PRIMARY)
+                score(mut p,b.root(),SWATCH[2],PRIMARY)
+            }
+            assert p.lanes.len()==4 && p.rows==2 && p.lanes[0].label=="Bags ×8"
+            assert p.lanes[0].end==edge && p.lanes[1].x==edge && p.lanes[2].row==1
+            assert p.lanes[3].label=="Loop ×2" && p.lanes[3].rgb==SWATCH[2]
+            autoscale(mut p)
+            assert std.text.contains(labels(p),"Bags of 8") && std.text.contains(labels(p),"Two passes")
+        }
+    }
+}
+test "a paused candidate is named accurately without a false ETA or promotion" {
+    let m=Model {}
+    m.json=r#"{"protocol":"post-v1","selection":"abc","now":20,"runs":[],"post":[{"name":"abc","paused":true,"backup":18,"state":{"id":"abc","stage":"base","seen":30,"total":200,"slots":30,"elapsed":10,"step":20,"recipe":"iris16","finished":false},"trace":[]}]}"#
+    assert render(mut m)
+    assert std.text.contains(m.page.body,"Paused experiment") && std.text.contains(m.page.body,"iris16")
+    assert !std.text.contains(m.page.body,"Est. remaining") && !std.text.contains(m.page.body,"Chrysalis 1")
+}

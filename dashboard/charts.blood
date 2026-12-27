@@ -7,11 +7,33 @@ struct Line {
     id: str, label: str, rgb: u32, dotted: bool = false, faint: bool = false
     data: Vec<Pt> = []
 }
-struct Band { x: f64, label: str }
+struct Band {
+    x:f64, end:f64, label:str, owner:str, detail:str, rgb:u32, row:u64, first:bool, odd:bool
+}
+fn phases(mut p:Plot,r:std.json.DocNode,rgb:u32) {
+    let .Some(ts)=r.get("transitions") else {return}
+    let key=field(r,"revision")
+    let label=if flag(r,"reference") {"nanochat"}else if key!="" {key}else{field(r,"label")}
+    let finish=pos(r,p.axis)
+    let begin=p.lanes.len()
+    for j in 0..ts.len() {
+        let .Some(t)=ts.at(j) else {continue}
+        let x=pos(t,p.axis)
+        if !ok(x) {continue}
+        let next=if ts.at(j+1u64) is .Some(u) {pos(u,p.axis)}else{finish}
+        let end=if ok(next)&&next>=x {next}else{NULL}
+        let name=if field(t,"phase")=="bag" && r.get("schedule") is .Some(plan) && num(plan,"bag")>1.0 {
+            "Bags ×${group(num(plan,"bag"))}"
+        }else{field(t,"short")}
+        let detail="${field(r,"label")} · update ${group(num(t,"step"))} · ${field(t,"label")}"
+        p.lanes.push(Band{x,end,label:name,owner:label.clone(),detail,rgb,row:p.rows,first:p.lanes.len()==begin,odd:j%2u64==1})
+    }
+    if p.lanes.len()>begin {p.rows+=1}
+}
 @derive(Copy)
 struct Range { x0: f64 = 0.0, x1: f64 = 1.0, y0: f64 = 0.0, y1: f64 = 1.0 }
 struct Plot {
-    id: str, axis: str, link: str, lanes: Vec<Band> = [], lines: Vec<Line> = []
+    id: str, axis: str, link: str, rows:u64=0, lanes: Vec<Band> = [], lines: Vec<Line> = []
     log: bool = false, points: bool = false, height: f64 = 211.0, width: f64 = 0.0
     range: Range = Range {}, zoom: bool = false, focus: str = ""
     checks:u64=0, stages:Vec<str> = []
@@ -58,7 +80,7 @@ fn training_line(mut p:Plot,move raw:Line,smooth:f64) {
         add(mut p,move avg)
     } else {add(mut p,move raw)}
 }
-fn trace(mut p: Plot, r: std.json.DocNode, rgb: u32, key: str, smooth: f64, single: bool) {
+fn trace(mut p: Plot, r: std.json.DocNode, rgb: u32, key: str, smooth: f64) {
     let .Some(train) = r.get("train") else { return }
     let it = train.elems()
     let raw = line_for(r,rgb)
@@ -67,14 +89,8 @@ fn trace(mut p: Plot, r: std.json.DocNode, rgb: u32, key: str, smooth: f64, sing
         let y=num(d,key)
         if ok(x) && ok(y) && (p.axis!="min" || x>0.0) && (!p.log || y>0.0) {raw.data.push(Pt{x,y})}
     }
+    if !raw.data.is_empty() {phases(mut p,r,rgb)}
     training_line(mut p,move raw,smooth)
-    if single && r.get("transitions") is .Some(ts) {
-        let ti = ts.elems()
-        while ti.next(ts) is .Some(t) {
-            let x = pos(t,p.axis)
-            if ok(x) { p.lanes.push(Band { x, label: field(t,"short") }) }
-        }
-    }
 }
 
 fn metric(e: std.json.DocNode,key: str) -> f64 {
@@ -90,6 +106,7 @@ fn score(mut p: Plot, r: std.json.DocNode, rgb: u32, key: str) {
         let y = metric(e,key)
         if ok(x) && ok(y) && (!p.log || y > 0.0) { line.data.push(Pt { x,y }) }
     }
+    if !line.data.is_empty() {phases(mut p,r,rgb)}
     add(mut p,move line)
 }
 
@@ -124,12 +141,13 @@ fn card(mut page: Page, move p: Plot, unit: str, sub: str, controls: str, empty:
     } else if standalone { bars(mut page,p) }
     else {
         let tooltip = ""
-        if !p.lanes.is_empty() { p.height += 22.0 }
+        let extra=p.rows.to_f64()*18.0
+        p.height+=extra
         for b in p.lanes {
             if tooltip != "" { tooltip.push("\n") }
-            tooltip.push("${short(b.x,5)} ${p.axis} · ${esc(b.label)}")
+            tooltip.push("${short(b.x,5)} ${p.axis} · ${esc(b.detail)}")
         }
-        page.body.push("<div class='canvas' data-plot='$k' data-key='$title' title='$tooltip' style='height:${fixed(p.height,0)}px'><canvas aria-label='$title' role='img'></canvas><div class='axes' data-preserve></div><div class='hair' data-preserve></div></div><div class='readout'>")
+        page.body.push("<div class='canvas' data-plot='$k' data-key='$title' title='$tooltip' style='height:${fixed(p.height,0)}px;--phases:${pixel(extra)}px'><canvas aria-label='$title' role='img'></canvas><div class='axes' data-preserve></div><div class='hair' data-preserve></div></div><div class='readout'>")
         if p.lines.is_empty() {page.body.push("<span class='pending'>$empty</span>")}
         for i in 0..p.lines.len() {
             let l = p.lines[i]
@@ -146,7 +164,7 @@ fn card(mut page: Page, move p: Plot, unit: str, sub: str, controls: str, empty:
 
 fn warp(p: Plot,y: f64) -> f64 { if p.log { y.log10() } else { y } }
 fn right(p: Plot) -> f64 { high(50.0,p.width-21.0) }
-fn bottom(p: Plot) -> f64 { p.height - (if p.lanes.is_empty() { 27.0 } else { 47.0 }) }
+fn bottom(p: Plot) -> f64 { p.height-27.0-18.0*p.rows.to_f64() }
 fn sx(p: Plot,x: f64) -> f64 { 49.0+(x-p.range.x0)*(right(p)-49.0)/(p.range.x1-p.range.x0) }
 fn tx(p: Plot,x: f64) -> f64 { p.range.x0+clip((x-49.0)/(right(p)-49.0),0.0,1.0)*(p.range.x1-p.range.x0) }
 fn sy(p: Plot,y: f64) -> f64 { 12.0+(p.range.y1-warp(p,y))*(bottom(p)-12.0)/(p.range.y1-p.range.y0) }
@@ -172,6 +190,7 @@ fn autoscale(mut p: Plot) {
     if a > b { p.zoom = false; autoscale(mut p); return }
     if !p.zoom {
         if p.points && p.axis == "min" && std.text.starts_with(p.link,"eval:") { a = 0.0; b = 60.0 }
+        if !p.lanes.is_empty() {for band in p.lanes {if band.x>=0.0 {a=low(a,band.x)}}}
         if p.checks>0 {a=0.0;b=p.checks.to_f64()}
         if a == b { a -= 1.0; b += 1.0 }
         p.range.x0 = a; p.range.x1 = b
@@ -216,14 +235,22 @@ fn labels(p: Plot) -> str {
         let top = 12.0+h*(r.y1-y)/(r.y1-r.y0)
         out.push("<i class='gridy' style='width:${pixel(w)}px;top:${pixel(top)}px'><span>${if ok(yv) {short(yv,4)}else{""}}</span></i>")
     }
-    for i in 0..p.lanes.len() {
-        let left = high(49.0,sx(p,p.lanes[i].x))
-        let stop = if i+1u64 < p.lanes.len() { low(right(p),sx(p,p.lanes[i+1u64].x)) } else { right(p) }
-        if stop <= left { continue }
-        let band = if i%2u64 == 0 { "stage" } else { "stage odd" }
-        let title = if stop-left > p.lanes[i].label.len().to_f64()*5.4+8.0 { esc(p.lanes[i].label) } else { "" }
-        out.push("<span class='$band' style='width:${pixel(stop-left)}px;left:${pixel(left)}px;top:${pixel(bottom(p)+4.0)}px'>$title</span>")
-        if i > 0 && left > 49.0 { out.push("<i class='seam' style='height:${pixel(h)}px;left:${pixel(left)}px'></i>") }
+    for b in p.lanes {
+        let left=high(49.0,sx(p,b.x))
+        let stop=if ok(b.end) {low(right(p),sx(p,b.end))}else{right(p)}
+        if stop<=left {continue}
+        let cls=if b.odd {"stage odd"}else{"stage"}
+        let top=bottom(p)+4.0+18.0*b.row.to_f64()
+        let tint=hex(b.rgb)
+        let label=if stop-left>6.0*b.label.len().to_f64()+5.0 {esc(b.label)}else{""}
+        let who=if b.owner=="nanochat" {"nano"}else{esc(b.owner)}
+        if b.first || b.x<=r.x0 {
+            out.push("<span class='phase-id' style='top:${pixel(top)}px;--tint:$tint'>$who</span>")
+        }
+        out.push("<span class='$cls' data-phase='${esc(b.detail)}' aria-label='${esc(b.detail)}' style='width:${pixel(stop-left)}px;left:${pixel(left)}px;top:${pixel(top)}px;--tint:$tint'>$label</span>")
+        if !b.first && left>49.0 && p.rows==1 {
+            out.push("<i class='seam' style='height:${pixel(h)}px;left:${pixel(left)}px;--tint:$tint'></i>")
+        }
     }
     if p.points {
         for l in p.lines {

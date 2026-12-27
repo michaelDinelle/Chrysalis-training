@@ -63,7 +63,7 @@ fn release_setup(mut page:Page,state:std.json.DocNode) {
     let .Some(p)=rows.at(stage_index(state,false)) else {return}
     let .Some(s)=p.get("state") else {return}
     let key=field(s,"stage")
-    let out="<div class='section'><h2>Run setup</h2><span>Chrysalis 1 · ${stage_name(key)}</span></div><div class='grid'>"
+    let out="<div class='section'><h2>Run setup</h2><span>${esc(stage_identity(state))} · ${stage_name(key)}</span></div><div class='grid'>"
     out.push("<section class='panel setup'><h3>Selected stage</h3><dl>")
     pair(mut out,"Run",text(s,"id"))
     pair(mut out,"Recipe",text(s,"recipe"))

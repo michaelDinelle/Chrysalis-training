@@ -91,7 +91,7 @@ fn overlays(past:std.json.DocNode,mut p:Plot,o:Options,key:str) {
         if o.against!="" && o.against!=field(r,"name") {continue}
         if key=="validation" {score(mut p,r,picked.colors[i],PRIMARY)}
         else if key!="lr" || !flag(r,"reference") {
-            trace(mut p,r,picked.colors[i],key,if key=="loss" {o.smooth}else{0.0},o.against!="" && key=="loss")
+            trace(mut p,r,picked.colors[i],key,if key=="loss" {o.smooth}else{0.0})
         }
     }
 }
@@ -238,7 +238,7 @@ fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<S
     for i in 0..10u64 {
         let plot=Plot {id:WATCH_NAMES[i].clone(),axis:"check",link:"checks:$id",height:125.0,points:true,
             checks:h.end,stages:Vec.filled(h.end+1u64,"")}
-        let line=Line {id:id.clone(),label:"Chrysalis 1",rgb:PINK}
+        let line=Line {id:id.clone(),label:stage_identity(state),rgb:PINK}
         if online {
             plot.axis=opt.stage_axis.clone()
             plot.link="stream:$id:${plot.axis}"
@@ -414,7 +414,7 @@ fn stage_metrics(mut page:Page,state:std.json.DocNode,p:std.json.DocNode,s:std.j
     if observing {watch_chart(past,mut page,p,rows,opt,"probe","Live validation","BPB","Fixed sample · 20 × 256 positions · current weights")}
     watch_chart(past,mut page,p,rows,opt,if rl {"policy"}else{"value"},title,unit,sub)
     page.body.push("</div>")
-    page.body.push(stage_stats(s,num(p,"rate")))
+    page.body.push(stage_stats(s,num(p,"rate"),flag(p,"paused")))
     dev_charts(mut page,state,s,rows,opt)
     let more=if rl {"Rollout & optimizer metrics"}else{"Training metrics"}
     let toggle=if rl {button("stage-more",if opt.expand_rl {"Fewer metrics"}else{"All rollout metrics"},opt.expand_rl)}else{""}

@@ -10,7 +10,13 @@ fn stage_name(key:str) -> str {
         _=>"Post-training"
     }
 }
+fn stage_identity(state:std.json.DocNode) -> str {
+    if state.get("post") is .Some(rows) && rows.at(stage_index(state,true)) is .Some(p) &&
+        p.get("state") is .Some(s) {return field(s,"recipe")}
+    "Post-training"
+}
 fn active_stage(state:std.json.DocNode) -> str {
+    if field(state,"protocol")!="post-v1" {return "idle"}
     if state.get("post") is .Some(entries) && entries.at(0) is .Some(top) &&
         top.get("state") is .Some(st) && !flag(st,"finished") {return if flag(top,"paused") {"Checkpoint saved"}else{stage_name(field(st,"stage"))}}
     "idle"
@@ -36,15 +42,15 @@ fn stage_panel(p:std.json.DocNode,s:std.json.DocNode,server:f64) -> str {
     let actual=if key=="bench" {samples}else{seen}
     let goal=if key=="bench" {total*9.0}else{total}
     let label=if key=="base" {"positions"}else if fit {"examples"}else if key=="bench" {"generations"}else{"math prompts"}
-    let title=stage_name(key)
+    let title=if key=="base" && flag(p,"paused") {"Paused experiment"}else{stage_name(key)}
     let amount=if key=="base" && goal>0.0 {"${short(actual,4)} / ${short(goal,3)}"}else if goal>0.0 { "${group(actual)} / ${group(goal)}" } else {"Loading"}
     let pct=if goal>0.0 {fixed(clip(100.0*actual/goal,0.0,100.0),1)}else{"0"}
-    let heading=if key=="base" {"Chrysalis 1"}else{"Post-training"}
+    let heading=if key=="base" {text(s,"recipe")}else{"Post-training"}
     let side=if key=="base" {"summary"}else{"savedpoints"}
     let lag=server-num(s,"started")-elapsed
     let stamp=if !done && !flag(p,"paused") && ok(lag) {" data-age='${fixed(high(0.0,lag),3)}'"}else{""}
     let result="<section class='panel $side after'><div class='heading'><h3>$heading</h3><span class='signal push'$stamp><i class='dot'></i>$state</span>${trash(p,false)}</div>"
-    let note=if key=="base" && num(p,"blocks")>0.0 {"${params(num(p,"params"))} stored · ${params(num(p,"blocks"))} active in blocks"}else if key=="base" {"${text(s,"recipe")} · single tokens"}else{"Chrysalis 1 · parent ${short_id(field(s,"parent"))}"}
+    let note=if key=="base" && num(p,"blocks")>0.0 {"${params(num(p,"params"))} stored · ${params(num(p,"blocks"))} active in blocks"}else if key=="base" {"${text(s,"recipe")} · single tokens"}else{"Parent ${short_id(field(s,"parent"))}"}
     result.push("<h1>$title</h1><div class='runid' title='${esc(id)}'>$note · ${short_id(id)}</div>")
     let observed=if p.get("validation") is .Some(rows) && rows.len()>0 && rows.at(rows.len()-1u64) is .Some(last) {num(last,"bpb")}else{NULL}
     if observed>0.0 {
@@ -60,13 +66,13 @@ fn stage_panel(p:std.json.DocNode,s:std.json.DocNode,server:f64) -> str {
         result.push(vital("Checks",if done {"8 / 8"}else if seen==total && total>0.0 && goal==actual {"Choices"}else{"Math"}))
     }
     let price=if num(p,"rate")>0.0 {money(num(p,"rate")*elapsed/3600.0)}else{"—"}
-    result.push("</div><div class='ledgerline'><span>${text(s,"recipe")}</span><span>Est. $price USD</span></div></section>")
+    result.push("</div><div class='ledgerline'><span>${if key=="base" && flag(p,"paused") {"Recovery · update ${group(num(p,"backup"))}"}else{text(s,"recipe")}}</span><span>Est. $price USD</span></div></section>")
     result
 }
 fn stage_detail(name:str,value:str) -> str {
     "<div><span>$name</span><b>$value</b></div>"
 }
-fn stage_stats(s:std.json.DocNode,r:f64) -> str {
+fn stage_stats(s:std.json.DocNode,r:f64,paused:bool) -> str {
     let key=field(s,"stage")
     let fit=key=="sft" || key=="rl" || key=="base"
     let v="<section class='livefacts' aria-label='Stage details'>"
@@ -78,7 +84,7 @@ fn stage_stats(s:std.json.DocNode,r:f64) -> str {
             let used=num(s,"slots")
             if t>0.0 && used>0.0 {
                 v.push(stage_detail("Positions / s",short(used/t,3)))
-                if !flag(s,"finished") {v.push(stage_detail("Est. remaining",stage_clock(t*(num(s,"total")/used-1.0))))}
+                if !paused && !flag(s,"finished") {v.push(stage_detail("Est. remaining",stage_clock(t*(num(s,"total")/used-1.0))))}
             }
         } else if key=="rl" {v.push(stage_detail("Mixed reward groups",group(num(s,"groups"))))}
         else {v.push(stage_detail("Objective","Response loss"))}
@@ -130,10 +136,10 @@ fn experiment_picker(state:std.json.DocNode) -> str {
     let chosen=field(state,"selection")
     let v="<select class='scope' data-option='cohort' aria-label='Experiment or saved comparison'>"
     let release=field(state,"protocol")=="post-v1"
-    let current=if release {"Chrysalis 1"}else{dataset(field(state,"protocol"))}
+    let current=if release && chosen=="" {stage_identity(state)}else if release {"Current work"}else{dataset(field(state,"protocol"))}
     v.push(option("","Follow · $current",chosen==""))
     if state.get("post") is .Some(rows) && rows.len()>0 {
-        v.push("<optgroup label='Chrysalis 1'>")
+        v.push("<optgroup label='Experiment stages'>")
         let it=rows.elems()
         while it.next(rows) is .Some(entry) {
             let .Some(s)=entry.get("state") else {continue}
@@ -174,14 +180,14 @@ fn release_hero(state:std.json.DocNode) -> str {
     let .Some(rows)=state.get("post") else {return ""}
     let .Some(p)=rows.at(stage_index(state,false)) else {return "<p class='context'>Selected stage unavailable. Select Follow to see current work.</p>"}
     let .Some(s)=p.get("state") else {return ""}
-    let v="<section class='hero' aria-label='Chrysalis 1'>"
+    let v="<section class='hero' aria-label='${esc(stage_identity(state))}'>"
     if rows.at(stage_index(state,true)) is .Some(base) && base.get("state") is .Some(root) {
         v.push(stage_panel(base,root,num(state,"now")))
     } else {v.push("<section class='panel'><h3>Base checkpoint unavailable</h3></section>")}
     v.push("<div class='flight' aria-hidden='true'></div>")
     if field(s,"stage")=="base" {
-        let next=if flag(s,"finished") {"Base complete"}else{"Awaiting base weights"}
-        v.push("<section class='panel savedpoints after'><div class='heading'><h3>Post-training</h3><span class='caption push'>Release plan</span></div><div class='checkpointlist'>")
+        let next=if flag(s,"finished") {"Base complete"}else if flag(p,"paused") {"No active training"}else{"Awaiting base weights"}
+        v.push("<section class='panel savedpoints after'><div class='heading'><h3>Post-training</h3><span class='caption push'>${if flag(p,"paused") {"On hold"}else{"Release plan"}}</span></div><div class='checkpointlist'>")
         let total=count(p,"checks")
         let status=if total==0 {"Pending"}else if total==1 {"1 check"}else{"$total checks"}
         v.push("<div><i></i><b>Development evaluations</b><code>$status</code></div>")

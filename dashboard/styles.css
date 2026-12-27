@@ -229,12 +229,14 @@ html{scrollbar-gutter:stable}
 .gridy{left:49px;border-top:1px solid var(--grid)}.gridx{top:12px;border-left:1px solid var(--grid)}
 .gridy span{right:100%;transform:translate(-8px,-50%)}
 .gridx span{top:100%;transform:translate(-50%,8px)}
-.axes:has(.stage) .gridx span{transform:translate(-50%,28px)}
-.stage{font:10px/15px system-ui;padding-left:4px;white-space:nowrap;overflow:hidden;background:color-mix(in srgb,var(--accent) 6.5%,transparent)}
-.stage.odd{background:color-mix(in srgb,var(--accent) 12%,transparent)}
+.axes .gridx span{transform:translate(-50%,calc(8px + var(--phases,0px)))}
+.phase-id,.stage{font:10px/15px ui-monospace,monospace;white-space:nowrap;overflow:hidden}
+.phase-id{position:absolute;left:0;width:43px;text-align:right;text-overflow:ellipsis;color:var(--tint)}
+.stage{padding-left:4px;color:color-mix(in srgb,var(--tint) 80%,var(--ink));border-left:1px solid color-mix(in srgb,var(--tint) 62%,transparent);background:color-mix(in srgb,var(--tint) 9%,transparent)}
+.stage.odd{background:color-mix(in srgb,var(--tint) 16%,transparent)}
 .seam{top:12px;width:1px;background:repeating-linear-gradient(var(--muted) 0 3px,transparent 3px 7px);opacity:.6}
 .pip{width:6px;height:6px;border-radius:50%;transform:translate(-50%,-50%)}
-.selection{top:12px;bottom:27px;background:color-mix(in srgb,var(--ink) 12%,transparent)}
+.selection{top:12px;bottom:calc(27px + var(--phases,0px));background:color-mix(in srgb,var(--ink) 12%,transparent)}
 .hero .flight{pointer-events:auto;touch-action:none;user-select:none;-webkit-user-select:none}
 
 /* Post-training shares the same canvas, hero and chart controls. */

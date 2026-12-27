@@ -155,7 +155,7 @@ fn state_reply(root:str,req:http.Request,queue:std.sync.Shared<std.sync.Mutex<Qu
     let key=std.text.strip_prefix(query,"cohort=") ?? ""
     let b=ledger(root)?
     let live=live_id(root)
-    let view=if key=="" && live=="" && (visible_stage(root)!="" || !b.post.is_empty()) {RELEASE.clone()}else{key.clone()}
+    let view=if key=="" && live=="" && (live_post(root)!="" || !b.post.is_empty()) {RELEASE.clone()}else{key.clone()}
     let protocol=selected_protocol(options(b),view,b)
     let checks=screening(root,protocol)
     let tag=state_tag(root,protocol,live,b,checks)

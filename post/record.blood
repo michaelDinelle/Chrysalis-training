@@ -270,7 +270,7 @@ fn post_view(root:str,b:Book,view:str) -> Vec<PostView> needs {std.sys.Fs} {
         }
         if !fitted(s.stage) {continue}
         if s.stage=="base" && s.step>0 && s.recipe=="iris16" {
-            list[i].title="Chrysalis 1"
+            list[i].title="Iris16"
             list[i].params=RELEASE_PARAMS
             list[i].schedule=Schedule {batch:s.slots/s.step,bag:1,steps:RELEASE_STEPS,bagEnd:RELEASE_CUTS[0]}
             for cutoff in RELEASE_CUTS {list[i].cuts.push(cutoff)}
