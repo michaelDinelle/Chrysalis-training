@@ -51,17 +51,32 @@ fn v1_prefix(t:Lexicon) -> Vec<i32> {
     }
     p
 }
+// A deployment can scale the budget of the exact V1 template. Research
+// always validates the original one-hour recipe in control/trial.blood.
+fn release_recipe(template:str,plan:str) -> Vec<str> fails {Problem} {
+    let seconds=natural(recipe_field(plan,"CH_SECONDS"))?
+    check(seconds>=3600 && seconds<=14400 && seconds%3600u64==0,"Invalid V1 duration")?
+    let duration="CH_SECONDS=$seconds"
+    check(recipe_field(template,"CH_SECONDS")=="3600" &&
+        plan==std.text.replace(template,"CH_SECONDS=3600",duration),"V1 recipe differs from the template")?
+    let out:Vec<str> = []
+    for arg in recipe_args(template)? {
+        out.push(if arg=="CH_SECONDS=3600" {duration.clone()}else{arg.clone()})
+    }
+    out
+}
 fn base_ready(root:str,out:str,recipe:str) -> u64 needs {std.sys.Fs,std.sys.Env} fails {Problem} {
     check(recipe=="v1" && (std.sys.Env.var("CH_DATA") ?? "")=="$root/data/v4" &&
         (std.sys.Env.var("CH_EXCLUSIONS") ?? "")=="$root/.cache/post/omissions","V1 needs the screened stream")?
     let plan=plain_text("$out/source/recipe.env")?
-    for arg in recipe_args(plan)? {
+    let args=release_recipe(plain_text("$root/post/base.env")?,plan)?
+    for arg in args {
         let fields=std.text.split(arg,"=")
         check((std.sys.Env.var(fields[0]) ?? "")==fields[1],"Different base recipe")?
     }
     let seconds=natural(recipe_field(plan,"CH_SECONDS"))?
     check(recipe_field(plan,"V3_BAG")=="8" && recipe_field(plan,"CH_LAYERS")=="8" && recipe_field(plan,"CH_EXPERTS")=="128" &&
-          recipe_field(plan,"CH_MOE_K")=="3" && seconds>=3600 && seconds<=14400 && seconds%3600u64==0,"Wrong V1 configuration")?
+          recipe_field(plan,"CH_MOE_K")=="3","Wrong V1 configuration")?
     let verified=question_report(root,RELEASE)?
     check(verified.matches==0 && verified.targets>=20000000000u64,"Question overlap or insufficient clean supply")?
     let .Some(owner)=selected(ledger(root)?) else {fail .Invalid {msg:"Missing the V1 reference"}}
@@ -166,4 +181,15 @@ test "deployment length scales time only and preserves every V1 schedule paramet
         assert x.ratio==y.ratio && x.prefix==y.prefix && x.momentum==y.momentum
     }
     assert release_at(4u64*V1_HOUR,300)==1200 && release_at(4u64*V1_HOUR,1800)==7200
+}
+
+test "a scaled release accepts just the duration change while matched research still refuses it" {
+    let recipe="CH_LAYERS=8\nCH_SECONDS=3600\nV3_BAG=8\n"
+    let plan=std.text.replace(recipe,"3600","14400")
+    let args=release_recipe(recipe,plan)?
+    assert args.len()==3 && args[1]=="CH_SECONDS=14400"
+    assert try {let _=recipe_args(plan)?;false} catch {_=>true}
+    for bad in ["$plan\nCH_STEPS=2",std.text.replace(plan,"14400","18000"),std.text.replace(plan,"BAG=8","BAG=1")] {
+        assert try {let _=release_recipe(recipe,bad)?;false} catch {_=>true}
+    }
 }
