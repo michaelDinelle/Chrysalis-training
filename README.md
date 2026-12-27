@@ -91,18 +91,18 @@ Chrysalis 1 uses the [V1 network](v1/model.cuh) that won the fresh-data comparis
 | Backbone | Eight blocks, width 256. Six recurrent mixers and full attention in blocks 4 and 8. |
 | Experts | Every second block routes to three of 128 experts and one shared expert. |
 | Block parameters in use | 9,834,120 per position, excluding lookups, the copy mechanism and the vocabulary projection |
-| Context | Up to 2,048 positions. The first 20% of timed training groups eight tokens per position. |
+| Context | Up to 2,048 positions. The opening phase groups eight tokens per position. |
 | Optimization | [Muon and AdamW](v1/optimizer.cuh) with V1's prefix targets, expert balancing and terminal weight averaging |
-| Schedule | 11 warm-up updates. Bags, tokens, decay with metadata and untagged text begin at 0%, 20%, 55% and 85% of the timed budget. The last phase uses the FP8 readout. |
+| Schedule | 11 warm-up updates. Bags, tokens, decay with metadata, then untagged text with the FP8 readout. The production schedule uses the eligible text fractions observed at the one-hour control’s 0%, 20%, 55% and 85% time boundaries. |
 
 <details>
 <summary><strong>Data screening and evaluation boundaries</strong></summary>
 
 The [stream builder](prep/stream.blood) checks duplicate packed segments, excludes exact 64-token matches against validation and preserves the 640 held-out rows. The release starts from scratch on a separately [screened view](post/screen.blood) of all 20 source pools. Its [reader](post/base.blood) consumes each selected packed row once. A source running out is an error.
 
-The filter checks normalized 13-word windows, complete shorter public questions of at least three words, and 10-token prompt prefixes. One- and two-word questions require a co-occurring choice. All choices participate without consulting the answer key. The release screen excluded 85,948 document segments and retained **20,067,362,977 eligible text targets** in the available pools. These are pool counts, distinct from actual training exposure.
+The filter checks normalized 13-word windows, complete shorter public questions of at least three words, and 10-token prompt prefixes. One- and two-word questions require a co-occurring choice. All choices participate without consulting the answer key. The initial screen removed 85,948 segments. Having enough text in aggregate did not guarantee enough for each phase and source. We extended 55 of 72 streams from their pinned sources and removed 13,602 further segments. The [rehearsal](v1/stream.cuh) follows the real sampler and counts actual mask-eligible text labels.
 
-The reader applies exclusions to private memory mappings, leaving all source bytes unchanged. A second scan of the 72 screened streams found no further matches under those checks. Matching text can be ordinary prose. Tests can miss paraphrases, very short fragments or material split across boundaries. These checks cover the eight public tasks. WikiText-103 is an additional language diagnostic outside that claim.
+The reader applies exclusions to private memory mappings, leaving all source bytes unchanged. Independent scans of all 72 screened streams and their extensions found no further matches under those checks. Matching text can be ordinary prose. Tests can miss paraphrases, very short fragments or material split across boundaries. These checks cover the eight public tasks. WikiText-103 is an additional language diagnostic outside that claim.
 
 We split original math questions into supervised, reward and development sets before admitting variants. We screen the supervised examples and training reward prompts too. Evaluation uses zero demonstrations, although training includes examples from some benchmark training splits. All development and public predictions stay separate from training inputs.
 
@@ -172,24 +172,33 @@ Run each step explicitly in an interactive terminal. Pass the emitted run ID to 
 | Prepare inputs | `bash post/fetch.sh` |
 | Screen each release pool and check the result | `bash post/screen.sh` |
 | Replay the four original V1 checkpoints on this host | `make verify-v1` |
-| Reproduce the one-hour release base | `bash post/run.sh base scratch v1` |
-| Scale the same screened release recipe to four hours | `bash post/run.sh base scratch v1 14400` |
-| Resume an interrupted base from the latest saved cursor | `bash post/run.sh resume BASE_ID v1` |
-| Replay saved validation and check it against the live measurement | `bash post/run.sh validate MODEL_ID final` (for an earlier V1 checkpoint use `300`, `900` or `1800` in seconds) |
+| Prepare and independently screen extended source reserves | `make production-data` |
+| Rehearse the full 20B schedule without model updates | `make dry-run` |
+| Recount text bytes and labels independently | `make verify-exposure` |
+| Test isolated base and post-training recovery using generated inputs | `make verify-continuity` |
+| Start one continuous V1 run on screened inputs | `bash post/run.sh base scratch v1 20000000000` |
+| Resume an interrupted stage from its committed state | `bash post/run.sh resume RUN_ID` |
+| Check a saved result against the live measurement | `bash post/run.sh validate MODEL_ID final` or replace `final` with a mark in millions, e.g. `250m` |
 | Compare packed and interactive scores | `bash post/run.sh check BASE_ID parity` |
 | Supervised fine-tuning | `bash post/run.sh sft BASE_ID broad` |
 | Concise reasoning pass | `bash post/run.sh sft SFT_ID concise` |
 | Additional practice | `bash post/run.sh sft SFT_ID practice` |
 | Answer-length ablation | `bash post/run.sh sft BASE_ID balanced` |
+| Balanced plus screened, unconsumed continuations | `bash post/run.sh sft BASE_ID mixed` |
 | Additional supervised problems | `bash post/run.sh sft SFT_ID transfer` |
 | Held-out development check | `bash post/run.sh dev MODEL_ID greedy` |
 | Verifiable reinforcement learning | `bash post/run.sh rl SFT_ID loo8` |
+| Longer response limit or adaptive training prompt allocation | `bash post/run.sh rl SFT_ID long8` or `bash post/run.sh rl RL_ID focused8` |
 | Prepare the fixed external reference on CPU | `bash post/peer.sh` |
 | Score the frozen model once | `bash post/run.sh bench MODEL_ID frozen` |
 
 The optional [reference adapter](post/peer.cpp) builds the pinned CPU inference library with CMake and a C++17 compiler. Its input contains only prompts and options. It stores ungraded outputs on the host. Finish this step before the frozen evaluation to include the same-grader comparison. The public evaluation replays raw answers and option likelihoods before accepting results. In `results.tsv`, `val-point`, `dev-point` and `peer` rows belong to their stage. These rows do not create revisions.
 
-The replay needs the archived fresh-data V1 weights, per-horizon scores and original evaluation pack on the host. It compares six measurements at all four checkpoints and binds the pass to the exact native library. A rebuild that changes the library requires another replay. Training saves recovery state at the first three evaluation crossings, including the optimizer and sampler. For the one-hour release the four checks fall at 5, 15, 30 and 60 minutes. For four hours they fall at 20, 60, 120 and 240 minutes. Supply the measured horizon in seconds to `validate` for an intermediate snapshot. The four-hour trajectory has its own continuous schedule and stays outside the one-hour rankings. Resume only with the same inputs. A changed corpus requires a fresh run.
+The replay needs the archived fresh-data V1 weights, per-horizon scores and original evaluation pack on the host. It compares six measurements at all four checkpoints and binds the pass to the exact native library. A rebuild that changes the library requires another replay. Keep the replay and rehearsal receipts with the screened inputs. Rehearsal checks the actual target masks through the last partial update. Production counts eligible text in warm-up and all later phases. The controller checks each update against the rehearsed schedule and refuses to wrap an exhausted source.
+
+Validation measures the full 640-row holdout at the end of warm-up, every 256 updates and at each target crossing. The **100M, 250M, 500M, 1B, 2B, 4B, 8B, 12B, 16B and 20B** observations come from a single trajectory. They include eight private development tasks. A crossing belongs to the first complete update that reaches it. The last update masks surplus labels to finish at exactly 20B. A recovery transaction saves the sampler, optimizer, weights, averaging state and observation boundary before each milestone. Resume with unchanged inputs only.
+
+The archived one-hour control uses `bash post/run.sh base scratch v1 3600`. Its observations use seconds, with `300`, `900`, `1800` and `final` as replay keys. The research chart compares one-hour runs only.
 
 </details>
 
