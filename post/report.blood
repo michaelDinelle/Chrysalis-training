@@ -1,0 +1,181 @@
+namespace lab
+
+// Context from CyberTofue/Superintelligence-1 at 078be52c. Their benchmark
+// JSON contains exact harness accuracies. The other models come from the
+// three figures, with their displayed precision. Never used for selection.
+const PUBLIC_TASKS:[str;8]=["GSM8K","MATH-500","ARC-Challenge","SciQ","ARC-Easy","WinoGrande","HellaSwag","PIQA"]
+const PLUM:str="#6965e2"
+const ROSE:str="#e24d85"
+const META:str="#2678d3"
+const GREEN:str="#208963"
+const SLATE:str="#55667e"
+const LILAC:str="#8055d4"
+const ORANGE:str="#bc6020"
+const TEAL:str="#118780"
+const INK2:str="var(--type)"
+const DIM:str="var(--dim)"
+const REF_HITS:[u64;8]=[250u64,20,320,794,1129,645,3192,1079]
+fn published_number(i:u64) -> f64 {
+    100.0*REF_HITS[i].to_f64()/EXAM_N[i].to_f64()
+}
+fn observed(r:Result) -> f64 {
+    let hits=if r.task=="arc_challenge" || r.task=="hellaswag" {r.norm}else{r.hits}
+    100.0*hits.to_f64()/r.n.to_f64()
+}
+fn release_index(b:Book) -> u64 {
+    for i in 0..b.post.len() {
+        let j=b.post.len()-1u64-i
+        if b.post[j].state.stage=="bench" {return j}
+    }
+    NONE
+}
+struct Peer {name:str,col:str,score:f64}
+fn peer(name:str,x:f64,ink:str) -> Peer {Peer {name:name.clone(),score:x,col:ink.clone()}}
+fn field_models(i:u64,ours:f64) -> Vec<Peer> {
+    let models:Vec<Peer> = [
+        peer("Chrysalis 1",ours,ROSE),peer("Superintelligence 1",published_number(i),PLUM)
+    ]
+    let more:Vec<Peer> = match i {
+        0=>[
+            peer("LLaMA-1 13B",17.8,META),peer("Gemma 1 2B",17.7,GREEN),peer("MobileLLM-R1 140M",16.3,META),
+            peer("GPT-3 175B",15.6,SLATE),peer("Llama-2 7B",14.6,META),peer("LaMDA 137B",14.3,GREEN),
+            peer("Qwen1.5 0.5B",12.2,LILAC),peer("LLaMA-1 7B",11.0,META),peer("SmolLM2 360M",7.4,ORANGE),
+            peer("TinyLlama 1.1B",1.4,TEAL),peer("Gemma 3 270M",1.4,GREEN)]
+        1=>[peer("Llama-2 13B",3.9,META),peer("LLaMA-1 13B",3.9,META),peer("LLaMA-1 7B",2.9,META),
+            peer("Llama-2 7B",2.5,META),peer("PaLM 8B",1.5,GREEN)]
+        2=>[peer("BLOOM 1.7B",26.9,TEAL),peer("Pythia 1B",26.5,SLATE),peer("BLOOM 1.1B",25.7,TEAL),
+            peer("Pythia 410M",24.3,SLATE),peer("OPT-350M",23.9,META)]
+        3=>[peer("OPT-125M",75.1,META),peer("OPT-350M",74.8,META),peer("Pythia 160M",74.1,SLATE),peer("Pythia 70M",60.1,SLATE)]
+        4=>[peer("OPT-350M",44.0,META),peer("GPT-2 124M",43.8,SLATE),peer("Pythia 160M",43.5,SLATE),peer("Pythia 70M",37.4,SLATE)]
+        _=>[peer("BLOOM 560M",50.4,TEAL),peer("OPT-125M",50.3,META),peer("GPT-Neo 125M",49.1,SLATE),peer("GPT-2 124M",48.5,SLATE)]
+    }
+    for x in more {models.push(x.clone())}
+    models
+}
+
+fn panel_svg(mut s:str,book:Book,k:u64,x:f64,w:f64) {
+    let index=release_index(book)
+    let ours=if index==NONE {NAN}else{observed(book.post[index].scores[k])}
+    let values=field_models(k,ours)
+    let upper=if k==0 {120.0}else{158.0}
+    let y=385.0
+    let step=if k==1 {1.0}else if k<=2 {5.0}else{10.0}
+    let high=step
+    for item in values {if finite(item.score) {high=maxf(high,item.score)}}
+    let ymax=step*(high/step).ceil()
+    if k>0 {
+        stext(mut s,x,102.0,PUBLIC_TASKS[k],20.0,INK2,"start",660,"")
+        let description=if k==1 {"Greedy · 500 problems"}else if k==2 {"Length-normalized · 1,172 questions"}
+            else if k==3 {"1,000 questions"}else if k==4 {"2,376 questions"}else{"1,267 questions"}
+        stext(mut s,x,124.0,description,15.0,DIM,"start",450,"")
+    }
+    let a=x+42.0
+    let dx=(w-42.0)/values.len().to_f64()
+    let bw=minf(52.0,dx*0.70)
+    let skip=if ymax/step>6.0 {2.0}else{1.0}
+    let tick=0.0
+    while tick<=ymax {
+        let h=y-(y-upper)*tick/ymax
+        s.push("<path d='M${coord(a-2.0)} ${coord(h)}H${coord(x+w)}' fill='none' stroke='var(--line)' stroke-width='1.2'")
+        if tick>0.0 {s.push(" stroke-dasharray='4 4'")}
+        s.push("/>")
+        stext(mut s,a-10.0,h+5.0,"${fix(tick,0)}%",13.0,DIM,"end",450,"")
+        tick+=step*skip
+    }
+    for j in 0..values.len() {
+        let m:view Peer=values[j]
+        let cx=a+(j.to_f64()+0.5)*dx
+        let l=cx-bw*0.5
+        let r=cx+bw*0.5
+        let h=if finite(m.score) {(y-upper)*m.score/ymax}else{0.0}
+        let t=y-h
+        let radius=minf(9.0,h*0.4)
+        let color=if j==0 {"var(--rose)"}else if j==1 {"var(--violet)"}else{INK2.clone()}
+        let score=if finite(m.score) {fix(m.score,if j<2 {2u64}else{1u64})}else{"—"}
+        let title=html.escape_text(m.name)
+        s.push("<g><title>$title · $score%</title>")
+        if h>0.0 {
+            s.push("<path fill='${m.col}' d='M${coord(l)} 385V${coord(t+radius)}Q${coord(l)} ${coord(t)} ${coord(l+radius)} ${coord(t)}H${coord(r-radius)}Q${coord(r)} ${coord(t)} ${coord(r)} ${coord(t+radius)}V385Z'/>")
+        }
+        let size=if dx<62.0 {15.0}else{17.0}
+        stext(mut s,cx,t-9.0,score,size,color,"middle",680,"")
+        if j==0 {
+            s.push("<use href='#wing' x='${coord(cx-13.0)}' y='395' width='26' height='19'/>")
+        } else if j==1 {
+            for n in 0..8u64 {s.push("<ellipse cx='${coord(cx)}' cy='398' rx='2.1' ry='3.9' fill='$PLUM' transform='rotate(${45u64*n} ${coord(cx)} 405)'/>")}
+        } else {
+            s.push("<circle cx='${coord(cx)}' cy='405' r='4' fill='${m.col}'/>")
+        }
+        stext(mut s,cx+4.0,428.0,m.name,if dx<62.0 {14.0}else{15.5},color,"end",if j<=1 {670u64}else{480u64},
+              "transform='rotate(-44 ${coord(cx+4.0)} 428)'")
+        s.push("</g>")
+    }
+}
+fn release_chart(book:Book,kind:str,logo:str) -> str fails {Problem} {
+    let ids:Vec<u64> = match kind { "math"=>[0u64], "science"=>[2u64,1u64], _=>[3u64,4u64,5u64] }
+    let title=match kind {
+        "math"=>"Math reasoning · GSM8K"
+        "science"=>"Hard science & competition math"
+        "general"=>"General knowledge & commonsense"
+        _=>fail .Invalid {msg:"Unknown comparison panel"}
+    }
+    let butterfly=between(logo,"<path","d=\"","\"")?
+    let s="<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1260 590' width='1260' height='590' role='img' aria-label='${html.escape_attr(title)}'>"
+    s.push("<style>svg{--bg:#fff;--type:#1a202b;--dim:#576375;--line:#d7dce5;--rose:#bb215f;--violet:#584acc}text{font-family:Inter,system-ui,sans-serif;font-variant-numeric:tabular-nums}@media(prefers-color-scheme:dark){svg{--bg:#0d1117;--type:#f0f3f6;--dim:#abb5c4;--line:#303a49;--rose:#ff82b2;--violet:#a5a1ff}}</style>")
+    s.push("<defs><symbol id='wing' viewBox='-16 -16 660 473'><path d='$butterfly' fill='$ROSE' fill-rule='evenodd'/></symbol></defs>")
+    s.push("<rect width='1260' height='590' fill='var(--bg)'/><use href='#wing' x='35' y='26' width='47' height='34'/>")
+    stext(mut s,97.0,53.0,title,28.0,INK2,"start",670,"letter-spacing='-0.65'")
+    let side=if release_index(book)==NONE {"Chrysalis 1   /   Awaiting evaluation"}else{"Chrysalis 1   /   Accuracy · %"}
+    stext(mut s,1222.0,50.0,side,17.0,DIM,"end",470,"")
+    if kind=="math" {stext(mut s,39.0,86.0,"Greedy · 1,319 test questions · Single answer",16.0,DIM,"start",450,"")}
+    let span=1200.0/ids.len().to_f64()
+    for j in 0..ids.len() {panel_svg(mut s,book,ids[j],38.0+j.to_f64()*span,span-16.0)}
+    ruled(mut s,38.0,547.0,1222.0,547.0,"var(--line)",1.0)
+    let note=match kind {
+        "math"=>"Also reported    Falcon 7B   6.8%     ·     MobileLLM-R1 140M Chat   3.0%     ·     SmolLM2 135M   1.4%"
+        "science"=>"ARC-Challenge    Pythia 160M   23.3%     ·     OPT-125M   22.8%     ·     GPT-2 124M   22.7%     ·     Pythia 70M   22.1%"
+        _=>"Additional tasks    HellaSwag and PIQA appear in the comparison table."
+    }
+    stext(mut s,38.0,573.0,note,15.0,DIM,"start",450,"xml:space='preserve'")
+    s.push("</svg>\n")
+    s
+}
+
+const REPORT_START:str="<!-- chrysalis:comparison -->"
+const REPORT_END:str="<!-- /chrysalis:comparison -->"
+fn percent_text(n:u64,d:u64) -> str {"${fix(100.0*n.to_f64()/d.to_f64(),2)}%"}
+fn public_table(b:Book) -> str {
+    let j=release_index(b)
+    if j==NONE {return "The public comparison is pending. Development runs stay separate."}
+    let release:view PostRecord=b.post[j]
+    let out="![GSM8K, one greedy answer per question](post/math.svg)\n\n![ARC-Challenge and MATH-500](post/science.svg)\n\n![SciQ, ARC-Easy and WinoGrande](post/general.svg)\n\n"
+    out.push("| Benchmark | Metric | Chrysalis 1 | Superintelligence 1 | Difference |\n")
+    out.push("| --- | --- | ---: | ---: | ---: |\n")
+    for i in 0..8u64 {
+        let result=release.scores[i].clone()
+        let measured=observed(result)
+        let basis=published_number(i)
+        let delta=measured-basis
+        let plus=if delta>0.0 {"+"}else{""}
+        let tag=if i<2 {"Greedy"}else if i==2 || i==6 {"Accuracy, length-normalized"}else{"Accuracy"}
+        out.push("| ${PUBLIC_TASKS[i]} | $tag | ${fix(measured,2)}% | ${fix(basis,2)}% | $plus${fix(delta,2)} pp |\n")
+    }
+    let x:view Result=release.scores[0]
+    let y:view Result=release.scores[1]
+    out.push("\n| Multiple attempts | Chrysalis 1 | Superintelligence 1 |\n| --- | ---: | ---: |\n")
+    out.push("| GSM8K majority @ 8 | ${percent_text(x.vote8,x.n)} | 23.58% |\n")
+    out.push("| MATH-500 majority @ 4 | ${percent_text(y.vote4,y.n)} | 6.80% |\n")
+    out.push("| MATH-500 majority @ 8 | ${percent_text(y.vote8,y.n)} | 7.20% |\n")
+    out.push("| MATH-500 pass @ 8 | ${percent_text(y.pass8,y.n)} | 19.00% |\n\n")
+    out.push("Comparison run `${release.state.id}`")
+    if release.state.parent!="" {out.push(" uses frozen checkpoint `${release.state.parent}`")}
+    out.push(". The [results table](results.tsv) contains exact counts and both accuracy conventions where applicable.")
+    out
+}
+fn updated_readme(b:Book,s:str) -> str fails {Problem} {
+    let i=std.text.find(s,REPORT_START) ?? NONE
+    if i==NONE {return s.clone()}
+    let j=std.text.find(s,REPORT_END) ?? NONE
+    check(j!=NONE && j>i,"Missing README comparison boundary")?
+    "${s[0..i]}$REPORT_START\n\n${public_table(b)}\n\n${s[j..s.len()]}"
+}

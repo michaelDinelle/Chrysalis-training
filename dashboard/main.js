@@ -1,3 +1,4 @@
+import {playground} from "./play.js"
 import {app,e,h,input,read,root,shell,$,all,patch} from "./dom.js"
 import {EV,STRIDE} from "./abi.js"
 import {createStrokePainter} from "./render.js"
@@ -14,6 +15,7 @@ function show(cmd,x=""){
   }
   shell.innerHTML=data.slice(end+1)
   patch(root,shell)
+  playground()
   for(const t of all("[data-date],[data-tip],[data-full]")){
     const d=new Date(Number(t.dataset.date??t.dataset.tip??t.dataset.full)*1000)
     const text=d.toLocaleString([],t.hasAttribute("data-full")?undefined:{
@@ -40,7 +42,10 @@ function clock(){
   $(".meter .push").textContent=left;$(".track i").style.width=pct
   const tag=$(".ticknote")
   if(tag){tag.textContent=note;tag.classList.toggle("worse",stale==="true")}
-  $(".savedpoints>.caption").textContent=status
+  const caption=$(".savedpoints>.caption")
+  if(caption)caption.textContent=status
+  const receipt=$(".summary>.ledgerline")
+  if(receipt)receipt.title=status
   $(".ledgerline span:last-child").textContent=price
 }
 function draw(el){
@@ -127,6 +132,7 @@ async function poll(){
       show("data",data)
       etag=r.headers.get("etag")||""
     }else if(!online)show("online")
+    if(r.status===304)playground()
     online=true
   }catch(err){
     if(ctl.signal.aborted)return

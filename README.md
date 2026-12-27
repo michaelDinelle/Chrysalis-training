@@ -1,4 +1,32 @@
-# Chrysalis
+<p align="center"><img src="dashboard/logo.svg" alt="Chrysalis butterfly" width="96" /></p>
+
+<h1 align="center">Chrysalis 1</h1>
+
+<p align="center"><strong>A small language model trained from scratch on a single RTX 5090.</strong><br/>
+Blood · CUDA · Sparse experts · WebAssembly</p>
+
+## Benchmarks
+
+<!-- chrysalis:comparison -->
+
+The public comparison is pending. Development runs stay separate.
+
+<!-- /chrysalis:comparison -->
+
+<details>
+<summary>How to read the comparison</summary>
+
+The rose bars show the frozen Chrysalis model. Purple shows the [reported Superintelligence 1 v1.1.0 results](https://github.com/CyberTofue/Superintelligence-1/blob/078be52ccd99e4c573dd8d702293bd53bb841727/benchmarks/v1.1.0_results.json). The other bars give context from [its three figures](https://github.com/CyberTofue/Superintelligence-1/blob/078be52ccd99e4c573dd8d702293bd53bb841727/README.md#benchmarks). These figures come from different training and evaluation setups. They are not controlled speed or compute comparisons.
+
+We use the eight public splits in [the data recipe](post/data.sql). The six multiple-choice tasks follow the [evaluation harness](https://github.com/EleutherAI/lm-evaluation-harness/tree/65a25f43a712bceced763bcb2a1e31e16936253f/lm_eval/tasks) prompt and scoring conventions with zero demonstrations. Each choice gets a full-vocabulary log likelihood. ARC-Challenge and HellaSwag divide by the choice length in characters. WinoGrande scores the common sentence ending after each substituted subject. Both raw and normalized counts are retained wherever the reference lists both. The comparison uses the same metric for each model in each row.
+
+The math rows use one greedy response. Eight additional samples at temperature 0.85 give the voting and pass rates. Majority voting picks the most frequent parsed answer, breaking ties by first appearance. Pass @ 8 measures whether **any** of the eight answers was correct. Each completion has a 512-token limit. A deterministic parser checks the final answer, with no external solver, generated code execution or answer selection using a test label. The [GSM8K](https://huggingface.co/plasmova/Superintelligence-1/blob/70e467888ffab559bf556237a2fb77a65d3230b5/.eval_results/gsm8k.yaml) and [MATH-500](https://huggingface.co/plasmova/Superintelligence-1/blob/70e467888ffab559bf556237a2fb77a65d3230b5/.eval_results/math_500.yaml) release notes identify greedy scores. The author does not supply a complete executable recipe for these math results, so exact prompt, parser and voting parity is unverified.
+
+The reference also lists GPT-3 175B at 5.2% and MobileLLM-R1 140M Base at 4.6% on competition math, OPT-125M at 31.3%, GPT-2 124M at 31.1% and Pythia 160M at 30.2% on HellaSwag, and Pythia 70M at 53.2% on PIQA. Those historical numbers are shown as reported.
+
+</details>
+
+## Pretraining
 
 Chrysalis measures how much a language model learns in an hour on one RTX 5090. Lower held-out validation bits per byte (BPB) wins. Each model starts from scratch with seed 0.
 
@@ -32,7 +60,7 @@ make verify
 
 The [stream builder](prep/stream.blood) keeps the original 640 validation rows and checks their inputs and labels against the frozen scorer. It rejects exact held-out segments and contiguous 64-token validation matches, filters evaluation text, and checks packed text segments for exact duplicates across the corpus. Similar paraphrases can still occur. V4 streams from local read-only mappings with sequential lookahead. A source that runs out ends the trial with an error.
 
-The historical cohort used `data/train` and allowed row reuse. Its recorded scores and weights stay intact. New trials use `data/v4` under `fresh-60-v4`. The chart and playground stay on the prior cohort until its full comparison set is remeasured and admitted together. Never compare scores across those protocols as a model improvement.
+The historical cohort used `data/train` and allowed row reuse. Its recorded scores and weights stay intact. New trials use `data/v4` under `fresh-60-v4`. The active cohort contains the completed fresh-data rebaseline. Never compare scores across those protocols as a model improvement.
 
 The native engine uses a [Blood controller](main.blood) and [CUDA kernels](native). [The recipe](recipe.env) and [recipe identity](identity) identify this revision. [The shared runner](control/trial.blood) takes an explicit engine name and a fresh UTC run ID of the form `YYYYMMDDTHHMMSSZ-xxxxxx`, where the suffix is six lowercase hexadecimal digits.
 
@@ -46,11 +74,31 @@ From the checkout root, run one authorized trial in an interactive terminal with
 | `v3` | The frozen sparse recurrent model in this checkout |
 | `adaptive` | The hierarchical research model when its source is selected |
 
-Use `./lab run ENGINE RUN_ID [NATIVE_SOURCE]` for one fresh hour. For an evaluation retry on the original rental, use `./lab eval RUN_ID`. The desktop only needs a private SSH connection. Start `bash dashboard.sh` on the rental for [the dashboard](http://127.0.0.1:8686/) and `bash dashboard.sh playground` for [the playground](http://127.0.0.1:8688/). The playground reports that the GPU is busy during training and evaluation.
+Use `./lab run ENGINE RUN_ID [NATIVE_SOURCE]` for one fresh hour. For an evaluation retry on the original rental, use `./lab eval RUN_ID`. The desktop only needs a private SSH connection. Run `bash dashboard.sh` on the rental and open the [private dashboard](http://127.0.0.1:8686/) through the SSH tunnel. Its Playground tab shares the same server and GPU lease.
+
+## Post-training
+
+The [supervised pass](post/train.blood) trains on responses and their end markers. Packed documents have independent causal boundaries. The [reinforcement pass](post/rollout.blood) samples eight completions per training question, verifies the final answer, and assigns each completion its reward minus the mean of its seven peers. Only groups with different rewards supply a policy gradient. The training code has no access to official answers through the rollout input.
+
+[Preparation](post/fetch.sh) pins public inputs, converts Parquet locally with the DuckDB CLI and uses the same Blood tokenizer and exclusion checks. Data includes GSM8K and MATH training solutions, MetaMathQA variants linked to source questions, Orca Math, SmolTalk, SQuAD, ARC training examples and CommonsenseQA. These include synthetic solutions. Zero demonstrations describes evaluation prompting. It does not mean the task was absent from training. We partition original math questions before admitting variants and exclude matching held-out questions and passages. Near duplicates and paraphrases can remain.
+
+Each step below is an independent operation on the rental. Setup and the web app do not launch any of them.
+
+| Operation | Explicit command |
+| --- | --- |
+| Prepare inputs | `bash post/fetch.sh` |
+| Compare packed and interactive scores | `bash post/run.sh check BASE_ID parity` |
+| Supervised fine-tuning | `bash post/run.sh sft BASE_ID broad` |
+| Concise reasoning pass | `bash post/run.sh sft SFT_ID concise` |
+| Held-out development check | `bash post/run.sh dev MODEL_ID greedy` |
+| Verifiable reinforcement learning | `bash post/run.sh rl SFT_ID loo8` |
+| Score the frozen model once | `bash post/run.sh bench MODEL_ID frozen` |
+
+Use the emitted run ID at each handoff. Only the final public evaluation populates the comparison above. A development result cannot fill an official score. Post-training rows in `results.tsv` never enter the four pretraining series or select their champion.
 
 ## Live interfaces
 
-`make app` builds the native Blood services and the WebAssembly client. [Blood’s browser host](https://github.com/anomalyco/blood/tree/f3fc22cb0beab5bef698feaf274a7d472deb61af/pkg/ui/web) draws the charts. Browser bindings handle input, accessibility, networking and graphics. Both services bind to loopback. The dashboard reads measured scores from the same [results reader](control/results.blood) as the graph and playground. The live clock is an estimate between trainer samples.
+`make app` builds a single native Blood server, a WebAssembly client and the isolated GPU workers. [Blood’s browser host](https://github.com/anomalyco/blood/tree/f3fc22cb0beab5bef698feaf274a7d472deb61af/pkg/ui/web) draws the charts. Browser bindings handle input, accessibility, networking and graphics. Both services bind to loopback. Overview combines the pretraining and post-training cards. The dashboard reads measured scores from the same [results reader](control/results.blood) as the graph and playground. The live clock is an estimate between trainer samples.
 
 `./lab audit` verifies retained files and measurements on the rental. `./lab graph` prints the current SVG. The playground loads weights only when someone requests a completion.
 

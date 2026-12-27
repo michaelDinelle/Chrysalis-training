@@ -1,0 +1,106 @@
+namespace lab
+
+// Frozen, post-training measurements are deliberately separate from
+// validation BPB and the matched pretraining trajectories.
+const SUITE:[str;8]=["gsm8k","math500","arc_challenge","sciq","arc_easy","winogrande","hellaswag","piqa"]
+const EXAM_N:[u64;8]=[1319u64,500,1172,1000,2376,1267,10042,1838]
+const DEV_N:[u64;6]=[299u64,1000,570,1024,1024,1024]
+@derive(std.Json)
+struct Result {
+    task:str,n:u64=0,hits:u64=0,norm:u64=0,vote4:u64=0,vote8:u64=0,pass8:u64=0,draws:u64=0
+}
+fn first_min(values:[f64]) -> u64 {
+    let best:u64=0
+    for i in 1..values.len() {if values[i]<values[best] {best=i}}
+    best
+}
+fn characters(s:str) -> u64 {
+    let data:[u8]=s
+    let n:u64=0
+    for v in data {if v<128 || v>=192 {n+=1}}
+    n
+}
+struct ChoiceBatch {
+    ids:Vec<u16> = [], cu:Vec<i32> = [0i32], rows:Vec<i32> = [],labels:Vec<u16> = []
+    stops:Vec<u64> = [],lengths:Vec<u64> = [],options:Vec<u64> = [],answers:Vec<u64> = []
+}
+fn join_option(t:Lexicon,mut b:ChoiceBatch,prompt:str,suffix:str) fails {Problem} {
+    let context=std.text.trim_end(prompt)
+    let tokens=encode_text(t,"$prompt $suffix")
+    let cut=encode_text(t,context).len()
+    check(tokens.len()>cut && cut>0 && tokens.len()<=2048,"Empty or overlength choice")?
+    for j in 0..tokens.len()-1u64 {
+        if j+1u64>=cut {
+            b.rows.push(b.ids.len().to_i32())
+            b.labels.push(tokens[j+1u64])
+        }
+        b.ids.push(tokens[j])
+    }
+    b.cu.push(b.ids.len().to_i32())
+    b.stops.push(b.rows.len())
+    b.lengths.push(maxn(1,characters(suffix)))
+}
+fn pack_choice(t:Lexicon,row:std.json.DocNode,mut b:ChoiceBatch) fails {Problem} {
+    let .Some(choices)=row.get("choices") else {fail .Invalid {msg:"No answer options"}}
+    let gold=std.num.parse_u64(field(row,"a")) ?? NONE
+    check(choices.len()>=2 && gold<choices.len(),"Bad answer key")?
+    let wino=field(row,"task")=="winogrande"
+    let q=field(row,"q")
+    let it=choices.elems()
+    while it.next(choices) is .Some(v) {
+        let s=v.as_str() ?? fail .Invalid {msg:"Non-string option"}
+        if wino {join_option(t,mut b,s,q)?}
+        else {join_option(t,mut b,q,s)?}
+    }
+    b.options.push(b.stops.len());b.answers.push(gold)
+}
+fn evidence_line(f:std.os.Fd,s:str) needs {std.sys.Fs} fails {std.sys.IoError} {
+    std.sys.Fs.write_all(f,"$s\n")?
+}
+fn choice_results(b:ChoiceBatch,mut r:Result,f:std.os.Fd) needs {Post,std.sys.Fs} fails {Problem,std.sys.IoError} {
+    if b.answers.is_empty() {return}
+    let n=b.rows.len()
+    let loss=Vec.filled(n,0.0f32)
+    check(b.ids.len()<=TUNE_BATCH && n>0 && Post.score(b.ids.view_of(),b.cu.view_of(),b.rows.view_of(),b.labels.view_of(),mut loss.slice_mut(0,n))==0,"CUDA choice scoring failed")?
+    let i:u64=0
+    let begin:u64=0
+    for j in 0..b.options.len() {
+        let raw:Vec<f64> = []
+        let scaled:Vec<f64> = []
+        for v in begin..b.options[j] {
+            let sum=0.0
+            while i<b.stops[v] {sum+=loss[i].to_f64();i+=1}
+            check(finite(sum),"Invalid option score")?
+            raw.push(sum);scaled.push(sum/b.lengths[v].to_f64())
+        }
+        let match_raw=first_min(raw.view_of())
+        let match_norm=first_min(scaled.view_of())
+        if match_raw==b.answers[j] {r.hits+=1}
+        if match_norm==b.answers[j] {r.norm+=1}
+        evidence_line(f,"{\"task\":\"${r.task}\",\"i\":${r.n},\"prediction\":$match_raw,\"normalized\":$match_norm,\"nll\":${json(raw)}}")?
+        r.n+=1;begin=b.options[j]
+    }
+}
+fn choices(t:Lexicon,path:str,dev:bool,mut results:Vec<Result>,f:std.os.Fd) needs {Post,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let lines=json_lines(path)?
+    for task in 2..8u64 {
+        let b=ChoiceBatch {}
+        let r=Result {task:SUITE[task].clone()}
+        for line in lines {
+            let doc=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Invalid choice row"}
+            let row=doc.root()
+            if field(row,"task")!=r.task {continue}
+            let .Some(opts)=row.get("choices") else {fail .Invalid {msg:"No answer options"}}
+            let count=opts.len()
+            if b.ids.len()+2048u64*count>TUNE_BATCH {
+                choice_results(b,mut r,f)?
+                b=ChoiceBatch {}
+            }
+            pack_choice(t,row,mut b)?
+        }
+        choice_results(b,mut r,f)?
+        check(r.n==(if dev {DEV_N[task-2u64]}else{EXAM_N[task]}),"Wrong sample count on ${r.task}")?
+        log_line(json(r))?
+        results.push(move r)
+    }
+}

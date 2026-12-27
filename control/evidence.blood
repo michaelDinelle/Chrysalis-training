@@ -160,7 +160,7 @@ fn evidence(root:str,g:Series,c:Cohort) needs {std.sys.Fs} fails {Problem} {
         let values=score_fields(path)?
         for j in 0..6u64 { check(values[j]==score_text(r,j),"Scorer output mismatch")? }
         let at=plain_file("$path/scores")?.modified.ns
-        for f in checkpoint_files(r) {
+        for f in required_parts(root,r)? {
             if has("$path/$f") { check(plain_file("$path/$f")?.modified.ns<=at,"Scores predate snapshot")? }
         }
     }

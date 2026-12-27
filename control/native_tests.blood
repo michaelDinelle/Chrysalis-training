@@ -133,3 +133,25 @@ test "staging the three original references reproduces the frozen source when av
         }
     }
 }
+
+test "an independent reader sees the running ID only while the training lease is held" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("lab-lease")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let root=std.r#test.TempDir.path(td)
+        let lock=trial_file(root)?
+        defer {std.sys.Fs.close(move lock) ?? ()}
+        let id="20261227T000000Z-aabbcc"
+        std.sys.Fs.write_all(lock,id)?
+        assert live_id(root)==""
+        std.sys.Fs.lock(lock,.RangeExclusive {start:0,len:1})?
+        assert live_id(root)==id
+        std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?
+        let other=invoke("flock",["-n","$root/logs/trial.lock","true"],"")?
+        assert other.status==std.sys.Exit.Code(1u8)
+        std.sys.Fs.lock(lock,.RangeUnlock {start:0,len:1})?
+        std.sys.Fs.lock(lock,.Unlock)?
+        assert live_id(root)==""
+        let _=command("flock",["-n","$root/logs/trial.lock","true"],"")?
+    }
+}

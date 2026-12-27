@@ -30,41 +30,44 @@ Workspace {
         "std","pkg/verify","pkg/abi","pkg/html","pkg/ui","pkg/ui/tokens","pkg/ui/authority",
         "pkg/ui/doc","pkg/ui/handoff","pkg/ui/render_plan","pkg/ui/web","pkg/board",
         "pkg/http","pkg/tls","pkg/tls/io","pkg/schedule","pkg/snappy","pkg/parquet","pkg/regex",
-        "pkg/packing","pkg/lab","pkg/worker"
+        "pkg/packing","pkg/lab","pkg/worker","pkg/tune"
     ]
 }
 WORK
-for pkg in lab board packing worker;do
+for pkg in lab board packing worker tune;do
     mkdir -p "pkg/$pkg"
     rm -f "pkg/$pkg/"*.blood
 done
-cp "$root/control/"*.blood pkg/lab/
+cp "$root/control/"*.blood "$root/post/"*.blood pkg/lab/
+cp "$root/post/worker/"*.blood pkg/tune/
 for file in "$root/prep/"*.blood;do
     if [[ $file == */columns.blood ]];then cp "$file" pkg/parquet/chrysalis.blood;else cp "$file" pkg/lab/;fi
 done
-cp "$root/dashboard/"*.blood "$root/playground/playground.blood" pkg/board/
+cp "$root/dashboard/"*.blood pkg/board/
 cp "$root/playground/worker/"*.blood pkg/worker/
 # Embed the unchanged standalone packer as a direct Blood dependency.
 sed '/toolchain:/d;s/"prep_\*", //' "$root/prep/packing/package.blood" >pkg/packing/package.blood
 sed '/^@export/d;s/^priv extern service Zlib/pub extern service Zlib/' "$root/prep/packing/pack.blood" >pkg/packing/pack.blood
-mkdir -p pkg/{worker,lab}/lib
+mkdir -p pkg/{worker,lab,tune}/lib
 cp "$root/lib/libchcuda.so" pkg/worker/lib/
+cp "$root/lib/libchcuda.so" pkg/tune/lib/
 cp -L /lib/x86_64-linux-gnu/libzstd.so.1 pkg/lab/lib/libzstd.so
 
 # Supply the SDK's frame ABI intact, dispatching through our ui.App model.
 sed -e 's/namespace preview/namespace board/' -e 's/\.step_with(/.step(/;s/\.edit_with(/.edit(/;s/, draw, on)/)/' \
     tools/ui-preview/frame.blood >pkg/board/frame.blood
 blood_cmd(){ blood --db db "$@"; }
-if [[ ! -f .loaded ]];then blood_cmd load .;touch .loaded;fi
+if [[ ! -f .loaded-tune ]];then blood_cmd load .;touch .loaded-tune;fi
 if [[ ${1:-} == test ]];then
     export CH_TEST_INPUTS="${CH_TEST_INPUTS:-$root}"
     if [[ -s "$root/.cache/nanochat-d6/src/scripts/clocked.py" ]];then export CH_TEST_ARCHIVES="$root";fi
     blood_cmd test pkg/lab/ pkg/board/ pkg/packing/ --engine native --timeout 90
     exit
 fi
-mkdir -p out/dashboard out/playground browser
+mkdir -p out/dashboard browser
 blood_cmd build lab.main -o lab
 blood_cmd build worker.main -o out/infer
+blood_cmd build tune.main -o out/tune
 blood_cmd build board --cdylib --target wasm32-unknown-unknown --opt z --lto full -o out/board.wasm
 cp pkg/ui/web/js/{abi,render,trap}.js browser/
 # Keep the first-party host. Expose only our application exports and its
@@ -72,21 +75,17 @@ cp pkg/ui/web/js/{abi,render,trap}.js browser/
 sed -e '/get dead() { return dead }/i\    e, handle,' -e 's/WebAssembly.instantiate(bytes/WebAssembly.instantiateStreaming(bytes/' \
     pkg/ui/web/js/window.js >browser/window.js
 printf '\nexport { createStrokePainter }\n' >>browser/render.js
-cp "$root/dashboard/"*.js "$root/playground/play.js" browser/
+cp "$root/dashboard/"*.js browser/
 cat LICENSE UNICODE-LICENSE.txt THIRD-PARTY-NOTICES.md >out/Blood-LICENSE.txt
 cp "$root/dashboard/logo.svg" out/dashboard/
-for app in dashboard playground;do
-    cp "$root/$app/"{index.html,styles.css} "out/$app/"
-    script=main
-    if [[ $app == playground ]];then script=play;fi
-    esbuild "browser/$script.js" --bundle --minify --format=esm --target=es2022 --charset=utf8 --outfile="out/$app/$script.js"
-done
+cp "$root/dashboard/"{index.html,styles.css} out/dashboard/
+esbuild browser/main.js --bundle --minify --format=esm --target=es2022 --charset=utf8 --outfile=out/dashboard/main.js
 # Static compression is outside the serving and training paths.
-for f in out/board.wasm out/*/*.{html,js,css,svg};do
+for f in out/board.wasm out/dashboard/*.{html,js,css,svg};do
     if [[ -f $f ]];then brotli -q 11 -f -k "$f";fi
 done
-mkdir -p "$root/.cache/app/"{dashboard,playground}
-for f in out/{infer,board.wasm,board.wasm.br,Blood-LICENSE.txt} out/*/*;do
+mkdir -p "$root/.cache/app/dashboard"
+for f in out/{infer,tune,board.wasm,board.wasm.br,Blood-LICENSE.txt} out/dashboard/*;do
     dest="$root/.cache/app/${f#out/}"
     cp -p "$f" "$dest.tmp" && mv -f "$dest.tmp" "$dest"
 done

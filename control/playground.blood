@@ -51,15 +51,52 @@ fn available_model(root:str) -> Option<Row> needs {std.sys.Fs} fails {Problem} {
     r
 }
 @derive(std.Json)
-struct Listing { id:str,object:str="model",owned_by:str="chrysalis",title:str,created:i64,step:u64,tokens:u64,core:f64 }
+struct Listing {
+    id:str,object:str="model",owned_by:str="chrysalis",title:str,created:i64,
+    step:u64,tokens:u64,core:Option<f64> = .None,champion:bool,stage:str,available:bool,recipe:str
+}
+fn inference_rows(b:Book) -> Vec<Row> {
+    let rows:Vec<Row> = []
+    let winner=selected(b)
+    if winner is .Some(r) {rows.push(r.clone())}
+    if b.matched {
+        let d=decide(b,cohort(b))
+        for i in d.ordered {
+            let r:view Row=b.series[i].rows[3]
+            if is_reference(r) || r.status!="revision" || i==d.best[3] {continue}
+            rows.push(r.to_owned())
+        }
+    }
+    for post in b.post {
+        let s:view TuneState=post.state
+        if !fitted(s.stage) {continue}
+        rows.push(Row {run:s.id.clone(),status:s.stage.clone(),engine:"native",recipe:s.recipe.clone(),
+            protocol:RELEASE,source:"runs/${s.id}/source",checkpoint:"runs/${s.id}/final",steps:"${s.step}",tokens:"${s.slots}"})
+    }
+    rows
+}
+fn inference_row(b:Book,id:str) -> Row fails {Problem} {
+    for r in inference_rows(b) {if "${r.run}/final"==id {return r.clone()}}
+    fail .Invalid {msg:"Unknown checkpoint. Refresh the list."}
+}
 fn models(root:str) -> http.Response needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     let data:Vec<Listing> = []
-    if available_model(root)? is .Some(r) {
-        let st=std.sys.Fs.stat("$root/${r.checkpoint}")?
-        data.push(Listing {id:"${r.run}/final",title:"Chrysalis ${r.revision} · champion",created:st.modified.ns/1000000000i64,
-            step:integer(r.steps),tokens:integer(r.tokens),core:decimal(r.core)})
+    let b=ledger(root)?
+    let champ=selected(b).unwrap_or(Row {}).run
+    for r in inference_rows(b) {
+        let intact=try {
+            let _=available(root,r)?
+            if r.protocol!="" {directory("$root/${r.source}")?}
+            true
+        } catch {_=>false}
+        let phase=if r.protocol==RELEASE {r.status.clone()}else{"base"}
+        let tag=if phase=="sft" {"Supervised"}else if phase=="rl" {"RL"}else{r.revision.clone()}
+        let title=if phase=="base" {"Chrysalis $tag"}else{"Chrysalis 1 · $tag"}
+        data.push(Listing {id:"${r.run}/final",title:move title,created:timestamp(r.run).to_i64(),champion:champ==r.run,stage:phase,
+            core:if r.core!="" {.Some(decimal(r.core))}else{.None},recipe:r.recipe.clone(),step:integer(r.steps),tokens:integer(r.tokens),available:intact})
     }
-    let body="{\"object\":\"list\",\"data\":${json(data)},\"device\":\"cuda\",\"sampling\":${sampler_config()}}"
+    let busy=live_id(root)!="" || live_post(root)!=""
+    let body="{\"object\":\"list\",\"data\":${json(data)},\"device\":\"cuda\",\"reserved\":$busy,\"sampling\":${sampler_config()}}"
     http.Response.text(200,move body).with_content_type("application/json").with_header("Cache-Control","no-store")
 }
 fn worker_args(root:str,row:Row) -> std.sys.Command needs {std.sys.Fs,std.sys.Env} fails {Problem} {
@@ -67,7 +104,7 @@ fn worker_args(root:str,row:Row) -> std.sys.Command needs {std.sys.Fs,std.sys.En
     let source="$root/${row.source}"
     let archive=historical(row.engine) || row.protocol==""
     let seconds=if row.protocol=="" {"300"}else{"3600"}
-    let at=if row.protocol=="" {""}else{"3600"}
+    let at=if row.protocol=="" || row.protocol==RELEASE {""}else{"3600"}
     let args:Vec<str> = ["--pdeathsig","SIGKILL","--"]
     if archive {
         args.push("$root/.venv/bin/python");args.push("-IBu");args.push("-c");args.push(PAST_INFER.clone())
@@ -104,8 +141,8 @@ fn lock_gpu(root:str) -> std.os.Fd from {} needs {std.sys.Fs} fails {std.sys.IoE
 fn request_job(root:str,req:http.Request,id:http.ConnId,q:std.sync.Shared<std.sync.Mutex<Queue>>) -> Option<http.Response>
     needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Random,std.sys.Clock} fails {std.sys.IoError,Problem} {
     let host=req.header("host") ?? ""
-    let port=std.sys.Env.var("CH_PLAY_PORT") ?? "8688"
-    if !(host=="localhost:$port" || host=="127.0.0.1:$port" || host=="localhost:8687" || host=="127.0.0.1:8687") ||
+    let port=std.sys.Env.var("CH_DASH_PORT") ?? "8686"
+    if !(host=="localhost:$port" || host=="127.0.0.1:$port") ||
         (req.header("origin") ?? "http://$host")!="http://$host" {return .Some(api_error(403,"Local playground only"))}
     let seed=std.sys.Random.bytes(4) ?? fail Problem.Invalid {msg:"Random seed unavailable"}
     let job=try {parse_job(req.body_bytes(),std.bytes.load_u32_le(seed.view_of(),0))?}
@@ -115,8 +152,8 @@ fn request_job(root:str,req:http.Request,id:http.ConnId,q:std.sync.Shared<std.sy
     defer {std.sys.Fs.close(move gpu) ?? ()}
     let guard=try {guard_generation(root)?} catch {_=>return .Some(api_error(409,"Generation already in progress"))}
     defer {std.sys.Fs.close(move guard) ?? ()}
-    let .Some(model)=available_model(root)? else {return .Some(api_error(404,"No champion available"))}
-    if "${model.run}/final"!=job.model {return .Some(api_error(404,"Refresh the champion list"))}
+    let model=try {inference_row(ledger(root)?,job.model)?} catch {_=>return .Some(api_error(404,"Unknown checkpoint. Refresh the list."))}
+    let _=available(root,model)?
     job.steps=integer(model.steps);job.tokens=integer(model.tokens);job.start=(now()*1000.0).to_u64()
     let work=Pending {id,command:worker_args(root,model)?,input:json(job)}
     if job.stream {
@@ -128,13 +165,15 @@ fn request_job(root:str,req:http.Request,id:http.ConnId,q:std.sync.Shared<std.sy
     if result.stdout=="" {return .Some(api_error(500,"Inference worker exited"))}
     .Some(http.Response.text(if result.status==std.sys.Exit.Code(0u8) {200}else{500},result.stdout).with_content_type("application/json"))
 }
-layer Playground(q:std.sync.Shared<std.sync.Mutex<Queue>>):http.StreamApp
+layer Dashboard(q:std.sync.Shared<std.sync.Mutex<Queue>>):http.StreamApp
     needs {std.sys.Net,std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random} {
     fn routes(mut b:http.RouterBuilder) fails {http.RouteConflict} {
         b.add(.Get,"/",0)?
         b.add(.Get,"/v1/models",1)?
         b.add_stream(.Post,"/v1/completions",2)?
         b.add(.Get,"/{asset}",3)?
+        b.add(.Get,"/api/state",4)?
+        b.add(.Delete,"/api/runs/{id}",5)?
     }
     fn check_head(req:http.Request) -> http.HeadVerdict {http.HeadVerdict.for_head(req.head)}
     fn handle(id:http.ConnId,mut req:http.Request,date:[u8],close:bool,mut tx:std.bytes.Bytes) -> http.StreamAction {
@@ -143,7 +182,9 @@ layer Playground(q:std.sync.Shared<std.sync.Mutex<Queue>>):http.StreamApp
             if http.unmatched_response(req) is .Some(r) {.Some(r.clone())}
             else if req.route_id==1 {.Some(models(root)?)}
             else if req.route_id==2 {request_job(root,req,id,q)?}
-            else {.Some(asset(req,"playground"))}
+            else if req.route_id==4 {.Some(state_reply(root,req)?)}
+            else if req.route_id==5 {.Some(deletion(root,req))}
+            else {.Some(asset(req))}
         } catch {
             Problem.Invalid {msg}=>.Some(api_error(503,msg))
             std.sys.IoError {..}=>.Some(api_error(503,"Model unavailable"))
@@ -197,11 +238,11 @@ fn streamed(mut reactor:http.Reactor,transport:http.SocketTransport,router:http.
         catch {e=>{child.abort();fail e}}
     if finished {let _=child.wait()?} else {child.abort()}
 }
-fn playback(port:u16) needs {std.sys.Net,std.sys.Poll,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Fs,std.sys.Env}
+fn playback(port:u16,tick: |u64| -> ()) needs {std.sys.Net,std.sys.Poll,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Fs,std.sys.Env}
     fails {std.sys.IoError,http.RouteConflict} {
     let q=std.sync.Shared.new_mutex<Queue>(Queue {})
     defer std.sync.Shared.release_mutex(move q)
-    provide { Playground(q) } {
+    provide { Dashboard(q) } {
         let router=http.compile_stream_app()?
         let socket=http.listen(port)?
         defer {std.sys.Net.close(move socket) ?? ()}
@@ -212,7 +253,8 @@ fn playback(port:u16) needs {std.sys.Net,std.sys.Poll,std.sys.Process,std.sys.Cl
         defer {r.close_sockets(t)}
         let cache=http.DateCache.new()
         while !r.is_drained() {
-            r.wait(std.sys.Clock.now()/1000000u64)?
+            r.wait_capped(cache.now().ms,500)?
+            tick(cache.now().ms)
             r.dispatch_stream_service_sockets(t,router,cache.now())?
             let pending=std.sync.Shared.with_mutex(q,{mut s=>s.work.take()})
             if pending is .Some(work) {

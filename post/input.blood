@@ -1,0 +1,100 @@
+namespace lab
+
+// Math examples, held-out prompts and SFT examples share one format. The
+// label is appended AFTER encoding the prompt, never to generation inputs.
+fn math_prompt(q:str) -> str { "Question: $q\nAnswer:" }
+fn boxed(s:str) -> str {
+    let key="\\boxed{"
+    let at=std.text.rfind(s,key) ?? NONE
+    if at==NONE {return ""}
+    let first=at+key.len()
+    let level:u64=1
+    for i in first..s.len() {
+        let b=std.text.byte(s,i)
+        if b=='{' {level+=1}
+        if b=='}' {
+            level-=1
+            if level==0 {return std.text.trim(s[first..i])}
+        }
+    }
+    ""
+}
+fn math_gold(v:std.json.DocNode) -> str {
+    let s=field(v,"gold")
+    if s!="" {std.text.trim(s)} else {boxed(field(v,"a"))}
+}
+fn instruction(v:std.json.DocNode) -> (str,str) {
+    let q=field(v,"q")
+    let a=std.text.trim(field(v,"a"))
+    if q=="" || a=="" {return ("","")}
+    match field(v,"kind") {
+        "gsm"|"math"=>{
+            let gold=math_gold(v)
+            if gold=="" || std.text.contains(gold,"\n") {return ("","")}
+            return (math_prompt(q)," $a\n#### $gold")
+        }
+        "short"|"context"=>return (q," $a")
+        "chat"=>return ("User: $q\nAssistant:"," $a")
+        "explain"=>return ("User: $q\nAssistant:"," $a")
+        _=>return ("","")
+    }
+}
+fn new_guard() -> Guard {
+    let n=1u64<<22u64
+    Guard {words:Vec.filled(n,0u64),counts:Vec.filled(n,0u32)}
+}
+fn guard_prompts(mut g:Guard,path:str) needs {std.sys.Fs} fails {Problem} {
+    for line in json_lines(path)? {
+        let doc=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Invalid exclusion row"}
+        let row=doc.root()
+        g.row+=1
+        let _=text_match(mut g,field(row,"q"),g.row)?
+        if row.get("choices") is .Some(c) {index_text(mut g,c)?}
+    }
+}
+fn prepare_post(root:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let dir="$root/.cache/post"
+    let t=lexicon(root)?
+    let g=exclusions(root)?
+    add_holdout(root,t,mut g,true)?
+    guard_prompts(mut g,"$dir/exam.jsonl")?
+    guard_prompts(mut g,"$dir/choice-dev.jsonl")?
+    let excluded=new_guard()
+    guard_prompts(mut excluded,"$dir/dev.jsonl")?
+    guard_prompts(mut excluded,"$dir/rl.jsonl")?
+    for split in ["dev","rl","source","variants","conversation","explain"] {
+        let eval=split=="dev" || split=="rl"
+        let skipped:u64=0
+        let count:u64=0
+        let raw=std.bytes.Bytes.new()
+        let targets:u64=0
+        for line in json_lines("$dir/$split.jsonl")? {
+            let doc=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Malformed instruction"}
+            let row=doc.root()
+            let (q,a)=instruction(row)
+            let text="$q$a"
+            if q=="" || text_match(mut g,text,0)? || (!eval && text_match(mut excluded,text,0)?) {
+                skipped+=1;continue
+            }
+            let x=encode_text(t,q)
+            let y=encode_text(t,a)
+            let n=x.len()+y.len()
+            if n>2048 || y.len()<2 || token_match(mut g,x.view_of(),false)? || token_match(mut g,y.view_of(),false)? {
+                skipped+=1;continue
+            }
+            if eval {
+                raw.push_bytes(line);raw.push_bytes("\n")
+            } else {
+                raw.push_u16_le(x.len().to_u16());raw.push_u16_le(n.to_u16())
+                for v in x {raw.push_u16_le(v)}
+                for j in 1..y.len() {raw.push_u16_le(y[j])}
+                raw.push_u16_le(0)
+            }
+            count+=1;targets+=y.len()
+        }
+        check(count>0,"No usable $split rows")?
+        let suffix=if eval {"clean"}else{"pack"}
+        std.sys.Fs.write_atomic("$dir/$split.$suffix",raw.view_of())?
+        log_line("$split  kept=$count  filtered=$skipped  supervised=$targets")?
+    }
+}

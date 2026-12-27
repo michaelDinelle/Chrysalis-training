@@ -1,0 +1,147 @@
+namespace board
+
+fn stage_name(key:str) -> str {
+    match key {
+        "sft"=>"Supervised fine-tuning"
+        "rl"=>"Reinforcement learning"
+        "dev"=>"Development evaluation"
+        "bench"=>"Frozen comparison"
+        _=>"Post-training"
+    }
+}
+fn active_stage(state:std.json.DocNode) -> str {
+    if state.get("post") is .Some(entries) && entries.at(0) is .Some(top) &&
+        top.get("state") is .Some(st) && !flag(st,"finished") {return stage_name(field(st,"stage"))}
+    "idle"
+}
+fn short_id(x:str) -> str {if x.len()>6 {esc(x[x.len()-6u64..x.len()].clone())}else{"—"}}
+fn percentage(h:f64,n:f64) -> str {if n>0.0 && ok(h) { "${fixed(100.0*h/n,2)}%" }else{"—"}}
+fn stage_panel(p:std.json.DocNode,s:std.json.DocNode,pick:str) -> str {
+    let key=field(s,"stage")
+    let id=field(s,"id")
+    let done=flag(s,"finished")
+    let state=if done {"Complete"}else{"Live"}
+    let fit=key=="sft" || key=="rl"
+    let total=num(s,"total")
+    let seen=num(s,"seen")
+    let samples=num(s,"samples")
+    let elapsed=num(s,"elapsed")
+    let actual=if key=="bench" {samples}else{seen}
+    let goal=if key=="bench" {total*9.0}else{total}
+    let label=if fit {"examples"}else if key=="bench" {"generations"}else{"math prompts"}
+    let title=stage_name(key)
+    let amount=if goal>0.0 { "${group(actual)} / ${group(goal)}" } else {"Loading"}
+    let pct=if goal>0.0 {fixed(clip(100.0*actual/goal,0.0,100.0),1)}else{"0"}
+    let result="<section class='panel savedpoints after'><div class='heading'><h3>Post-training</h3><span class='signal push'><i class='dot'></i>$state</span>${trash(p,false)}</div>"
+    result.push("<h1>$title</h1><div class='runid' title='${esc(id)}'>Chrysalis 1 · ${short_id(id)} · parent ${short_id(field(s,"parent"))}</div>")
+    result.push("<div class='meter'><b>$amount</b><span>$label</span></div><div class='track'><i style='width:$pct%'></i></div><div class='vitals'>")
+    result.push(vital("Elapsed",stamp(elapsed)))
+    if fit {
+        result.push(vital("Updates",group(num(s,"step"))))
+        result.push(vital(if key=="rl" {"Rewarded"}else{"Targets"},if key=="rl" {percentage(num(s,"correct"),samples)}else{group(num(s,"targets"))}))
+    } else {
+        result.push(vital("Generated",group(num(s,"targets"))))
+        result.push(vital("Checks",if done {"8 / 8"}else if seen==total && total>0.0 && goal==actual {"Choices"}else{"Math"}))
+    }
+    result.push("</div>$pick</section>")
+    result
+}
+fn stage_detail(name:str,value:str) -> str {
+    "<div><span>$name</span><b>$value</b></div>"
+}
+fn stage_stats(s:std.json.DocNode,r:f64) -> str {
+    let key=field(s,"stage")
+    let fit=key=="sft" || key=="rl"
+    let v="<section class='panel savedpoints'><div class='heading'><h3>${if fit {"Training details"}else{"Evaluation details"}}</h3></div><div class='stagefacts'>"
+    if fit {
+        v.push(stage_detail("Input positions",group(num(s,"slots"))))
+        v.push(stage_detail(if key=="sft" {"Response targets"}else{"Credited tokens"},group(num(s,"targets"))))
+        if key=="rl" {v.push(stage_detail("Mixed reward groups",group(num(s,"groups"))))}
+        else {v.push(stage_detail("Objective","Response loss"))}
+    } else {
+        v.push(stage_detail("Split",if key=="bench" {"Official"}else{"Development"}))
+        v.push(stage_detail("Decoding",if key=="bench" {"Greedy + 8 samples"}else{"Greedy"}))
+        v.push(stage_detail("Multiple choice","Full vocabulary"))
+    }
+    if r>0.0 {
+        let cost=fixed(num(s,"elapsed")*r/3600.0,3)
+        v.push(stage_detail("Stage cost","USD $cost"))
+    }
+    v.push("</div><p class='foot'>Separate from the one-hour pretraining records.</p></section>")
+    v
+}
+fn stage_scores(mut page:Page,list:std.json.DocNode,exam:bool) {
+    if list.len()!=8 {return}
+    let names=["GSM8K","MATH-500","ARC-Challenge","SciQ","ARC-Easy","WinoGrande","HellaSwag","PIQA"]
+    let label=if exam {"Official evaluation"}else{"Development split"}
+    page.body.push("<div class='section'><h2>$label</h2><span>Higher is better</span></div><div class='scorecards'>")
+    for i in 0..8u64 {
+        let .Some(r)=list.at(i) else {continue}
+        let scaled=i==2 || i==6
+        let k=if scaled {"norm"}else{"hits"}
+        let h=num(r,k);let n=num(r,"n")
+        let unit=if i<2 {"greedy"}else if scaled {"normalized"}else{"accuracy"}
+        page.body.push("<section class='panel'><div class='heading'><h3>${names[i]}</h3><span class='caption push'>$unit</span></div><strong>${percentage(h,n)}</strong><div class='track'><i style='width:${percentage(h,n)}'></i></div><small>${group(h)} / ${group(n)}</small>")
+        if i<2 && exam {
+            page.body.push("<small>Vote @ 8 · ${percentage(num(r,"vote8"),n)}</small>")
+            if i==1 { page.body.push("<small>Pass @ 8 · ${percentage(num(r,"pass8"),n)}</small>") }
+        } else if i>1 && i!=5 {
+            let second=if scaled {"hits"}else{"norm"}
+            let title=if scaled {"Raw"}else{"Normalized"}
+            page.body.push("<small>$title · ${percentage(num(r,second),n)}</small>")
+        }
+        page.body.push("</section>")
+    }
+    page.body.push("</div>")
+}
+fn post_card(state:std.json.DocNode,opt:Options) -> str {
+    if state.get("post") is .Some(rows) && rows.len()>0 {
+        let selected=find(rows,"name",opt.post_id)
+        let .Some(p)=(if selected.is_some() {selected}else{rows.at(0)}) else {return ""}
+        let .Some(s)=p.get("state") else {return ""}
+        let picker="<select class='trace' aria-label='Post-training stage' data-option='post'>"
+        picker.push(option("","Follow latest stage",!selected.is_some()))
+        let it=rows.elems()
+        while it.next(rows) is .Some(x) {
+            let .Some(y)=x.get("state") else {continue}
+            let id=field(y,"id")
+            let label="${stage_name(field(y,"stage"))} · ${field(y,"recipe")} · ${short_id(id)}"
+            picker.push(option(id,label,id==opt.post_id))
+        }
+        picker.push("</select>")
+        return stage_panel(p,s,picker)
+    }
+    let s="<section class='panel savedpoints after'><div class='heading'><h3>Post-training</h3><span class='caption push'>Not started</span></div><div class='checkpointlist'>"
+    for name in ["Supervised fine-tuning","Development evaluation","Reinforcement learning","Frozen comparison"] {
+        s.push("<div><i></i><b>$name</b><code>—</code></div>")
+    }
+    s.push("</div><div class='ledgerline'><span>Chrysalis 1</span><span>Awaiting weights</span></div></section>")
+    s
+}
+fn post_page(mut page:Page,state:std.json.DocNode,opt:Options) {
+    let .Some(rows)=state.get("post") else {return}
+    let selected=find(rows,"name",opt.post_id)
+    let .Some(p)=(if selected.is_some() {selected}else{rows.at(0)}) else {return}
+    let .Some(s)=p.get("state") else {return}
+    let key=field(s,"stage")
+    if key=="sft" || key=="rl" {page.body.push("<div class='section'><h2>${stage_name(key)}</h2><span>${text(s,"recipe")} · ${short_id(field(s,"id"))}</span></div>")}
+    if key=="sft" || key=="rl" {
+        let rl=key=="rl"
+        let id=field(s,"id")
+        let title=if rl {"Rewarded samples"}else{"Response loss"}
+        let plot=Plot{id:title,axis:"min",link:id.clone()}
+        let line=Line{id:id.clone(),label:"${field(s,"recipe")} · ${short_id(id)}",rgb:0xed6094u32}
+        if p.get("trace") is .Some(ts) {
+            let points=ts.elems()
+            while points.next(ts) is .Some(v) {line.data.push(Pt{x:num(v,"minute"),y:num(v,"value")})}
+        }
+        add(mut plot,move line)
+        let unit=if rl {"%"}else{"nats / target"}
+        page.body.push("<div class='grid fit-grid'>")
+        card(mut page,move plot,unit,if rl {"Cumulative share of verified training answers."}else{"Assistant tokens only."},"","Waiting for a measured update.",false)
+        page.body.push(stage_stats(s,num(p,"rate")))
+        page.body.push("</div>")
+    } else if p.get("scores") is .Some(list) {
+        stage_scores(mut page,list,key=="bench")
+    }
+}

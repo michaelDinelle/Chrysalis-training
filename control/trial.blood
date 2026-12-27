@@ -192,7 +192,7 @@ fn measure(root:str,engine:str,id:str,tree:str,retry:bool) needs {std.sys.Fs,std
     let lock=trial_file(root)?
     defer {std.sys.Fs.close(move lock) ?? ()}
     std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?
-    std.sys.Fs.lock(lock,.RangeExclusive {start:0,len:0})?
+    std.sys.Fs.lock(lock,.RangeExclusive {start:0,len:1})?
     make_path("$root/runs")?
     if !retry { std.sys.Fs.create_dir_mode(path,448u32)? }
     directory(path)?

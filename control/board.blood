@@ -7,6 +7,7 @@ struct Board {
     protocol:str, choices:Vec<str> = [], verifying:bool=false
     champion:Option<str> = .None, records:std.json.Value, history:Vec<History> = []
     datasets:Vec<Dataset> = [], now:f64, gpu:str, price:f64, rental:Option<Quote>
+    post:Vec<PostView> = []
     runs:Vec<Run> = [], notices:Vec<Notice> = [], telemetry:Vec<Sample> = []
 }
 fn options(book:Book) -> Vec<str> {
@@ -55,6 +56,7 @@ fn project(root:str,book:Book,key:str,live:str,t:f64,override:str) -> Board need
     let rate=price(q,override)?
     let gpu=if q is .Some(qt) { qt.gpu.clone() } else { "?" }
     let out=Board {protocol:proto.clone(),choices:move choices,now:t,gpu:move gpu,price:rate,rental:move q,records:std.json.object().finish()}
+    out.post=post_view(root,book)
     let ns:Vec<Notice> = []
     if run_id(live) && index_of(book,live)==NONE && original_index(book,live)==NONE && folder("$root/runs/$live") {
         out.runs.push(make_run(root,live,[],book,rate,t,false,mut ns))
@@ -106,6 +108,8 @@ fn state_tag(root:str,protocol:str,live:str,b:Book) -> str needs {std.sys.Fs} {
     for p in ["results.tsv","runs/telemetry.jsonl",".cache/rental.json",".cache/v4/logs/independent-v4",".cache/v4/logs/independent-original"] {
         tag.push("-${snapshot_file("$root/$p")}")
     }
+    let job=live_post(root)
+    if job!="" {tag.push("-$job-${snapshot_file("$root/runs/$job/log.jsonl")}")}
     let ids:Vec<str> = []
     if run_id(live) { ids.push(live.clone()) }
     if protocol==LEGACY { for r in b.legacy { ids.push(r.run.clone()) } }

@@ -27,7 +27,7 @@ fn prune(root:str,id:str) -> u64 needs {std.sys.Fs} fails {Problem,std.sys.IoErr
         let r:view Row=g.rows[i]
         if r.checkpoint!="" { let _=available(root,r)?;continue }
         if i==3 || r.record_at_entry=="1" || (!is_reference(r) && beats(g,prefix,prior,i)) {continue}
-        for part in checkpoint_files(r) {
+        for part in required_parts(root,r)? {
             let raw="$root/runs/$id/at-${r.target_s}/$part"
             if has(raw) { discard.push(raw.clone()) }
             if has(packed(raw)) {discard.push(packed(raw))}
@@ -59,7 +59,7 @@ fn release_study(root:str,g:Series,c:Cohort) -> u64 needs {std.sys.Fs} fails {Pr
     check(!prefix.series.is_empty() && !plan.retain && plan.reason=="investigate","Earlier record or incomplete comparison")?
     let discard:Vec<str> = []
     for i in 0..3u64 {
-        for part in checkpoint_files(g.rows[i]) {
+        for part in required_parts(root,g.rows[i])? {
             discard.push(weight("$root/${g.rows[i].checkpoint}/$part")?)
         }
     }
@@ -70,7 +70,7 @@ fn compress_intermediate(root:str,g:Series,c:Cohort) -> u64 needs {std.sys.Fs,Ho
     let freed:u64=0
     for i in 0..3u64 {
         let r:view Row=g.rows[i]
-        for part in checkpoint_files(r) {
+        for part in required_parts(root,r)? {
             let file="$root/${r.checkpoint}/$part"
             if part=="meta.json" || !has(file) {continue}
             let original=plain_file(file)?.len

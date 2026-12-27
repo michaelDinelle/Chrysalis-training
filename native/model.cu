@@ -234,7 +234,7 @@ struct Model {
     B *logits_s=nullptr,*read_s=nullptr,*dlogits_s=nullptr,*dread_s=nullptr;
     bool sense_here(int i)const{return sense && i+1==(split?cut(passes):depth());}
     size_t params()const{return total+lex_parameters(lex)+lex_parameters(sense);}
-    bool training,weighted,graph_on,profile;
+    bool training,weighted,graph_on,profile,tuning=false;
     unsigned* micro_id=nullptr;
     float feature_drop=0,residual_drop=0;
     void drop(B* src,B* dst,int site,float rate){
@@ -377,6 +377,12 @@ struct Model {
             w->w=wt+w->off;w->master=master+w->off;
             if(!training)continue;
             w->grad=acc+w->off;
+            if(tuning){
+                // Full-weight Adam fine-tuning. Freeze balancing offsets on
+                // padded examples and keep sparse lookup tables unchanged.
+                w->lr=(w->kind==V3_SCALAR&&w!=&gate)?0.f:1.f;
+                w->decay=0.f;
+            }
             init_w<<<blocks(w->count()),256,0,s>>>(w->w,w->master,w->count(),w->sigma,unsigned(w->off));
             TRY(v3opt_add(opt,w->master,w->w,w->grad,w->r,w->c,w->kind,w->lr,w->decay));
         }
@@ -402,7 +408,7 @@ struct Model {
         {
             gates=arena.get<float>(m);prior=arena.get<float>(m);dg=arena.get<float>(m);
             pointer.allocate(arena,m,training,s);
-            int slots=training?1:localcp::W;
+            int slots=training&&!tuning?1:localcp::W;
             mem_id=arena.get<int>(m*slots);mem_p=arena.get<float>(m*slots);
             mem_target=arena.get<float>(m*ns);
         }
@@ -452,7 +458,8 @@ struct Model {
 
     void init(int mode){
         TRY(dist_init());
-        world=dist_world();rank=dist_rank();training=mode!=2;
+        world=dist_world();rank=dist_rank();training=mode!=2;tuning=mode==3;
+        fail_if(tuning&&world!=1,"post-training requires one device");
         out=env("CH_OUT");fail_if(out.empty(),"CH_OUT required");
         resume=env("CH_RESUME",out.c_str());
         if(rank==0)fs::create_directories(out);
@@ -528,6 +535,7 @@ struct Model {
         bag_factor=ef("CH_BAG_K",2.25f,1,8);
         shortlist=en("CH_K",12288,1024,VOC);
         full_start=ef("CH_FULL_START",.85f,.1f,1);
+        if(tuning)optimizer=V3_ADAM_ONLY;
         CU(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));
         prof.s=s;
         size_t all;CU(cudaMemGetInfo(&free_initial,&all));
@@ -562,6 +570,7 @@ struct Model {
                 if(level>=3&&split)kv4=make(stacked_kv,32.f);
                 fprintf(stderr,"NVFP4 level=%d (QKV and stacked KV), BF16 backward and routed experts\n",level);
             }
+            if(tuning)return;
             string path=env("CH_DATA","data/v4");
             data=v3_data_open(path.c_str(),rank,world,rows);
             fail_if(!data,"training loader: "+path);
@@ -779,7 +788,7 @@ struct Model {
         Head p{};
         p.n=nr;p.d=d;p.v=VOC;p.k=k;p.s=stride;
         p.h=h;p.w=decoder.w;p.y=y;
-        p.weight=training&&weighted&&stride>1?weights:nullptr;
+        p.weight=(tuning||(training&&weighted&&stride>1))?weights:nullptr;
         p.candidates=k==VOC?nullptr:cand;
         if(mix){
             p.gate=gates;p.memory=mem_target;p.mem_ids=mem_id;p.mem_probs=mem_p;
@@ -795,7 +804,7 @@ struct Model {
         if(training){
             sum_loss<<<blocks(n),256,0,s>>>(loss,metric,n,1.f/local);
             if(mix)gate_back<<<dim3(blocks(d+1,128),256),128,0,s>>>(h,gate.master,dg,grad,gate.grad,n,d);
-            if(mix)pointer.backward(blas,s,norm,n,x,y,mem_target,gates,dg,p.scale,grad_tmp,grad);
+            if(mix)pointer.backward(blas,s,norm,n,x,y,mem_target,gates,dg,p.scale,grad_tmp,grad,tuning?weights:nullptr);
         }
     }
     void begin(int st,int ph,int window,double pr,double mult){
@@ -937,6 +946,7 @@ struct Model {
                 double(en("CH_FP4",0,0,3)),double(micros),double(smooth),feature_drop,residual_drop};
     }
     string reading()const{
+        if(tuning)return resume;
         if(training)return resume+"/resume";
         const auto at=env("CH_AT","");
         return at.empty()?resume+"/final":resume+"/at-"+at;
@@ -949,7 +959,7 @@ struct Model {
         TRY(dist_sync(s));
         if(rank==0){
             string dst=out+(final?"/final":"/resume");
-            if(final&&c.seconds==3600){
+            if(final&&!tuning&&c.seconds==3600){
                 int horizon=0;
                 for(int h:{300,900,1800,3600})
                     if(counts[4]<uint64_t(h)*1000000000&&counts[1]>=uint64_t(h)*1000000000)horizon=h;
@@ -1012,7 +1022,8 @@ struct Model {
         fail_if(training&&world!=prior_world,"resume world size mismatch");
         read_device(f,master);
         cast_w<<<blocks(total),256,0,s>>>(wt,master,total);
-        if(training){
+        if(tuning)tsa=0;
+        if(training&&!tuning){
             auto expected=update_recipe(),saved=expected;
             f.read((char*)saved.data(),sizeof(saved));
             fail_if(saved!=expected,"optimizer or sampling recipe differs from checkpoint");
@@ -1032,8 +1043,8 @@ struct Model {
             fail_if(v3_data_step(data)!=int(counts[0]),"sampler step differs from optimizer step");
         }
         fail_if(f.peek()!=std::char_traits<char>::eof(),"trailing checkpoint bytes");
-        if(sense)TRY(lex_load(sense,(dir+"/sense").c_str(),counts[0]));
-        if(lex)TRY(lex_load(lex,(dir+"/lexical").c_str(),counts[0]));
+        if(sense)TRY(lex_load(sense,(dir+"/sense").c_str(),counts[0],tuning));
+        if(lex)TRY(lex_load(lex,(dir+"/lexical").c_str(),counts[0],tuning));
         TRY(dist_sync(s));
     }
 
@@ -1203,3 +1214,4 @@ int ch_logits(const int* tok,int n,float* scores){return guarded([=]{active->log
 int ch_evaluate(){return guarded([]{active->evaluate();});}
 int ch_close(){active.reset();return dist_close();}
 }
+#include "post.cuh"

@@ -31,16 +31,33 @@ fn checkpoint_files(r:Row) -> Vec<str> {
     else if r.protocol=="" || std.text.starts_with(r.engine,"historical-") { ["model.safetensors","meta.json"] }
     else { ["model","lexical","sense"] }
 }
+// Optional native planes are declared by the saved model, never inferred
+// from whatever files happen to remain on disk.
+fn required_parts(root:str,r:Row) -> Vec<str> needs {std.sys.Fs} fails {Problem} {
+    if historical(r.engine) || r.protocol=="" {return checkpoint_files(r)}
+    let base=if r.protocol==RELEASE {"final"}else{"at-${r.target_s}"}
+    let file="$root/runs/${r.run}/$base/model"
+    let f=try {std.sys.Fs.open(file,.ReadNonBlockNoFollow)?} catch {_=>return checkpoint_files(r)}
+    defer {std.sys.Fs.close(move f) ?? ()}
+    let h=std.bytes.Bytes.with_capacity(8)
+    if (std.sys.Fs.read_at(f,0,8,mut h) ?? 0u64)!=8 {return checkpoint_files(r)}
+    let tag=std.bytes.load_u64_le(h.view_of(),0)
+    if tag>>24u64!=0x4348525953u64 {return checkpoint_files(r)}
+    let out:Vec<str> = ["model"]
+    if tag&0x100u64!=0 {out.push("lexical")}
+    if tag&0x4000u64!=0 {out.push("sense")}
+    out
+}
 fn weight(base:str) -> str needs {std.sys.Fs} fails {Problem} {
     let path=if has(base) { base.clone() } else { packed(base) }
     let _=plain_file(path)?
     path
 }
 fn available(root:str,r:Row) -> str needs {std.sys.Fs} fails {Problem} {
-    let slot=if r.protocol=="" { "final" } else { "at-${r.target_s}" }
+    let slot=if r.protocol=="" || r.protocol==RELEASE { "final" } else { "at-${r.target_s}" }
     check(run_id(r.run) && r.checkpoint=="runs/${r.run}/$slot","Missing checkpoint for ${r.run}")?
     let dir="$root/${r.checkpoint}"
-    for f in checkpoint_files(r) { let _=weight("$dir/$f")? }
+    for f in required_parts(root,r)? { let _=weight("$dir/$f")? }
     dir
 }
 fn exactly(fd:std.os.Fd,at:u64,n:u64,mut dst:std.bytes.Bytes) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {

@@ -44,11 +44,12 @@ impl ui.App<Msg> for Model {
 }
 
 fn update(mut o: Options, cmd: str, x: str) {
-    if cmd=="Overview" || cmd=="Hardware" || cmd=="Data" || cmd=="Setup" {
+    if cmd=="Overview" || cmd=="Playground" || cmd=="Hardware" || cmd=="Data" || cmd=="Setup" {
         if o.tab!=cmd { o.tab=cmd.clone();o.trace="";o.selected_run="";o.log=false;o.axis="min";o.smooth=0.6;o.source=false;o.cumulative=false }
     }
     if cmd=="min" || cmd=="step" || cmd=="slots" { o.axis=cmd.clone() }
     if cmd=="trace" { o.trace=x.clone() }
+    if cmd=="post" {o.post_id=x.clone()}
     if cmd=="smooth" { o.smooth=clip(std.num.parse_f64(x) ?? 0.6,0.0,0.98) }
     if cmd=="log" { o.log=x=="true" }
     if cmd=="theme" { o.theme=if o.theme=="dark" { "light" } else { "dark" } }
@@ -66,9 +67,13 @@ fn render(mut s: Model) -> bool {
     let sel=select_runs(runs,state,s.opt,mut s.palette)
     let page=Page {}
     page.body=header(state,runs,sel,s.opt)
-    if runs.at(sel.hero) is .Some(r) {
+    if s.opt.tab=="Playground" {
+        s.timer=Clock {}
+        page.body.push("<div data-key='workspace' data-preserve data-console><div class='studio'><div class='flight'></div></div></div>")
+    } else if runs.at(sel.hero) is .Some(r) {
         s.timer=clock(r,num(state,"now"))
-        page.body.push(monitor(r,flag(state,"verifying"),s.timer,s.opt.online))
+        let post=if s.opt.tab=="Overview" && field(state,"protocol")=="fresh-60-v4" {post_card(state,s.opt)}else{""}
+        page.body.push(monitor(r,flag(state,"verifying"),s.timer,s.opt.online,post))
     } else {
         s.timer=Clock {}
         page.body.push("<section class='hero placeholder' aria-hidden='true'><div></div><div class='flight'></div><div></div></section>")
@@ -77,7 +82,7 @@ fn render(mut s: Model) -> bool {
     if s.opt.tab=="Setup" { setup(mut page,runs,sel) }
     else if s.opt.tab=="Hardware" { hardware(mut page,state,runs,sel) }
     else if s.opt.tab=="Data" { composition(mut page,state,runs,sel,s.opt) }
-    else { overview(mut page,state,runs,sel,s.opt) }
+    else if s.opt.tab!="Playground" { overview(mut page,state,runs,sel,s.opt) }
     let rate=hourly(num(state,"price"))
     let info=if rate!="" { "Rental $rate" } else { "Rental rate unavailable" }
     page.body.push("<footer>Updated ${local(num(state,"now"))} · $info · Drag to zoom, double-click to reset<span>Scores from results.tsv · traces from training logs</span></footer></main>")

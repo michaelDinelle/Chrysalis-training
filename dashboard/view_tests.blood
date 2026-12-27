@@ -98,3 +98,40 @@ test "short drag segments carry distance around corners and reduced motion clear
     waves(mut w,212.0,false,mut p)
     assert p[21]==0.0
 }
+
+test "one model catalog selects the pretraining champion and serializes two comparable requests" {
+    let p=Play {}
+    let _=play_command(mut p,"init",r#"{"prompt":{"text":"2+2?"},"sampling":{"seed":9}}"#,0)
+    let list=r#"{"data":[{"id":"sft/final","title":"Tuned","step":7,"tokens":90,"stage":"sft","available":true},{"id":"v1/final","title":"Base","step":1,"tokens":100,"champion":true,"available":true}],"reserved":false}"#
+    let _=play_command(mut p,"models",list,0)
+    assert p.a=="v1/final" && p.follow
+    let _=play_command(mut p,"question","",0)
+    let _=play_command(mut p,"b","sft/final",0)
+    let jobs=send_jobs(mut p)
+    assert p.outs.len()==2 && p.outs[0].model=="v1/final" && p.outs[1].model=="sft/final"
+    assert p.outs[0].prompt=="Question: 2+2?\nAnswer:" && p.outs[0].prompt==p.outs[1].prompt
+    assert std.text.contains(jobs,r#""seed":9"#)
+    let _=play_command(mut p,"cancel","",0)
+    let _=play_command(mut p,"models",std.text.replace(list,"\"reserved\":false","\"reserved\":true"),0)
+    assert !usable(p) && send_jobs(mut p)=="[]"
+    let _=play_command(mut p,"models",std.text.replace(list,"\"available\":true","\"available\":false"),0)
+    assert !usable(p) && send_jobs(mut p)=="[]"
+    assert std.text.contains(play_view(p),"Weights unavailable")
+}
+test "post training is separate from the pretraining record and exposes the measured trace" {
+    let d=std.json.Doc.parse(r#"{"post":[{"state":{"id":"20301225T000000Z-abac01","stage":"sft","step":5,"seen":100,"total":200,"elapsed":35,"targets":111,"recipe":"broad","finished":false},"trace":[{"minute":0.1,"value":2.1},{"minute":0.5,"value":1.7}]}]}"#)?
+    let p=Page {}
+    post_page(mut p,d.root(),Options {})
+    assert p.plots.len()==1 && p.plots[0].lines[0].data.len()==2
+    assert std.text.contains(p.body,"Supervised fine-tuning") && !std.text.contains(p.body,"Official evaluation")
+}
+
+test "Overview places post-training beside the pretraining card and keeps one butterfly" {
+    let m=Model {}
+    m.json=r#"{"protocol":"fresh-60-v4","now":10,"runs":[{"name":"20301225T000000Z-000011","status":"running","title":"Test run","protocol":"fresh-60-v4","steps":12,"params":30,"saved":[]}],"post":[]}"#
+    assert render(mut m)
+    assert std.text.contains(m.page.body,"Post-training</h3>")
+    assert !std.text.contains(m.page.body,"data-action='Post-training'")
+    assert std.text.contains(m.page.body,"class='horizons'")
+    assert std.text.split(m.page.body,"class='flight'").len()==2
+}

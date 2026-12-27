@@ -108,6 +108,13 @@ fn block_use(v:std.json.DocNode,stored:f64,m:Inspect) -> Option<Blocks> {
         let routed=e>0.0 && (i+1u64)%every.to_u64()==0
         let ff=if routed { e*(d+1.0)+2.0*d*w*k } else { 2.0*d*iff(num(v,"CH_FF"),3.0*d) }
         let block=4.0*d*d+ff+(if switches(v,"CH_PLE") { 256.0*d } else { 0.0 })
+        if switches(v,"CH_RELAY") {
+            let hybrid=switches(v,"CH_HSEQ")
+            let first=if hybrid {1u64}else{0u64}
+            let rec=hybrid && i%2==0 && i+1u64<layers.to_u64()
+            let mix=num(v,"CH_RELAY")==3.0 && i>first && !rec
+            block+=(if mix {2.0}else{1.0})*d*d/64.0
+        }
         base+=block
         if ix<cut { trunk+=block }
         if routed { inactive+=2.0*d*w*(e-k) }

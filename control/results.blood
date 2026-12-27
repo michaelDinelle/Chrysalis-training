@@ -35,6 +35,7 @@ struct Book {
     legacy:Vec<Row> = []
     matched:bool=true
     series:Vec<Series> = []
+    post:Vec<PostRecord> = []
 }
 struct Cohort {
     protocol:str
@@ -93,9 +94,15 @@ fn encode(r:Row,matched:bool) -> str {
 }
 fn dump(book:Book) -> str {
     let output=headed(book.matched)
-    output.push("\n")
-    for r in book.legacy { output.push(encode(r,book.matched));output.push("\n") }
-    for series in book.series { for r in series.rows { output.push(encode(r,true));output.push("\n") } }
+    let end=""
+    if !book.post.is_empty() {
+        output.push("\t$POST_COLS")
+        for _ in 0..POST_FIELDS {end.push("\t-")}
+    }
+    end.push("\n");output.push("\n")
+    for r in book.legacy {output.push(encode(r,book.matched));output.push(end)}
+    for series in book.series { for r in series.rows { output.push(encode(r,true));output.push(end) } }
+    for p in book.post {output.push(post_line(p));output.push("\n")}
     output
 }
 fn timestamp(id:str) -> f64 {
@@ -254,11 +261,26 @@ fn validate(book:Book) fails { Problem } {
 fn parse_table(raw:str) -> Book fails { Problem } {
     let lines=std.text.split(std.text.replace(raw,"\r\n","\n"),"\n")
     check(lines.len()>0,"Missing header")?
-    let book=Book { matched:lines[0]==headed(true) }
+    let extended=lines[0]=="${headed(true)}\t$POST_COLS"
+    let book=Book { matched:extended || lines[0]==headed(true) }
     check(book.matched || lines[0]==BASE,"Invalid results header")?
     for i in 1..lines.len() {
         if lines[i]=="" && (i+1u64==lines.len() || !book.matched) { continue }
-        let r=row_from(lines[i],book.matched)?
+        let entry=lines[i].clone()
+        if extended {
+            let v=std.text.split(entry,"\t")
+            check(v.len()==33u64+POST_FIELDS,"Wrong number of post-training fields")?
+            entry=std.text.join(v.slice(0,33),"\t")
+            if v[25]==RELEASE {
+                let post=load_post(row_from(entry,true)?,v)?
+                valid_post(book,post)?
+                book.post.push(move post)
+                continue
+            }
+            for j in 33..v.len() {check(v[j]=="-","Pretraining contains release scores")?}
+        }
+        check(book.post.is_empty(),"Post-training rows must follow all pretraining rows")?
+        let r=row_from(entry,book.matched)?
         if r.protocol=="" {
             check(r.revision=="" && r.recipe=="" && r.target_s=="" && r.previous_s=="" && r.save_s=="" &&
                 r.record_at_entry=="" && r.engine=="" && original_index(book,r.run)==NONE,"Invalid historical row")?
@@ -303,7 +325,7 @@ fn live_id(root:str) -> str needs { std.sys.Fs } {
     let f=try { std.sys.Fs.open(p,.ReadNonBlockNoFollow)? } catch { _ => return "" }
     defer { std.sys.Fs.close(move f) ?? () }
     let free=try {
-        std.sys.Fs.lock(f,.RangeTestExclusive { start:0,len:0 })?
+        std.sys.Fs.lock(f,.RangeTestExclusive { start:0,len:1 })?
         std.sys.Fs.lock(f,.SharedNonBlocking)?
         true
     } catch { _ => false }

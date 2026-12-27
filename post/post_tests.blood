@@ -1,0 +1,163 @@
+namespace lab
+
+test "instruction updates mask every prompt and boundary and preserve signed credit" {
+    let b=TuneBatch {}
+    train_doc(mut b,[0u16,32,33,4,56,0],3,1.0f32)?
+    train_doc(mut b,[0u16,34,35,0],2,-0.25f32)?
+    assert b.targets==5 && b.cu.len()==3 && b.cu[1]==6 && b.cu[2]==10
+    let expected=[0.0f32,0.0f32,1.0f32,1.0f32,1.0f32,0.0f32,0.0f32,-0.25f32,-0.25f32,0.0f32]
+    for i in 0..10u64 {assert b.w[i]==expected[i]}
+    assert try {train_doc(mut b,[0u16,1,2],3,1.0f32)?;false} catch {_=>true}
+}
+test "grade only unambiguous final answers and vote without a reference" {
+    assert canonical(final_text("work\n#### -1,001.0"))=="-1001"
+    assert canonical(final_text("answer: \\boxed{\\frac{1}{2}}"))=="0.5"
+    assert final_text("guess 20 or 42")==""
+    assert final_text("#### 41\nbut maybe 42")==""
+    assert canonical("12,34")!="1234"
+    assert canonical("1/0")!="0"
+    assert canonical("0.1100")!=canonical("0.11%")
+    assert canonical("-2")!="2"
+    assert majority(["7","4","4","7"],4)=="7"
+    assert majority(["","","",""],4)==""
+    assert first_min([1.0,1.0,1.1])==0
+    assert characters("ñΔx")==3
+}
+test "all official tasks have the expected number of complete continuations" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) {
+            let t=lexicon(root)?
+            let counts=[0u64;8]
+            for line in json_lines("$root/.cache/post/exam.jsonl")? {
+                let doc=std.json.Doc.parse(line)?
+                let row=doc.root()
+                let task=field(row,"task")
+                let j:u64=0
+                while j<SUITE.len() && SUITE[j]!=task {j+=1}
+                assert j<SUITE.len()
+                counts[j]+=1
+                if j>=2 {
+                    let b=ChoiceBatch {}
+                    pack_choice(t,row,mut b)?
+                    assert b.options.len()==1 && b.cu.len()>=3 && b.ids.len()<TUNE_BATCH
+                } else {
+                    assert canonical(field(row,"a"))!=""
+                    assert encode_text(t,math_prompt(field(row,"q"))).len()+512u64<=2048
+                }
+            }
+            for i in 0..8u64 {assert counts[i]==EXAM_N[i]}
+            let d=training_data("$root/.cache/post","concise")?
+            assert d.order.len()>200000
+        }
+    }
+}
+test "protected training results, post-training scores and deletion round trip together" {
+    let b=Book {series:[fake(1,[1.0,0.9,0.8,0.7],0)]}
+    let before=dump(b)
+    let initial=graph(b)
+    let s=TuneState {id:rid(2),parent:rid(1),stage:"sft",recipe:"broad",started:0.0,finished:true,elapsed:12.0,
+        step:30,slots:750,targets:500,seen:10,total:10}
+    b.post.push(PostRecord {state:s,rate:0.5})
+    let report=PostRecord {state:TuneState {id:rid(3),parent:rid(2),stage:"bench",recipe:"frozen",
+        started:0.0,elapsed:120.0,step:180,targets:2000000,samples:16371,correct:8,seen:1819,total:1819,finished:true},rate:0.5}
+    for i in 0..8u64 {
+        report.scores.push(Result {task:SUITE[i].clone(),n:EXAM_N[i],hits:4,draws:if i<2 {EXAM_N[i]*8u64}else{0u64},
+            norm:if i==5 {4u64}else{3u64},vote4:3,vote8:6,pass8:9})
+    }
+    valid_post(b,report)?
+    b.post.push(report.clone())
+    let raw=dump(b)
+    let out=parse_table(raw)?
+    assert dump(out)==raw && graph(out)==initial && out.post.len()==2
+    assert out.post[1].scores[1].pass8==9 && out.post[1].scores[2].norm==3
+    assert try {let _=parse_table(std.text.replace(raw,"4/1319","4/1318"))?;false} catch {_=>true}
+    assert try {valid_post(out,report)?;false} catch {_=>true}
+    remove_entry(mut out,rid(2))
+    assert out.post.len()==1 && out.post[0].state.parent=="" && graph(out)==initial
+    remove_entry(mut out,rid(3))
+    assert dump(out)==before
+}
+test "leave-one-out reinforcement rewards sum to zero and never reward all-wrong groups" {
+    assert credit(false,0,8)==0.0f32 && credit(true,8,8)==0.0f32
+    assert credit(true,1,8)==1.0f32 && credit(false,1,8)<0.0f32
+    for i in 0..9u64 {
+        let sum=credit(true,i,8).to_f64()*i.to_f64()+credit(false,i,8).to_f64()*(8u64-i).to_f64()
+        assert std.f64.abs(sum)<0.00001
+    }
+}
+
+test "native checkpoint header binds optional tables, source and model availability" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("native-planes")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let root=std.r#test.TempDir.path(td)
+        let g=fake(1,[1.5,1.4,1.3,1.2],0)
+        fixture(root,g)?
+        let r=g.rows[3]
+        let dir=available(root,r)?
+        let header=std.bytes.Bytes.new()
+        header.resize(8,0)
+        header.put_u64_le(0,0x4348525953000104u64)
+        std.sys.Fs.write_atomic("$dir/model",header.view_of())?
+        std.sys.Fs.remove("$dir/sense")?
+        assert available(root,r)?==dir
+        header.put_u64_le(0,0x4348525953004104u64)
+        std.sys.Fs.write_atomic("$dir/model",header.view_of())?
+        assert try {let _=available(root,r)?;false} catch {_=>true}
+        let b=Book {series:[g]}
+        assert inference_row(b,"${rid(1)}/final")?.run==rid(1)
+        assert try {let _=inference_row(b,"../../invalid")?;false} catch {_=>true}
+    }
+}
+test "the comparison graphics have every peer and never fabricate an unmeasured result" {
+    for (i,n) in [(0u64,13u64),(1u64,7u64),(2u64,7u64),(3u64,6u64),(4u64,6u64),(5u64,6u64)] {
+        let rows=field_models(i,NAN)
+        assert rows.len()==n && !finite(rows[0].score) && rows[1].name=="Superintelligence 1"
+    }
+    for id in ["math","science","general"] {
+        let svg=release_chart(Book {},id,r#"<svg><path d="M0 0"/></svg>"#)?
+        assert std.text.contains(svg,"Awaiting evaluation") && !std.text.contains(svg,"NaN")
+    }
+}
+
+test "a local SFT receipt round trips and deletion clears the model and files" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("lab-fit")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let root=std.r#test.TempDir.path(td)
+        make_path("$root/logs")?
+        let g=fake(1,[1.5,1.4,1.3,1.2],0)
+        fixture(root,g)?
+        let b=Book {series:[g]}
+        install(root,b,"")?
+        let id=rid(2)
+        let p="$root/runs/$id"
+        make_path("$p/final")?
+        make_path("$p/source/lib")?
+        let s=TuneState {id:id.clone(),parent:rid(1),stage:"sft",recipe:"broad",started:1.0,step:10,
+            slots:12345,elapsed:3.5,seen:58,total:58,targets:1000,finished:true}
+        fresh_text("$p/log.jsonl","${json(s)}\n")?
+        fresh_text("$p/usd_h","0.75\n")?
+        let header=std.bytes.Bytes.new()
+        header.resize(8,0)
+        header.put_u64_le(0,0x4348525953000004u64)
+        std.sys.Fs.write_atomic("$p/final/model",header.view_of())?
+        fresh_text("$p/source/lib/libchcuda.so","fixture")?
+        assert try {collect_post(root,id)?;false} catch {_=>true}
+        fresh_text("$p/source/tune","fixture")?
+        collect_post(root,id)?
+        audit_post(root)?
+        let table=ledger(root)?
+        assert table.post.len()==1 && inference_rows(table).len()==2
+        assert selected(table).unwrap_or(Row {}).run==rid(1)
+        assert graph(table)==graph(b)
+        delete_run(root,id,identity(p))?
+        assert !folder(p) && dump(ledger(root)?)==dump(b)
+    }
+}
+test "calculated block counts distinguish lookup storage from active work" {
+    let d=object(recipe_map("CH_BIAS=-0.8\nCH_BRANCH_DROP=0\nCH_CLIP=0.5\nCH_COPY=1\nCH_EMBED_LR=0.028\nCH_EXPERTS=8\nCH_FEATURE_DROP=0\nCH_FF=384\nCH_FP4=3\nCH_FROM=1\nCH_GATE_LR=0.00085\nCH_GRAPH=1\nCH_HARMONIC=1\nCH_HD=64\nCH_HEAD_LR=0.0034\nCH_HSEQ=1\nCH_INNER=2\nCH_K=12288\nCH_LAYERS=16\nCH_LEX_BITS=16\nCH_LEX_GAIN=0.14\nCH_LEX_LR=0.070\nCH_LEX_WD=0.025\nCH_LOOPS=1\nCH_LR=0.00055\nCH_MEMORY=0\nCH_MOE_EVERY=1\nCH_MOE_K=2\nCH_MOE_WIDTH=384\nCH_OPT=0\nCH_PLE=1\nCH_PROFILE=1\nCH_RELAY=3\nCH_ROWS=8\nCH_SECONDS=3600\nCH_SENSE=0\nCH_SMOOTH=3\nCH_SPLIT=0\nCH_TO=4\nCH_WD=1.3\nCH_WIDTH=256\nV3_BAG=8"))
+    let stats=block_use(d.root(),72441224.0,Inspect {})
+    assert stats.is_some()
+    if stats is .Some(b) {assert b.base==11590784.0 && b.extra==0.0}
+}

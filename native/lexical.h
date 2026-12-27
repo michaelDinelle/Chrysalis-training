@@ -23,7 +23,7 @@ int lex_add(Lex* l,const int* x,const int* pos,int n,int stride,__nv_bfloat16* h
 int lex_record(Lex* l,const __nv_bfloat16* dy,int offset,int n,int slices=1);
 int lex_step(Lex* l,const V3OptStep* device_clock,const float* dense_norm,float clip,int slices=1);
 int lex_save(Lex* l,const char* path,bool final,uint64_t steps);
-int lex_load(Lex* l,const char* path,uint64_t steps);
+int lex_load(Lex* l,const char* path,uint64_t steps,bool final_only=false);
 // A token-indexed slot table reuses the same reduction and checkpoint path.
 // cfg.bits is 16 + log2(slots), width=128, context=true.
 int sense_read(Lex*,const int* x,const __nv_bfloat16* scores,int n,int stride,__nv_bfloat16* value);

@@ -1,0 +1,179 @@
+namespace lab
+
+struct ProblemSet { task:str, prompt:Vec<u16>, key:str }
+fn problems(t:Lexicon,file:str,exam:bool) -> Vec<ProblemSet> needs {std.sys.Fs} fails {Problem} {
+    let data:Vec<ProblemSet> = []
+    for line in json_lines(file)? {
+        let doc=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Invalid reasoning question"}
+        let v=doc.root()
+        let name=if exam {field(v,"task")}else if field(v,"kind")=="gsm" {"gsm8k"}else{"math500"}
+        if name!="gsm8k" && name!="math500" {continue}
+        let key=canonical(if exam {field(v,"a")}else{math_gold(v)})
+        let prompt=encode_text(t,math_prompt(field(v,"q")))
+        check(key!="" && prompt.len()>1 && prompt.len()+512u64<=2048,"Missing key or oversized prompt in $file")?
+        data.push(ProblemSet{task:move name,prompt:move prompt,key:move key})
+    }
+    check(!data.is_empty(),"No reasoning questions")?
+    data
+}
+struct Draw {ids:Vec<u16>,offset:u64,done:bool=false}
+fn sequence(t:Lexicon,r:Draw) -> str {decoded(t,r.ids.slice(r.offset,r.ids.len()),true)}
+fn generate_batch(q:Vec<ProblemSet>,lo:u64,hi:u64,copies:u64,temp:f32,limit:u64,salt:u64) -> Vec<Draw>
+    needs {Post} fails {Problem} {
+    let paths:Vec<Draw> = []
+    for i in lo..hi {
+        for _ in 0..copies {paths.push(Draw {ids:q[i].prompt.clone(),offset:q[i].prompt.len()})}
+    }
+    for step in 0..limit {
+        let j:u64=0
+        let active:u64=0
+        while j<paths.len() {
+            let x:Vec<i32> = []
+            let cu:Vec<i32> = [0i32]
+            let keys:Vec<i32> = []
+            let refs:Vec<u64> = []
+            while j<paths.len() && refs.len()<256 {
+                if paths[j].done {j+=1;continue}
+                let ids=paths[j].ids.view_of()
+                check(ids.len()<2048,"Rollout exceeded its context")?
+                if x.len()+ids.len()>TUNE_BATCH {break}
+                for v in ids {x.push(v.to_i32())}
+                cu.push(x.len().to_i32())
+                // Counter-based keys are independent of padding and batching.
+                let key=std.hash.mix64(salt+(lo*copies+j)*4096u64+step)
+                keys.push((key & 0x7fffffffu64).to_i32())
+                refs.push(j);j+=1
+            }
+            let n=refs.len()
+            if n==0 {continue}
+            let out=Vec.filled(n,0i32)
+            check(Post.sample(x.view_of(),cu.view_of(),keys.view_of(),temp,mut out.slice_mut(0,n))==0,"Sampling failed")?
+            for k in 0..n {
+                let id=out[k]
+                check(id>=0 && id<65536,"Invalid sample")?
+                let index=refs[k]
+                paths[index].ids.push(id.to_u16())
+                paths[index].done=id==0 || id==1
+                if !paths[index].done {active+=1}
+            }
+        }
+        if active==0 {break}
+    }
+    paths
+}
+fn measure_math(t:Lexicon,data:Vec<ProblemSet>,exam:bool,out:str,mut st:TuneState,mut results:Vec<Result>,f:std.os.Fd)
+    needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    st.total=data.len()
+    let scores=[Result {task:"gsm8k"},Result {task:"math500"}]
+    for count in [1u64,8u64] {
+        if count==8 && !exam {break}
+        let lo:u64=0
+        while lo<st.total {
+            let hi=minn(st.total,lo+128u64/count)
+            let draws=generate_batch(data,lo,hi,count,if count==1 {0.0f32}else{0.85f32},512,1701)?
+            for i in lo..hi {
+                let task=data[i].task
+                let j=if task=="gsm8k" {0u64}else{1u64}
+                let guesses:Vec<str> = []
+                for b in 0..count {
+                    let r:view Draw=draws[(i-lo)*count+b]
+                    let text=sequence(t,r)
+                    let key=canonical(final_text(text))
+                    guesses.push(key.clone())
+                    st.samples+=1;st.targets+=r.ids.len()-r.offset
+                    evidence_line(f,"{\"task\":\"$task\",\"i\":$i,\"draws\":$count,\"index\":$b,\"response\":${json(text)},\"answer\":${json(key)}}")?
+                }
+                let key=data[i].key
+                if count==1 {
+                    scores[j].n+=1;st.seen+=1
+                    if guesses[0]==key {scores[j].hits+=1;st.correct+=1}
+                } else {
+                    scores[j].draws+=8
+                    if majority(guesses,4)==key {scores[j].vote4+=1}
+                    if majority(guesses,8)==key {scores[j].vote8+=1}
+                    if guesses.contains(key) {scores[j].pass8+=1}
+                }
+            }
+            lo=hi;st.step+=1
+            tune_log(out,mut st)?
+        }
+    }
+    for j in 0..2u64 {
+        check(scores[j].n>0 && (!exam || (scores[j].n==EXAM_N[j] && scores[j].draws==scores[j].n*8u64)),"Incomplete generation suite")?
+        results.push(scores[j].clone())
+    }
+}
+fn examine(root:str,dir:str,out:str,exam:bool,mut st:TuneState) needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let t=lexicon(root)?
+    let f=std.sys.Fs.open("$out/answers.jsonl",.CreateNew)?
+    defer {std.sys.Fs.close(move f) ?? ()}
+    let result:Vec<Result> = []
+    let rows=if exam {"$dir/exam.jsonl"}else{"$dir/dev.clean"}
+    let labels=if exam {"$dir/exam.jsonl"}else{"$dir/choice-dev.jsonl"}
+    let data=problems(t,rows,exam)?
+    tune_log(out,mut st)?
+    measure_math(t,data,exam,out,mut st,mut result,f)?
+    choices(t,labels,!exam,mut result,f)?
+    check(result.len()==8,"Incomplete comparison")?
+    std.sys.Fs.sync(f,.Stable)?
+    std.sys.Fs.write_atomic("$out/measurements",json(result))?
+    log_line(json(result))?
+}
+// One on-policy REINFORCE update per packed group of prompts. This is
+// leave-one-out credit, without clipping, reward models or test feedback.
+fn credit(success:bool,wins:u64,k:u64) -> f32 {
+    let r=if success {1.0f64}else{0.0f64}
+    (r-(wins.to_f64()-r)/(k-1u64).to_f64()).to_f32()
+}
+fn reinforce(root:str,dir:str,out:str,mut st:TuneState)
+    needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    check(st.recipe=="loo8","Expected loo8")?
+    let t=lexicon(root)?
+    let q=problems(t,"$dir/rl.clean",false)?
+    let f=std.sys.Fs.open("$out/rewards.jsonl",.CreateNew)?
+    defer {std.sys.Fs.close(move f) ?? ()}
+    st.total=q.len()
+    let k:u64=8
+    let limit:u64=256
+    tune_log(out,mut st)?
+    while st.seen<q.len() {
+        let begin=st.seen
+        let end=begin
+        let space=TUNE_BATCH
+        while end<q.len() {
+            let need=(q[end].prompt.len()+limit)*k
+            if need>space {break}
+            space-=need;end+=1
+        }
+        check(end>begin,"RL prompt too long")?
+        let paths=generate_batch(q,begin,end,k,1.0f32,limit,22175037)?
+        let batch=TuneBatch {}
+        for i in begin..end {
+            let hit:Vec<bool> = []
+            let wins:u64=0
+            let start=(i-begin)*k
+            for j in 0..k {
+                let p:view Draw=paths[start+j]
+                let answer=canonical(final_text(sequence(t,p)))
+                let valid=p.done && answer!="" && answer==q[i].key
+                if valid {wins+=1}
+                hit.push(valid)
+            }
+            evidence_line(f,"{\"prompt\":$i,\"wins\":$wins,\"n\":$k,\"update\":${st.step}}")?
+            st.samples+=k;st.correct+=wins;st.seen+=1
+            if wins==0 || wins==k {continue}
+            st.groups+=1
+            for j in 0..k {
+                let p:view Draw=paths[start+j]
+                train_doc(mut batch,p.ids.view_of(),p.offset,credit(hit[j],wins,k))?
+            }
+        }
+        if batch.targets>0 {
+            let p=st.seen.to_f64()/st.total.to_f64()
+            learn(batch,mut st,0.000003*minf(1.0,(st.step+1u64).to_f64()/12.0)*(1.0-0.85*p))?
+        }
+        tune_log(out,mut st)?
+    }
+    std.sys.Fs.sync(f,.Stable)?
+    check(st.groups>0 && st.step>0,"No mixed-reward group. Refusing to label unchanged weights as RL.")?
+}

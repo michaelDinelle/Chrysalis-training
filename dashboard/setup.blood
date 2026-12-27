@@ -28,6 +28,7 @@ fn setup(mut page:Page,runs:std.json.DocNode,sel:Selection) {
         if r.get("args") is .Some(args) {
             if args.get("recipe") is .Some(v) {
                 if num(v,"CH_LOOPS")>1.0 { pair(mut s,"Recurrent pass","×${fixed(num(v,"CH_LOOPS"),0)} · layers ${fixed(num(v,"CH_FROM")+1.0,0)}–${fixed(num(v,"CH_TO"),0)} · starts at ${fixed(100.0*num(v,"CH_LOOP_START"),0)}%") }
+                if num(v,"CH_RELAY")>0.0 { pair(mut s,"Information flow",if num(v,"CH_RELAY")==3.0 {"Head gates · causal value reuse"}else{"Head gates"}) }
                 if num(v,"CH_FP4")==3.0 { pair(mut s,"Precision","NVFP4 wide projections · BF16 backward and evaluation") }
                 if num(v,"CH_LR")>0.0 { pair(mut s,"Learning rate","Peak ${short(num(v,"CH_LR"),7)}") }
                 if num(v,"CH_INNER")>0.0 { pair(mut s,"Optimizer","${fixed(num(v,"CH_INNER"),0)} dense updates per timed batch · weight decay ${short(num(v,"CH_WD"),7)}") }

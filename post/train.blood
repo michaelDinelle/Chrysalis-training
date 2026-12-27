@@ -1,0 +1,183 @@
+namespace lab
+
+// Only the explicit GPU worker implements this service. The API and the data
+// preparation command have no capability to update a model.
+pub service Post {
+    fn terminal() -> bool
+    fn open(train:bool) -> i32
+    fn restore(mut state:[u64]) -> i32
+    fn step(ids:[i32],cu:[i32],w:[f32],tick:i32,rate:f32,mut info:[f64]) -> i32
+    fn sample(ids:[i32],cu:[i32],seeds:[i32],temp:f32,mut out:[i32]) -> i32
+    fn score(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32
+    fn logits(ids:[i32],mut scores:[f32]) -> i32
+    fn save(meta:[u64]) -> i32
+    fn close() -> i32
+}
+
+const TUNE_BATCH:u64=16384
+struct TuneSample { start:u64, response:u64, n:u64 }
+struct Collection { words:Vec<u16> = [], order:Vec<TuneSample> = [] }
+fn read_pack(mut d:Collection,path:str,repeats:u64) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    if repeats==0 {return}
+    let ids=words_le(std.sys.Fs.read(path)?.view_of())?
+    let pos=d.words.len()
+    for v in ids { d.words.push(v) }
+    let i:u64=0
+    while i<ids.len() {
+        check(i+2u64<=ids.len(),"Short post-training header")?
+        let prompt=ids[i].to_u64()
+        let n=ids[i+1u64].to_u64()
+        i+=2
+        check(prompt>0 && prompt+1u64<n && n<=2048 && i+n<=ids.len() && ids[i]==0 && ids[i+n-1u64]==0,"Broken post-training record")?
+        for _ in 0..repeats {d.order.push(TuneSample {start:pos+i,response:prompt,n})}
+        i+=n
+    }
+}
+fn training_data(dir:str,variant:str) -> Collection needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let d=Collection {}
+    let counts=match variant {
+        "broad"=>[2u64,1u64,1u64,1u64]
+        "concise"=>[4u64,1u64,1u64,0u64]
+        "practice"=>[5u64,2u64,1u64,0u64]
+        _=>fail .Invalid {msg:"Unknown SFT mixture"}
+    }
+    let names=["source","variants","conversation","explain"]
+    for i in 0..4u64 {read_pack(mut d,"$dir/${names[i]}.pack",counts[i])?}
+    check(!d.order.is_empty(),"Empty post-training mix")?
+    let seed=std.hash.mix64(d.words.len())
+    let n=d.order.len()
+    while n>1 {n-=1;seed=std.hash.mix64(seed.wrapping_add(1));d.order.swap(n,seed%(n+1u64))}
+    d
+}
+struct TuneBatch { x:Vec<i32> = [],cu:Vec<i32> = [0i32],w:Vec<f32> = [],targets:u64=0 }
+fn train_doc(mut b:TuneBatch,ids:[u16],prompt:u64,weight:f32) fails {Problem} {
+    check(prompt>0 && prompt<ids.len() && ids.len()<=2048 && ids[0]==0 && b.x.len()+ids.len()<=TUNE_BATCH,"Incomplete or oversized example")?
+    for i in 0..ids.len() {
+        b.x.push(ids[i].to_i32())
+        // w[i] applies to the prediction of ids[i+1]. No credit on the
+        // prompt, beyond EOS or between documents.
+        let active=i+1u64>=prompt && i+1u64<ids.len()
+        b.w.push(if active {weight}else{0.0f32})
+        if active {b.targets+=1}
+    }
+    b.cu.push(b.x.len().to_i32())
+}
+@derive(std.Json)
+struct TuneState {
+    id:str,parent:str,stage:str,recipe:str,started:f64
+    step:u64=0, elapsed:f64=0.0, seen:u64=0, total:u64=0
+    slots:u64=0,targets:u64=0,grad:f64=0.0,loss:f64=0.0,lr:f64=0.0
+    samples:u64=0,correct:u64=0,groups:u64=0,finished:bool=false
+}
+fn tune_log(out:str,mut st:TuneState) needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
+    st.elapsed=now()-st.started
+    let s=json(st)
+    let f=std.sys.Fs.open("$out/log.jsonl",.Append)?
+    defer {std.sys.Fs.close(move f) ?? ()}
+    evidence_line(f,s)?
+    log_line(s)?
+}
+fn learn(b:TuneBatch,mut st:TuneState,rate:f64) needs {Post} fails {Problem} {
+    let metrics=[0.0f64;2]
+    check(b.cu.len()>1 && b.x.len()==b.w.len() && b.targets>0 && rate>0.0 && rate<=1.0,"Invalid weighted batch")?
+    let ok=Post.step(b.x.view_of(),b.cu.view_of(),b.w.view_of(),(st.step+1u64).to_i32(),rate.to_f32(),mut metrics)
+    check(ok==0 && finite(metrics[0]) && finite(metrics[1]),"Invalid optimizer update")?
+    st.step+=1
+    st.slots+=b.x.len();st.targets+=b.targets
+    st.loss=metrics[0];st.grad=metrics[1];st.lr=rate
+}
+fn supervised(dir:str,out:str,mut st:TuneState) needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let d=training_data(dir,st.recipe)?
+    st.total=d.order.len()
+    let peak=if st.recipe=="broad" {0.00018}else if st.recipe=="practice" {0.000055}else{0.00010}
+    tune_log(out,mut st)?
+    while st.seen<st.total {
+        let b=TuneBatch {}
+        while st.seen<st.total {
+            let r:view TuneSample=d.order[st.seen]
+            if b.x.len()+r.n>TUNE_BATCH {break}
+            train_doc(mut b,d.words.slice(r.start,r.start+r.n),r.response,1.0f32)?
+            st.seen+=1
+        }
+        let p=st.seen.to_f64()/st.total.to_f64()
+        let lr=peak*minf(1.0,0.02+p/0.035)*(1.0-0.9*maxf(0.0,(p-0.35)/0.65))
+        learn(b,mut st,lr)?
+        if st.step==1 || st.step%40==0 || st.seen==st.total {tune_log(out,mut st)?}
+    }
+}
+
+fn post_parity(t:Lexicon) needs {Post,std.sys.Stdio} fails {std.sys.IoError,Problem} {
+    for prompt in ["Birds gather at dawn and the birds gather again.","Question: A basket holds 31 apples. Two are taken.\nAnswer: 31 -"] {
+        let prefix=encode_text(t,prompt)
+        let n=prefix.len()
+        let ids:Vec<i32> = []
+        for token in prefix {ids.push(token.to_i32())}
+        let scores=Vec.filled(VOCAB,0.0f32)
+        check(Post.logits(ids.view_of(),mut scores.slice_mut(0,VOCAB))==0,"Single sequence logits failed")?
+        let best:u64=0
+        for i in 0..VOCAB {if scores[i]>scores[best] {best=i}}
+        let left:Vec<u16> = [0u16,101,302,407]
+        for token in prefix {left.push(token)}
+        // One additional suffix after the scored position. Both the other
+        // document and the suffix change on the second pass.
+        let last=left.len()-1u64
+        let cu=[0i32,4i32,(last+2u64).to_i32()]
+        left.push(731)
+        let label=[best.to_u16()]
+        for repeat in 0..2u64 {
+            let loss=[0.0f32]
+            check(Post.score(left.view_of(),cu,[last.to_i32()],label,mut loss)==0,"Packed scoring failed")?
+            let gap=std.f64.abs(loss[0].to_f64()+scores[best].to_f64())
+            check(gap<0.035,"Single and packed scores disagree ($gap nats)")?
+            left[1]=888;left[2]=136;left[last+1u64]=22
+            log_line("Packed/individual NLL gap $gap")?
+        }
+        let token=[0i32]
+        check(Post.sample(ids.view_of(),[0i32,n.to_i32()],[1i32],0.0f32,mut token)==0 && token[0]==best.to_i32(),"Greedy sampler differs from playground")?
+    }
+}
+
+fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError,Problem} {
+    check(Post.terminal(),"An interactive rental terminal is required")?
+    check(args.len()==4 && run_id(args[1]) && run_id(args[2]) && recipe_name(args[3]),"Expected STAGE ID PARENT RECIPE")?
+    let root=root_dir()?
+    let stage=args[0]
+    let out="$root/runs/${args[1]}"
+    let data="$root/.cache/post"
+    let st=TuneState {id:args[1].clone(),parent:args[2].clone(),stage:stage.clone(),recipe:args[3].clone(),started:now()}
+    let train=stage=="sft" || stage=="rl"
+    check(run_id(st.id) && st.id!=st.parent && (std.sys.Env.var("CH_OUT") ?? "")==out,"Explicit post-training directory required")?
+    let gpu=guard_generation(root)?
+    defer {std.sys.Fs.close(move gpu) ?? ()}
+    let lease=lock_gpu(root)?
+    defer {std.sys.Fs.close(move lease) ?? ()}
+    let lock=std.sys.Fs.open("$root/logs/post.lock",.ReadWriteCreateNoFollow)?
+    defer {std.sys.Fs.close(move lock) ?? ()}
+    std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?
+    std.sys.Fs.truncate(lock,0)?
+    std.sys.Fs.write_all(lock,st.id)?
+    post_parent(root,st)?
+    device()?
+    let counters=[0u64;5]
+    check(Post.open(train)==0,"Post worker could not open the checkpoint")?
+    defer { let _=Post.close() }
+    check(Post.restore(mut counters)==0 && counters[0]>0,"Invalid parent weights")?
+    if stage=="sft" {supervised(data,out,mut st)?}
+    else if stage=="rl" {reinforce(root,data,out,mut st)?}
+    else if stage=="dev" || stage=="bench" {examine(root,data,out,stage=="bench",mut st)?}
+    else if stage=="check" {post_parity(lexicon(root)?)?}
+    else {fail .Invalid {msg:"Unknown post-training action"}}
+    if train {
+        let meta=[st.step,((now()-st.started)*1e9).round().to_u64(),st.slots,0u64,0u64]
+        check(st.step>0 && Post.save(meta)==0,"Unable to write the tuned weights")?
+    }
+    st.finished=true
+    tune_log(out,mut st)?
+    if stage!="check" {collect_post(root,st.id)?}
+}
+pub fn post_training() -> u8 needs {Post,std.sys.Stdio,std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Clock} {
+    try {post_launch(std.os.args())?;0u8} catch {
+        Problem.Invalid {msg}=>{std.sys.Stdio.eprintln(msg);2u8}
+        std.sys.IoError {kind,path}=>{std.sys.Stdio.eprintln("Post-training I/O $path · $kind");1u8}
+    }
+}

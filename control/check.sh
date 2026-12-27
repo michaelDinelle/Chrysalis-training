@@ -13,7 +13,7 @@ cleanup(){
     rm -rf -- "$tmp"
 }
 trap cleanup EXIT
-export CH_DASH_PORT=$((20000+$$%15000)) CH_PLAY_PORT=$((35000+$$%15000))
+export CH_DASH_PORT=$((20000+$$%15000))
 mkdir -p "$tmp/.cache" "$tmp/logs"
 cp lab "$tmp/"
 ln -s "$root/.cache/app" "$tmp/.cache/app"
@@ -26,16 +26,14 @@ printf '%s' '{"provider":"Example","hourly":0.5,"compute":0.4,"storage":0.1,"sec
 [[ $(./lab rate) == 0.5 ]]
 ! grep -q 'secret' .cache/rental.json
 ./lab dashboard >log 2>&1 & pids+=("$!")
-./lab playground >play-log 2>&1 & pids+=("$!")
 for i in {1..50};do
-    curl -fs "http://127.0.0.1:$CH_DASH_PORT/" >page && curl -fs "http://127.0.0.1:$CH_PLAY_PORT/" >play && break
+    curl -fs "http://127.0.0.1:$CH_DASH_PORT/" >page && break
     sleep .03
 done
 kill -0 "${pids[@]}"
 base="http://127.0.0.1:$CH_DASH_PORT"
-api="http://127.0.0.1:$CH_PLAY_PORT"
+api="$base"
 grep -q main.js page
-grep -q play.js play
 curl -fsS --compressed "$base/board.wasm" |cmp - .cache/app/board.wasm
 curl -fsS --compressed "$base/api/state?cohort=" -o snapshot -D headers
 grep -q '"runs":\[\]' snapshot

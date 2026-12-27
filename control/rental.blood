@@ -103,9 +103,9 @@ fn sample(line:str,t:f64) -> Option<Sample> {
 
 // One long-lived sampler for the whole server, independent of request count.
 // Probes and staging listeners only read the existing log.
-fn serve_dashboard(root:str,port:u16,monitor:bool) needs {http.App,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Net,std.sys.Poll}
+fn serve_dashboard(root:str,port:u16,monitor:bool) needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Random,std.sys.Env}
     fails {Problem,std.sys.IoError,http.RouteConflict} {
-    if !monitor {http.serve(port)?;return}
+    if !monitor {playback(port,{_=>()})?;return}
     make_path("$root/logs")?
     make_path("$root/runs")?
     let lease=std.sys.Fs.open("$root/logs/telemetry.lock",.ReadWriteCreateNoFollow)?
@@ -121,7 +121,7 @@ fn serve_dashboard(root:str,port:u16,monitor:bool) needs {http.App,std.sys.Fs,st
     defer {child.abort()}
     let rest=""
     let bytes=std.bytes.Bytes.new()
-    http.serve_with(port,http.ServeOptions {tick_ms:.Some(500)},{ _ =>
+    playback(port,{ _ =>
         bytes.clear()
         let got=child.read_stdout_within(mut bytes,0) ?? 0u64
         if got>0 {
@@ -133,6 +133,6 @@ fn serve_dashboard(root:str,port:u16,monitor:bool) needs {http.App,std.sys.Fs,st
             rest=lines[lines.len()-1u64].clone()
             if rest.len()>4096 {rest=""}
         }
-        http.TickAction.Continue
+        ()
     })?
 }
