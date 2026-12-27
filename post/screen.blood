@@ -1,10 +1,12 @@
 namespace lab
 
 // Multi-length, normalized question filter. A held-out question contributes
-// all 13-word windows, or its entire shorter text. The first four words are
-// only a probe for short matches. Nothing here reads answer keys.
+// all 13-word windows or its shorter text. The last three words probe the
+// short index. Common one-word terms alone never block a document.
 const SCREEN_BASE:u64=1000003
+struct PairPart {sig:u64,n:u64,next:u64}
 struct Screen {
+    heads:Vec<u64>,links:Vec<PairPart> = []
     tokens:Vec<u64>, long:Vec<u64>, endings:Vec<u64>, short:Vec<u64>, powers:[u64;14]
 }
 fn screen_key(k:u64) -> u64 { if k==0 {1u64}else{k} }
@@ -36,13 +38,53 @@ fn letter(c:u8) -> u8 {
     if c>='a' && c<='z' || c>='0' && c<='9' {return c}
     0
 }
+// The stem and any one of its choices can appear in either order. Only
+// index one- and two-word stems this way. Each pair owns two neighboring
+// bits in the per-document mask. Reads never use the correct-choice key.
+fn word_prefix(text:str) -> Vec<u64> {
+    let s:[u8]=text
+    let prefix:Vec<u64> = [0u64]
+    let h=0u64
+    for j in 0..s.len()+1u64 {
+        let ch=if j==s.len() {0u8}else{letter(s[j])}
+        if ch!=0 {h=h.wrapping_mul(257).wrapping_add(ch.to_u64())}
+        else if h!=0 {
+            let z=prefix[prefix.len()-1u64].wrapping_mul(SCREEN_BASE).wrapping_add(h)
+            prefix.push(z);h=0
+        }
+    }
+    prefix
+}
+fn bucket_key(k:u64) -> u64 {std.hash.mix64(k)&16383u64}
+fn add_pair(mut idx:Screen,stem:str,option:str) fails {Problem} {
+    let parts=[word_prefix(stem),word_prefix(option)]
+    check(parts[0].len()>=2 && parts[0].len()<=3 && parts[1].len()>1 &&
+        idx.links.len()+2u64<=2048,"Malformed short-question pair")?
+    for a in 0..2u64 {
+        let p=parts[a].view_of()
+        let n=p.len()-1u64
+        let m=minn(n,13)
+        let j=minn(n,2)
+        let key=bucket_key(p[n].wrapping_sub(p[n-j].wrapping_mul(idx.powers[j])))
+        let sig=p[n].wrapping_sub(p[n-m].wrapping_mul(idx.powers[m]))
+        idx.links.push(PairPart {sig,n:m,next:idx.heads[key]})
+        idx.heads[key]=idx.links.len()
+    }
+}
 fn screen_index(path:str,t:Lexicon) -> Screen needs {std.sys.Fs} fails {Problem} {
-    let idx=Screen {tokens:Vec.filled(1u64<<19u64,0u64),long:Vec.filled(1u64<<22u64,0u64),endings:Vec.filled(1u64<<17u64,0u64),
+    let idx=Screen {heads:Vec.filled(16384u64,0u64),tokens:Vec.filled(1u64<<19u64,0u64),long:Vec.filled(1u64<<22u64,0u64),endings:Vec.filled(1u64<<17u64,0u64),
         short:Vec.filled(1u64<<18u64,0u64),powers:[1u64;14]}
     for i in 1..14u64 { idx.powers[i]=idx.powers[i-1u64].wrapping_mul(SCREEN_BASE) }
     let rows=0u64
     for line in json_lines(path)? {
         let sep=std.text.find(line,"\t") ?? fail .Invalid {msg:"Missing task label"}
+        let kind=line[0..sep]
+        let body=line[sep+1u64..line.len()]
+        if kind=="pair" {
+            let k=std.text.find(body,"|") ?? fail .Invalid {msg:"Missing pair separator"}
+            add_pair(mut idx,body[0..k],body[k+1u64..body.len()])?
+            continue
+        }
         // Exact token anchors also catch a concatenated suffix that would
         // otherwise change the last word in the normalized text.
         for lead in [""," "] {
@@ -53,40 +95,48 @@ fn screen_index(path:str,t:Lexicon) -> Screen needs {std.sys.Fs} fails {Problem}
                 mark(mut idx.tokens,sig)?
             }
         }
-        let text:[u8]=line
-        let prefix:Vec<u64> = [0u64]
-        let h=0u64
-        for j in sep+1u64..text.len()+1u64 {
-            let ch=if j==text.len() {0u8}else{letter(text[j])}
-            if ch!=0 {h=h.wrapping_mul(257).wrapping_add(ch.to_u64())}
-            else if h!=0 {
-                let z=prefix[prefix.len()-1u64].wrapping_mul(SCREEN_BASE).wrapping_add(h)
-                prefix.push(z);h=0
-            }
-        }
+        let prefix=word_prefix(body)
         let n=prefix.len()-1u64
         if n>=13 {
             for i in 13..n+1u64 {
                 mark(mut idx.long,prefix[i].wrapping_sub(prefix[i-13u64].wrapping_mul(idx.powers[13])))?
             }
-        } else if n>=4 {
+        } else if n>=4 || (n==3 && kind!="train-dev") {
             mark(mut idx.short,prefix[n])?
-            mark(mut idx.endings,prefix[n].wrapping_sub(prefix[n-4u64].wrapping_mul(idx.powers[4])))?
+            mark(mut idx.endings,prefix[n].wrapping_sub(prefix[n-3u64].wrapping_mul(idx.powers[3])))?
         }
         rows+=1
     }
-    check(rows>=18000,"Incomplete prompt list")?
+    check(rows==35701 && idx.links.len()==904,"Incomplete prompt list")?
     idx
 }
-struct Words { word:u64=0,n:u64=0,p:[u64;16]=[0u64;16] }
+struct Words { word:u64=0,n:u64=0,p:[u64;16]=[0u64;16],paired:[u64;32]=[0u64;32] }
+fn paired_overlap(idx:Screen,mut x:Words,key:u64) -> bool {
+    let e=idx.heads[bucket_key(key)]
+    while e!=0 {
+        let pos=e-1u64
+        let part:view PairPart=idx.links[pos]
+        if part.n<=x.n && part.sig==x.p[x.n&15u64].wrapping_sub(x.p[(x.n-part.n)&15u64].wrapping_mul(idx.powers[part.n])) {
+            let i=pos>>6u64
+            let shift=pos&63u64
+            if (x.paired[i] & (1u64<<(shift^1u64)))!=0 {return true}
+            x.paired[i]|=1u64<<shift
+        }
+        e=part.next
+    }
+    false
+}
 fn screen_word(idx:Screen,mut x:Words) -> bool {
     if x.word==0 {return false}
+    let word=x.word
     let h=x.p[x.n&15u64].wrapping_mul(SCREEN_BASE).wrapping_add(x.word)
     x.word=0;x.n+=1;x.p[x.n&15u64]=h
     let n=x.n
+    if paired_overlap(idx,mut x,word) {return true}
+    if n>=2 && paired_overlap(idx,mut x,h.wrapping_sub(x.p[(n-2u64)&15u64].wrapping_mul(idx.powers[2]))) {return true}
     if n>=13 && known(idx.long,h.wrapping_sub(x.p[(n-13u64)&15u64].wrapping_mul(idx.powers[13]))) {return true}
-    if n>=4 && known(idx.endings,h.wrapping_sub(x.p[(n-4u64)&15u64].wrapping_mul(idx.powers[4]))) {
-        for i in 4..minn(n,12)+1u64 {
+    if n>=3 && known(idx.endings,h.wrapping_sub(x.p[(n-3u64)&15u64].wrapping_mul(idx.powers[3]))) {
+        for i in 3..minn(n,12)+1u64 {
             if known(idx.short,h.wrapping_sub(x.p[(n-i)&15u64].wrapping_mul(idx.powers[i]))) {return true}
         }
     }

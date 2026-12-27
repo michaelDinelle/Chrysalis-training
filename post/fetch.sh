@@ -35,6 +35,8 @@ fetch orca.parquet microsoft/orca-math-word-problems-200k/resolve/29255d1770cc4e
 fetch chat.parquet HuggingFaceTB/smoltalk/resolve/5feaf2fd3ffca7c237fc38d1861bc30365d48ffa/data/everyday-conversations/train-00000-of-00001.parquet
 fetch instructions.parquet HuggingFaceTB/smoltalk/resolve/5feaf2fd3ffca7c237fc38d1861bc30365d48ffa/data/smol-constraints/train-00000-of-00001.parquet
 fetch metamath.json meta-math/MetaMathQA/resolve/aa4f34d3d2d3231299b5b03d9b3e5a20da45aa18/MetaMathQA-395K.json
+fetch qasc.parquet allenai/qasc/resolve/a34ba204eb9a33b919c10cc08f4f1c8dae5ec070/data/train-00000-of-00001.parquet
+fetch openmath.parquet nvidia/OpenMathInstruct-2/resolve/469216e3f46f4dacf476b382e192485ea51a143e/data/train_1M-00000-of-00003.parquet
 fetch squad.parquet rajpurkar/squad/resolve/7b6d24c440a36b6815f21b70d25016731768db1f/plain_text/train-00000-of-00001.parquet
 fetch challenge.parquet allenai/ai2_arc/resolve/210d026faf9955653af8916fad021475a3f00453/ARC-Challenge/train-00000-of-00001.parquet
 fetch easy.parquet allenai/ai2_arc/resolve/210d026faf9955653af8916fad021475a3f00453/ARC-Easy/train-00000-of-00001.parquet

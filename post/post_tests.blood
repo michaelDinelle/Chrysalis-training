@@ -23,6 +23,12 @@ test "grade only unambiguous final answers and vote without a reference" {
     assert first_min([1.0,1.0,1.1])==0
     assert characters("ñΔx")==3
 }
+test "practice accepts only a solution with a matching final boxed answer" {
+    assert consistent_solution("we get \\boxed{\\frac{1}{2}}","0.5")
+    assert !consistent_solution("first \\boxed{2} then \\boxed{3}","2")
+    assert !consistent_solution("missing box","2")
+    assert !consistent_solution("\\boxed{}","")
+}
 test "all official tasks have the expected number of complete continuations" {
     provide {std.sys.Host} {
         if std.sys.Env.var("CH_POST_DATA") is .Some(root) {
@@ -184,6 +190,14 @@ test "token anchors survive a word joined to the case-normalized question" {
             let t=lexicon(root)?
             let dir="$root/.cache/post"
             let idx=screen_index("$dir/prompts.tsv",t)?
+            assert idx.links.len()==904
+            add_pair(mut idx,"jasper creek","willow marsh basalt quartz")?
+            assert prompt_overlap(t,idx,encode_text(t,"Jasper Creek? Answer: the willow marsh basalt quartz.").view_of())
+            assert prompt_overlap(t,idx,encode_text(t,"Willow marsh basalt quartz at Jasper Creek.").view_of())
+            assert !prompt_overlap(t,idx,encode_text(t,"Jasper Creek meets willow marsh.").view_of())
+            let left=encode_text(t,"Willow marsh basalt quartz")
+            for id in encode_text(t,"Jasper Creek") {left.push(id)}
+            assert !prompt_overlap(t,idx,left.view_of())
             let q=encode_text(t,"silver walnut pocket garden waits beside rain and sunlight across the lake")
             let k=0u64
             for i in 1..11u64 {k=k.wrapping_mul(SCREEN_BASE).wrapping_add(q[i].to_u64())}

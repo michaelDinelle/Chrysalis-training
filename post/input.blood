@@ -23,14 +23,19 @@ fn math_gold(v:std.json.DocNode) -> str {
     let s=field(v,"gold")
     if s!="" {std.text.trim(s)} else {boxed(field(v,"a"))}
 }
+fn consistent_solution(a:str,gold:str) -> bool {
+    let key=canonical(gold)
+    key!="" && canonical(boxed(a))==key
+}
 fn instruction(v:std.json.DocNode) -> (str,str) {
     let q=field(v,"q")
     let a=std.text.trim(field(v,"a"))
     if q=="" || a=="" {return ("","")}
     match field(v,"kind") {
-        "gsm"|"math"=>{
+        "gsm"|"math"|"derivation"=>{
             let gold=math_gold(v)
             if gold=="" || std.text.contains(gold,"\n") {return ("","")}
+            if field(v,"kind")=="derivation" && !consistent_solution(a,gold) {return ("","")}
             return (math_prompt(q)," $a\n#### $gold")
         }
         "short"|"context"=>return (q," $a")
@@ -63,7 +68,7 @@ fn prepare_post(root:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sy
     let excluded=new_guard()
     guard_prompts(mut excluded,"$dir/dev.jsonl")?
     guard_prompts(mut excluded,"$dir/rl.jsonl")?
-    for split in ["dev","rl","source","variants","conversation","explain"] {
+    for split in ["dev","rl","source","variants","conversation","explain","steps","science"] {
         let eval=split=="dev" || split=="rl"
         let skipped:u64=0
         let count:u64=0
@@ -80,7 +85,11 @@ fn prepare_post(root:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sy
             let x=encode_text(t,q)
             let y=encode_text(t,a)
             let n=x.len()+y.len()
-            if split!="dev" && (prompt_overlap(t,idx,x.view_of()) || prompt_overlap(t,idx,y.view_of())) {skipped+=1;continue}
+            if split!="dev" {
+                let doc_ids=x.clone()
+                for j in 1..y.len() {doc_ids.push(y[j])}
+                if prompt_overlap(t,idx,doc_ids.view_of()) {skipped+=1;continue}
+            }
             if n>2048 || y.len()<2 || token_match(mut g,x.view_of(),false)? || token_match(mut g,y.view_of(),false)? {
                 skipped+=1;continue
             }

@@ -42,7 +42,7 @@ The [results table](results.tsv) drives the chart, dashboard, record holders and
 
 The lowest unrounded 60-minute BPB determines the overall champion. Each shorter budget has its own record. Any verified model that sets a record keeps its revision, even when another model beats it later. Ties keep the incumbent. The historical standalone five-minute measurements remain in the table under their original IDs. They used their own cooldown and are excluded from the hour curves.
 
-**Data disclosure.** An additional check against the eight public tasks found short matching questions in the research corpus, sometimes with multiple answer choices nearby. Treat its task diagnostics as exploratory. The 20-source loss holdout is separate. No weights from these trials initialize the public candidate. The [release filter](post/screen.blood) removes entire matching document segments in a copy, leaves the originals intact and checks the copy again. It checks normalized 13-word windows, complete shorter questions of at least four words and exact 10-token prompt prefixes, including choice variants for short prompts. These tests cannot rule out paraphrases or every very short fragment.
+**Data disclosure.** An additional check against the eight public tasks found short matching questions in the research corpus, sometimes with multiple answer choices nearby. Treat its task diagnostics as exploratory. The 20-source loss holdout is separate. No weights from these trials initialize the public candidate. The [release filter](post/screen.blood) removes entire matching document segments in a copy, leaves the originals intact and checks the copy again. It checks normalized 13-word windows, shorter public questions of at least three words and exact 10-token prompt prefixes. For one- and two-word prompts, the filter requires a matching choice in the same segment. It checks every choice without consulting the answer key. Isolated common words, paraphrases and fragments can remain.
 
 ## What is measured
 
@@ -90,6 +90,8 @@ The [corpus run](post/base.blood) uses each selected packed row once. Its source
 
 [Preparation](post/fetch.sh) pins public inputs, converts Parquet locally with the DuckDB CLI and uses the same Blood tokenizer and exclusion checks. Data includes GSM8K and MATH training solutions, MetaMathQA variants linked to source questions, Orca Math, SmolTalk, SQuAD, ARC training examples and CommonsenseQA. These include synthetic solutions. Zero demonstrations describes evaluation prompting. It does not mean the task was absent from training. We partition original math questions before admitting variants and exclude matching held-out questions and passages. Near duplicates and paraphrases can remain.
 
+The optional practice phase adds [OpenMathInstruct-2](https://huggingface.co/datasets/nvidia/OpenMathInstruct-2) by Toshniwal et al. and [QASC](https://huggingface.co/datasets/allenai/qasc) by Khot et al. Both dataset cards specify CC BY 4.0. We filter the first training shard of the one-million-example OpenMath subset for compact, consistent worked solutions and turn the QASC training split into short questions with or without supporting facts. These examples pass through the same overlap filter as the rest of supervised training. A matching final answer does not validate every reasoning step.
+
 Each step below is an independent operation on the rental. Setup and the web app do not launch any of them.
 
 | Operation | Explicit command |
@@ -101,6 +103,7 @@ Each step below is an independent operation on the rental. Setup and the web app
 | Compare packed and interactive scores | `bash post/run.sh check BASE_ID parity` |
 | Supervised fine-tuning | `bash post/run.sh sft BASE_ID broad` |
 | Concise reasoning pass | `bash post/run.sh sft SFT_ID concise` |
+| Additional practice | `bash post/run.sh sft SFT_ID practice` |
 | Held-out development check | `bash post/run.sh dev MODEL_ID greedy` |
 | Verifiable reinforcement learning | `bash post/run.sh rl SFT_ID loo8` |
 | Score the frozen model once | `bash post/run.sh bench MODEL_ID frozen` |
@@ -121,7 +124,7 @@ The [MiMo RL portal](https://mimo.xiaomi.com/rl/) informed the split between tra
 
 ## Live interfaces
 
-`make app` builds a single native Blood server, a WebAssembly client and the isolated GPU workers. [Blood’s browser host](https://github.com/anomalyco/blood/tree/f3fc22cb0beab5bef698feaf274a7d472deb61af/pkg/ui/web) draws the charts. Browser bindings handle input, accessibility, networking and graphics. Both services bind to loopback. Overview combines the pretraining and post-training cards. The dashboard reads measured scores from the same [results reader](control/results.blood) as the graph and playground. The live clock is an estimate between trainer samples.
+`make app` builds a single native Blood server, a WebAssembly client and the isolated GPU workers. [Blood’s browser host](https://github.com/anomalyco/blood/tree/f3fc22cb0beab5bef698feaf274a7d472deb61af/pkg/ui/web) draws the charts. Browser bindings handle input, accessibility, networking and graphics. The server binds to loopback. Overview combines the pretraining and post-training cards. The dashboard reads measured scores from the same [results reader](control/results.blood) as the graph and playground. The live clock is an estimate between trainer samples.
 
 `./lab audit` verifies retained files and measurements on the rental. `./lab graph` prints the current SVG. The playground loads weights only when someone requests a completion.
 

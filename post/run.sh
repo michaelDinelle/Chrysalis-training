@@ -49,6 +49,10 @@ if [[ $stage == resume ]];then
     parent=scratch
     out="$PWD/runs/$id"
     [[ -s $out/resume/model && -s $out/resume/sampler && ! -d $out/final && ! -L $out ]]
+    for f in .cache/post/prompts.tsv .cache/post/audits/*.clean .cache/post/corpus/*/*.bin;do
+        [[ -s $f && ! $f -nt $out/source/tune ]] || { echo 'Release inputs changed since launch. Start fresh.' >&2;exit 1; }
+    done
+    [[ $(find .cache/post/corpus -name '*.bin' -type f |wc -l) == 72 ]]
     env_args+=("CH_RESUME=$out")
 else
     id="$(date -u +%Y%m%dT%H%M%SZ)-$(od -An -N3 -tx1 /dev/urandom | tr -d ' ')"

@@ -64,12 +64,12 @@ where (ends_with(type,'Rephrased') or ends_with(type,'AnsAug'))
 and key_of(original_question) in (select k from gold where part='sft')
 and key_of(query) not in (select k from blocked)
 and len(split_part(response,'The answer is:',2)) between 1 and 192
-qualify row_number() over(partition by key_of(query) order by len(response),response)<=3;
-copy (select distinct * from augmented order by q,a,gold) to 'variants.jsonl' (format json);
+qualify row_number() over(partition by key_of(query) order by len(response),response,query,type,original_question)<=3;
+copy (select distinct * from augmented order by q,a,gold,kind) to 'variants.jsonl' (format json);
 
 copy (select 'explain' kind,question q,answer a,'' gold from 'raw/orca.parquet'
 where len(answer)<=1500 and key_of(question) not in (select k from blocked)
-qualify row_number() over(partition by key_of(question) order by answer)=1 order by q) to 'explain.jsonl' (format json);
+qualify row_number() over(partition by key_of(question) order by answer,question)=1 order by q) to 'explain.jsonl' (format json);
 
 create temp table short as
 select 'context' kind, context||chr(10)||qa(question) q,answers.text[1] a from 'raw/squad.parquet'
@@ -84,6 +84,28 @@ copy (select kind,q,a,'' gold from short where len(a)>0 and len(q)>0 order by ki
 select part,kind,count(*) from gold group by part,kind order by part,kind;
 select kind,count(*) from augmented group by kind;
 select kind,count(*) from short group by kind;
+
+-- Extra practice uses a single pinned training shard. Admit original problems
+-- only from our supervised partition. A generated problem must have a new key.
+copy (
+    select 'derivation' kind, problem q, strip(generated_solution) a, strip(expected_answer) gold
+    from 'raw/openmath.parquet'
+    where len(strip(expected_answer)) between 1 and 128 and len(generated_solution) between 100 and 1024
+      and not contains(generated_solution,'###') and not contains(generated_solution,repeat(chr(96),3))
+      and key_of(problem) not in (select k from blocked)
+      and key_of(problem) not in (select key_of(q) from augmented)
+      and ((problem_source in ('gsm8k','math') and key_of(problem) in (select k from gold where part='sft'))
+        or (problem_source in ('augmented_gsm8k','augmented_math') and key_of(problem) not in (select k from gold)))
+    qualify row_number() over(partition by key_of(problem) order by len(generated_solution),generated_solution,problem,expected_answer)=1
+    order by q,a
+) to 'steps.jsonl' (format json);
+copy (
+    select 'context' kind, if(hash(id)%2=0,strip(fact1)||' '||strip(fact2)||chr(10),'')||qa(question) q,
+           choices.text[list_position(choices.label,answerKey)] a, '' gold
+    from 'raw/qasc.parquet'
+    where key_of(question) not in (select k from blocked) and len(a)>0
+    qualify row_number() over(partition by key_of(question) order by id)=1 order by q,a
+) to 'science.jsonl' (format json);
 
 -- Every choice is treated identically. The filter never consumes the answer key.
 -- Use original question text, including the WinoGrande slot. Include filled
@@ -101,7 +123,13 @@ copy (
     union all select task,regexp_replace(opt||' '||body,'\s+',' ','g') from prompts,unnest(choices) c(opt) where task='winogrande'
     union all select task,regexp_replace(body||' '||opt,'\s+',' ','g') from prompts,unnest(choices) c(opt)
        where task!='winogrande' and len(string_split(body,' '))<9
+    union all select 'pair', stem||'|'||option_words from (
+        select trim(regexp_replace(lower(body),'[^a-z0-9]+',' ','g')) stem,
+               trim(regexp_replace(lower(opt),'[^a-z0-9]+',' ','g')) option_words
+        from prompts,unnest(choices) c(opt) where task not in ('train-dev','winogrande')
+    ) where len(string_split(stem,' '))<=2 and len(stem)>0 and len(option_words)>0
     union all select 'math-dev',regexp_replace(q,'\s+',' ','g') from 'dev.jsonl'
+    order by 1,2
 ) to 'prompts.tsv' (format csv,header false,delimiter '\t',quote '');
 -- Monitoring only, never a source of examples or gradients.
 copy (select text from 'raw/wiki-dev.parquet') to 'wiki-dev.jsonl' (format json);
