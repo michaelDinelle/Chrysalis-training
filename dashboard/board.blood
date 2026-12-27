@@ -34,11 +34,11 @@ impl ui.App<Msg> for Model {
             .Zoom {index,a,b}=>{zoom(mut s.page,index,a,b)}
             .Focus {index,key}=>{if index<s.page.plots.len() {s.page.plots[index].focus=key.clone()}}
             .Play {cmd,value,index}=>{s.reply=play_command(mut s.play,cmd,value,index)}
-            .Refresh=>{s.opt.online=true;project_page(mut s)}
+            .Refresh=>{s.opt.online=true;project_page(mut s,true)}
             .Control {cmd,value}=>{
                 update(mut s.opt,cmd,value)
                 if cmd=="compare-data" || cmd=="against" || std.text.starts_with(cmd,"stage-") || cmd=="trace" || cmd=="log" || cmd=="cohort" || cmd=="min" || cmd=="slots" || cmd=="step" {s.page.plots.clear()}
-                project_page(mut s)
+                project_page(mut s,false)
             }
         }
     }
@@ -69,12 +69,13 @@ fn update(mut o: Options, cmd: str, x: str) {
     if cmd=="offline" { o.online=false }
     if cmd=="online" { o.online=true }
 }
-fn render(mut s: Model) -> bool {
+fn render(mut s:Model) -> bool {render_frame(mut s,true)}
+fn render_frame(mut s: Model,new_frame:bool) -> bool {
     let doc=try { std.json.Doc.parse(s.json)? } catch { _ => return false }
     let state=doc.root()
     let .Some(runs)=state.get("runs") else { return false }
     if !runs.is_array() || !ok(num(state,"now")) { return false }
-    if !append_samples(mut s.samples,state) {return false}
+    if new_frame && !append_samples(mut s.samples,state) {return false}
     let sel=select_runs(runs,state,s.opt,mut s.palette)
     let page=Page {}
     page.body=header(state,runs,sel,s.opt)
@@ -124,9 +125,9 @@ fn render(mut s: Model) -> bool {
     true
 }
 
-fn project_page(mut s:Model) {
+fn project_page(mut s:Model,new_frame:bool) {
     s.reply=""
-    if s.json!="" && render(mut s) {
+    if s.json!="" && render_frame(mut s,new_frame) {
         s.reply="${s.opt.theme}\n${s.page.body}"
     }
 }

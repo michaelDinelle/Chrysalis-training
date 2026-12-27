@@ -18,7 +18,7 @@ fn append_samples(mut cache:Samples,state:std.json.DocNode) -> bool {
     if offset!=0 && offset!=cache.rows.len() {return false}
     if total==0 {cache=Samples {id};return true}
     let .Some(items)=stage.get("trace") else {return false}
-    let delta=std.json.decode<Vec<StagePoint>>(items.encode()) ?? return false
+    let delta=std.json.decode_bytes<Vec<StagePoint>>(items.raw_bytes()) ?? return false
     if offset==0 {cache=Samples {id,rows:move delta};return true}
     for x in delta {cache.rows.push(x.clone())}
     true
