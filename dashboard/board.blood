@@ -12,6 +12,7 @@ enum Msg {
 }
 struct Model {
     page: Page = Page {}
+    samples:Samples=Samples {}
     selected: u64 = 0
     reply: str = ""
     json: str = ""
@@ -45,7 +46,7 @@ impl ui.App<Msg> for Model {
 
 fn update(mut o: Options, cmd: str, x: str) {
     if cmd=="Overview" || cmd=="Playground" || cmd=="Hardware" || cmd=="Data" || cmd=="Setup" {
-        if o.tab!=cmd { o.tab=cmd.clone();o.trace="";o.selected_run="";o.log=false;o.axis="min";o.smooth=0.6;o.source=false;o.cumulative=false }
+        if o.tab!=cmd {o.tab=cmd.clone()}
     }
     if cmd=="stage-min" || cmd=="stage-step" || cmd=="stage-slots" {o.stage_axis=cmd[6..cmd.len()].clone()}
     if cmd=="stage-more" {o.expand_rl=!o.expand_rl}
@@ -66,6 +67,7 @@ fn render(mut s: Model) -> bool {
     let state=doc.root()
     let .Some(runs)=state.get("runs") else { return false }
     if !runs.is_array() || !ok(num(state,"now")) { return false }
+    if !append_samples(mut s.samples,state) {return false}
     let sel=select_runs(runs,state,s.opt,mut s.palette)
     let page=Page {}
     page.body=header(state,runs,sel,s.opt)
@@ -88,7 +90,7 @@ fn render(mut s: Model) -> bool {
         if field(state,"protocol")=="post-v1" {
             if s.opt.tab=="Setup" {release_setup(mut page,state)}
             else if s.opt.tab=="Data" {release_data(mut page,state,s.opt)}
-            else {post_page(mut page,state,s.opt)}
+            else {post_page(mut page,state,s.opt,s.samples.rows)}
         } else if s.opt.tab=="Setup" {setup(mut page,runs,sel)}
         else if s.opt.tab=="Data" {composition(mut page,state,runs,sel,s.opt)}
         else {overview(mut page,state,runs,sel,s.opt)}

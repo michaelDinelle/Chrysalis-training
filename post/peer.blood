@@ -1,0 +1,140 @@
+namespace lab
+
+// Blind adapter. Requests contain no answer keys. The public model uses its
+// published medium-effort chat format and the authors' boxed-answer instruction.
+@derive(std.Json)
+struct PeerRequest {i:u64,prompt:str="",options:Vec<Vec<str>> = []}
+@derive(std.Json)
+struct PeerOutput {i:u64,responses:Vec<str>,nll:Vec<f64>}
+fn peer_request(row:std.json.DocNode,i:u64) -> PeerRequest fails {Problem} {
+    let v=PeerRequest {i}
+    let task=field(row,"task")
+    if task=="gsm8k" || task=="math500" {
+        v.prompt="${field(row,"q")}\n\nPut your final answer inside \\boxed{}."
+    } else {
+        let .Some(choices)=row.get("choices") else {fail .Invalid {msg:"No choices"}}
+        let it=choices.elems()
+        while it.next(choices) is .Some(c) {
+            let (prefix,full,_)=option_input(row,c.as_str() ?? "")
+            v.options.push([prefix,full])
+        }
+        check(v.options.len()>=2,"Missing reference continuations")?
+    }
+    v
+}
+fn suite_index(name:str) -> u64 fails {Problem} {
+    for k in 0..8u64 {if SUITE[k]==name {return k}}
+    fail .Invalid {msg:"Unknown public task"}
+}
+fn peer_questions(root:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let counts=[0u64;8]
+    let i=0u64
+    for line in json_lines("$root/.cache/post/exam.jsonl")? {
+        let doc=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Unreadable comparison split"}
+        let k=suite_index(field(doc.root(),"task"))?
+        check((k<2)==(i<EXAM_N[0]+EXAM_N[1]),"Wrong generation order")?
+        counts[k]+=1
+        log_line(json(peer_request(doc.root(),i)?))?
+        i+=1
+    }
+    for k in 0..8u64 {check(counts[k]==EXAM_N[k],"Incomplete comparison split")?}
+}
+
+fn grade_item(mut x:Result,row:std.json.DocNode,pred:PeerOutput) fails {Problem} {
+    if x.task=="gsm8k" || x.task=="math500" {
+        check(pred.nll.is_empty() && pred.responses.len()==9,"Wrong math draw count")?
+        let gold=canonical(field(row,"a"))
+        let guesses:Vec<str> = []
+        for s in pred.responses {guesses.push(canonical(final_text(s)))}
+        let _=grade_math(mut x,guesses.slice(0,1),gold)?
+        let _=grade_math(mut x,guesses.slice(1,9),gold)?
+    } else {
+        let .Some(options)=row.get("choices") else {fail .Invalid {msg:"Missing options"}}
+        check(pred.responses.is_empty() && pred.nll.len()==options.len(),"Mismatched option list")?
+        let lengths:Vec<u64> = []
+        let it=options.elems()
+        while it.next(options) is .Some(v) {
+            let (_,_,n)=option_input(row,v.as_str() ?? "")
+            lengths.push(n)
+        }
+        let _=grade_options(mut x,pred.nll.view_of(),lengths.view_of(),natural(field(row,"a"))?)?
+    }
+}
+// Called only from a completed frozen comparison. Bind every response to its
+// label-free request and recheck the exact denominators on each evidence audit.
+fn grade_peer(root:str,dir:str) -> Vec<Result> needs {std.sys.Fs} fails {Problem} {
+    let exam=json_lines("$root/.cache/post/exam.jsonl")?
+    let requests=json_lines("$dir/peer-input.jsonl")?
+    let outputs=json_lines("$dir/peer.jsonl")?
+    check(exam.len()==outputs.len() && exam.len()==requests.len(),"Incomplete peer predictions")?
+    let scores:Vec<Result> = []
+    for k in 0..8u64 {scores.push(Result {task:SUITE[k].clone()})}
+    for i in 0..exam.len() {
+        let doc=std.json.Doc.parse(exam[i]) ?? fail .Invalid {msg:"Unreadable comparison input"}
+        let r=doc.root()
+        let k=suite_index(field(r,"task"))?
+        let response=std.json.decode<PeerOutput>(outputs[i]) ?? fail .Invalid {msg:"Bad peer row $i"}
+        check(response.i==i && json(peer_request(r,i)?)==requests[i],"Wrong prompt or order in peer row $i")?
+        grade_item(mut scores[k],r,response)?
+    }
+    validate_scores(scores,true)?
+    scores
+}
+fn peer_line(owner:TuneState,scores:Vec<Result>) -> str {
+    let r=Row {run:owner.id.clone(),status:"peer",diag_state:"complete",description:"Superintelligence 1 v1.1.0",
+        source:"post/peer.sh",recipe:"F16",protocol:RELEASE.clone(),engine:"llama.cpp"}
+    "${encode(r,true)}\t-\t19514\t16371\t-\t-\t${std.text.join(post_counts(scores),"\t")}\t-\t-"
+}
+fn read_peer(mut book:Book,v:Vec<str>) fails {Problem} {
+    check(!book.post.is_empty() && v.len()==57,"Orphan reference score")?
+    let j=book.post.len()-1u64
+    let scores=read_counts(v,true)?
+    validate_scores(scores,true)?
+    check(book.post[j].state.stage=="bench" && book.post[j].peer.is_empty() &&
+        std.text.join(v,"\t")==peer_line(book.post[j].state,scores),"Incorrect reference owner or counts")?
+    book.post[j].peer=move scores
+}
+
+@derive(std.Json)
+struct MathAnswer {task:str,i:u64,draws:u64,index:u64,response:str,answer:str}
+@derive(std.Json)
+struct ChoiceAnswer {task:str,i:u64,nll:Vec<f64>,prediction:u64,normalized:u64}
+
+// Replay every prediction with the same grader, in the original dataset order.
+// Generation emits greedy then eight samples. Choices are batched by task.
+fn verify_answers(root:str,dir:str,saved:Vec<Result>) needs {std.sys.Fs} fails {Problem} {
+    let exam=json_lines("$root/.cache/post/exam.jsonl")?
+    let evidence=json_lines("$dir/answers.jsonl")?
+    let math=EXAM_N[0]+EXAM_N[1]
+    let start=[0u64;8]
+    let scores:Vec<Result> = []
+    let next=math*9u64
+    for k in 0..8u64 {
+        scores.push(Result {task:SUITE[k].clone()})
+        if k>=2 {start[k]=next;next+=EXAM_N[k]}
+    }
+    check(evidence.len()==next && exam.len()+8u64*math==next,"Incomplete answer evidence")?
+    for i in 0..exam.len() {
+        let doc=std.json.Doc.parse(exam[i]) ?? fail .Invalid {msg:"Malformed comparison question"}
+        let row=doc.root()
+        let k=suite_index(field(row,"task"))?
+        check(scores[k].n<EXAM_N[k] && (k<2)==(i<math),"Unexpected task sequence")?
+        let out=PeerOutput {i,responses:[],nll:[]}
+        if k<2 {
+            for j in 0..9u64 {
+                let index=if j==0 {i}else{math+8u64*i+j-1u64}
+                let a=std.json.decode<MathAnswer>(evidence[index]) ?? fail .Invalid {msg:"Malformed response"}
+                check(a.i==i && a.task==SUITE[k] && a.answer==canonical(final_text(a.response)) &&
+                    (if j==0 {a.draws==1 && a.index==0}else{a.draws==8 && a.index==j-1u64}),"Misaligned response")?
+                out.responses.push(move a.response)
+            }
+        } else {
+            let a=std.json.decode<ChoiceAnswer>(evidence[start[k]+scores[k].n]) ?? fail .Invalid {msg:"Malformed choice"}
+            check(a.task==SUITE[k] && a.i==scores[k].n,"Misaligned choice")?
+            out.nll=move a.nll
+        }
+        grade_item(mut scores[k],row,out)?
+    }
+    validate_scores(scores,true)?
+    check(post_counts(scores)==post_counts(saved),"Raw answers disagree with the frozen scores")?
+}

@@ -1,0 +1,114 @@
+namespace lab
+
+// The first 20 groups of the frozen evaluation pack are exactly the BPB
+// holdout. No benchmark example or answer is read for these measurements.
+@derive(std.Json)
+struct Validation {
+    step:u64,slots:u64,at:f64,duration:f64=0.0,bpb:f64=0.0,nats:f64=0.0,
+    tokens:u64=0,bytes:u64=0,per_source:Vec<f64> = []
+}
+fn validation_prefix(root:str) -> Vec<u8> needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let f=std.sys.Fs.open("$root/data/eval.bin",.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close(move f) ?? ()}
+    let buf=std.bytes.Bytes.new()
+    let a=std.bytes.Bytes.new()
+    exactly(f,0,8,mut a)?
+    check(array_u32(a.view_of(),0)==0x33455643 && array_u32(a.view_of(),4)==46,"Invalid evaluator header")?
+    let off=8u64
+    for _ in 0..20u64 {
+        exactly(f,off,24,mut a)?
+        check(array_u32(a.view_of(),0)==0 && array_u32(a.view_of(),4)==32 && array_u32(a.view_of(),12)>0,"Wrong validation set")?
+        let packs=array_u32(a.view_of(),8)
+        check(packs>0 && packs<=32,"Invalid validation packet count")?
+        buf.push_bytes(a.view_of());off+=24
+        for _ in 0..packs {
+            exactly(f,off,16,mut a)?
+            let n=array_u32(a.view_of(),0);let docs=array_u32(a.view_of(),4)
+            let t=array_u32(a.view_of(),8);let spans=array_u32(a.view_of(),12)
+            check(n>0 && n<=16384 && docs>0 && docs<=n && t>0 && t<=n && spans>0 && spans<=32,"Wrong validation lengths")?
+            buf.push_bytes(a.view_of());off+=16
+            let size=2u64*((n+t+1u64)&0xfffffffffffffffeu64)+4u64*(docs+1u64+t+3u64*spans)
+            exactly(f,off,size,mut a)?
+            buf.push_bytes(a.view_of());off+=size
+        }
+    }
+    let v:Vec<u8> = []
+    for x in buf.view_of() {v.push(x)}
+    v
+}
+fn heldout(data:[u8],mut v:Validation) needs {Post} fails {Problem} {
+    let at=0u64
+    for _ in 0..20u64 {
+        let batches=array_u32(data,at+8u64)
+        let bytes=array_u32(data,at+12u64)
+        let count=0u64
+        let nats=0.0
+        at+=24
+        for _ in 0..batches {
+            let n=array_u32(data,at);let nd=array_u32(data,at+4u64)
+            let nt=array_u32(data,at+8u64);let segs=array_u32(data,at+12u64)
+            at+=16
+            let x=words_le(data[at..at+2u64*n])?
+            let y=words_le(data[at+2u64*n..at+2u64*(n+nt)])?
+            at+=2u64*((n+nt+1u64)&0xfffffffffffffffeu64)
+            let cu:Vec<i32> = [];let rows:Vec<i32> = []
+            for _ in 0..nd+1u64 {cu.push(array_u32(data,at).to_i32());at+=4}
+            for _ in 0..nt {rows.push(array_u32(data,at).to_i32());at+=4}
+            let loss=Vec.filled(nt,0.0f32)
+            check(Post.score(x.view_of(),cu.view_of(),rows.view_of(),y.view_of(),mut loss.slice_mut(0,nt))==0,"Validation forward pass failed")?
+            let k=0u64
+            for _ in 0..segs {
+                let len=array_u32(data,at)
+                check(len>0 && k+len<=nt && array_u32(data,at+4u64)==1 && array_u32(data,at+8u64)==0,"Invalid validation row")?
+                let sum=0.0
+                for j in k..k+len {sum+=loss[j].to_f64()}
+                check(finite(sum) && sum>0.0,"Invalid validation loss")?
+                // Match the protected scorer's per-row f32 reduction.
+                nats+=(sum/len.to_f64()).to_f32().to_f64()*len.to_f64()
+                k+=len;at+=12;count+=1
+            }
+            check(k==nt,"Incomplete validation packet")?
+            v.tokens+=nt
+        }
+        check(count==32 && bytes>0,"Incomplete holdout")?
+        let y=nats/0.6931471805599453/bytes.to_f64()
+        v.bpb+=y;v.nats+=nats;v.bytes+=bytes
+        v.per_source.push(y)
+    }
+    check(at==data.len() && v.tokens>0,"Holdout has trailing bytes")?
+    v.bpb/=20.0;v.nats/=v.tokens.to_f64()
+}
+fn loss_point(data:[u8],out:str,mut st:TuneState)
+    needs {Post,std.sys.Clock,std.sys.Stdio,std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let t=now()
+    let v=Validation {step:st.step,slots:st.slots,at:t-st.started}
+    heldout(data,mut v)?
+    v.duration=now()-t
+    st.signal.eval_s+=v.duration
+    st.validation=.Some(move v)
+    tune_log(out,mut st)?
+    st.validation=.None
+}
+
+// Read a saved in-flight snapshot without registering another model. This is
+// also the parity path for comparing a saved file to a live device copy.
+fn inspect_snapshot(root:str,id:str,step:u64)
+    needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env} fails {Problem,std.sys.IoError} {
+    check(run_id(id) && step>0 && step<=RELEASE_STEPS,"Invalid source step")?
+    let path="$root/runs/$id/development/at-$step"
+    check((std.sys.Env.var("CH_RESUME") ?? "")==path && (std.sys.Env.var("CH_OUT") ?? "")==path,"Wrong checkpoint")?
+    let guard=guard_generation(root)?
+    defer {std.sys.Fs.close(move guard) ?? ()}
+    let lease=lock_gpu(root)?
+    defer {std.sys.Fs.close(move lease) ?? ()}
+    let input=validation_prefix(root)?
+    let meta=[0u64;5]
+    check(Post.open(false)==0,"Snapshot initialization failed")?
+    defer {let _=Post.close()}
+    check(Post.restore(mut meta)==0 && meta[0]==step && meta[2]==step*262144u64,"Invalid recovery counts")?
+    let v=Validation {step,slots:meta[2],at:meta[1].to_f64()/1e9}
+    let t=now()
+    heldout(input.view_of(),mut v)?
+    v.duration=now()-t
+    log_line(json(v))?
+}

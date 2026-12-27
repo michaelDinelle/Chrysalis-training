@@ -71,6 +71,10 @@ else
         if [[ -s $base/source/identity ]];then cp "$base/source/identity" "$out/source/"
         else sed -n 's/^RECIPE=//p' "$base/source/recipe.env" >"$out/source/identity";fi
     fi
+    if [[ $stage == bench && -s .cache/post/peer/answers.jsonl ]];then
+        cp --reflink=auto .cache/post/peer/requests.jsonl "$out/peer-input.jsonl"
+        cp --reflink=auto .cache/post/peer/answers.jsonl "$out/peer.jsonl"
+    fi
     printf '%s\n' "$rate" >"$out/usd_h"
 fi
 if [[ $stage == base || $stage == resume ]];then

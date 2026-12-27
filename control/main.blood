@@ -68,6 +68,7 @@ fn dispatch(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.s
         screen_pool(home,args[1],a)?
         return
     }
+    if a=="peer-questions" && n==1 {peer_questions(home)?;return}
     if a=="prepare-post" && n==1 { prepare_post(home)?;return }
     if a=="stream" && n==1 {stream(home)?;return}
     if a=="check-original" && n==1 {check_original(home,"$home/data/train")?;return}

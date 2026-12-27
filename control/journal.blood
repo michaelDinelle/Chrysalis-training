@@ -1,0 +1,129 @@
+namespace lab
+
+// A read-through cache of complete records from the one writer. It has no
+// authority over saved scores. Replacement, truncation and recovery all
+// force clients to discard an abandoned prefix.
+struct Journal {
+    owner:str="",offset:u64=0,stamp:i64=0,epoch:u64=0
+    last:Option<TuneState> = .None, previous:Option<TuneState> = .None
+    points:Vec<StagePoint> = [],observations:Vec<Validation> = [],checks:Vec<Probe> = []
+}
+fn start_trace(mut t:Journal,key:str,len:u64,stamp:i64) -> u64 {
+    if t.owner!=key || len<t.offset || (len==t.offset && t.stamp!=stamp) {
+        t=Journal {owner:key.clone(),epoch:t.epoch+1u64}
+    }
+    t.stamp=stamp
+    t.offset
+}
+fn append_trace(mut t:Journal,owner:str,id:str,chunk:str) fails {Problem} {
+    check(t.owner==owner && std.text.ends_with(chunk,"\n"),"Bad trace cursor")?
+    for line in std.text.split(chunk,"\n") {
+        if line=="" {continue}
+        let r=std.json.decode<TuneState>(line) ?? fail .Invalid {msg:"Malformed training observation"}
+        check(r.id==id && r.elapsed>=0.0,"Mismatched training observation")?
+        t.last=.Some(r.clone())
+        if r.validation is .Some(value) {
+            t.observations.push(value.clone())
+            continue
+        }
+        if r.evaluation is .Some(q) {
+            if q.finished && q.ordinal>0 && q.ordinal==t.checks.len()+1u64 {t.checks.push(q.clone())}
+            continue
+        }
+        if r.finished {continue}
+        let prior=t.previous.take() ?? TuneState {id:id.clone(),parent:r.parent.clone(),stage:r.stage.clone(),recipe:r.recipe.clone(),started:r.started}
+        if r.elapsed<prior.elapsed || r.seen<prior.seen {
+            t.epoch+=1
+            while !t.points.is_empty() && t.points[t.points.len()-1u64].seen>r.seen {let n=t.points.len()-1u64;t.points.truncate(n)}
+            while !t.observations.is_empty() && t.observations[t.observations.len()-1u64].step>r.step {let n=t.observations.len()-1u64;t.observations.truncate(n)}
+            while !t.checks.is_empty() && t.checks[t.checks.len()-1u64].step>r.step {let n=t.checks.len()-1u64;t.checks.truncate(n)}
+        } else if r.seen>prior.seen && r.elapsed>prior.elapsed {
+            check(r.signal.wins.len()==9 && prior.signal.wins.len()==9,"Missing reward bins")?
+            t.points.push(post_sample(r,prior))
+        }
+        t.previous=.Some(move r)
+    }
+    t.offset+=chunk.len()
+}
+struct TracePage {
+    token:str,fromIndex:u64,points:Vec<StagePoint>,checks:Vec<Probe>,
+    observations:Vec<Validation>,last:Option<TuneState>
+}
+fn trace_page(t:Journal,after:str) -> TracePage {
+    let key="${t.owner}.${t.epoch}."
+    let n=t.points.len()
+    let start=integer(std.text.strip_prefix(after,key) ?? "")
+    if start>n {start=0}
+    TracePage {token:"$key$n",fromIndex:start,points:t.points.slice(start,n),
+        observations:t.observations.clone(),checks:t.checks.clone(),last:t.last.clone()}
+}
+fn trace_packet(root:str,mut board:Board,queue:std.sync.Shared<std.sync.Mutex<Queue>>,after:str)
+    -> str needs {std.sys.Fs} fails {Problem} {
+    let j=0u64
+    if board.selection!="" && board.selection!=RELEASE {
+        while j<board.post.len() && board.post[j].name!=board.selection {j+=1}
+    }
+    if j>=board.post.len() {return ""}
+    let id=board.post[j].state.id.clone()
+    if !run_id(id) {return ""}
+    let path="$root/runs/$id/log.jsonl"
+    let fd=try {std.sys.Fs.open(path,.ReadNonBlockNoFollow)?} catch {_=>return ""}
+    defer {std.sys.Fs.close(move fd) ?? ()}
+    let st=std.sys.Fs.stat_fd(fd) ?? fail .Invalid {msg:"Cannot read stage evidence"}
+    check(st.kind==.File,"Unexpected telemetry source")?
+    let key="$id.${st.dev}.${st.inode}"
+    let at=std.sync.Shared.with_mutex(queue,{mut q=>start_trace(mut q.trace,key,st.len,st.modified.ns)})
+    while at<st.len {
+        let size=minn(st.len-at,2u64<<20u64)
+        let data=std.bytes.Bytes.new()
+        let got=std.sys.Fs.read_at(fd,at,size,mut data) ?? fail .Invalid {msg:"Unreadable stage telemetry"}
+        check(got==size,"Concurrent replacement of stage telemetry")?
+        let bytes=data.view_of()
+        let end=got
+        while end>0 && bytes[end-1u64]!=10u8 {end-=1}
+        if end==0 {break}
+        let chunk=std.bytes.to_str(bytes[0..end]) ?? fail .Invalid {msg:"Invalid telemetry encoding"}
+        let accepted=std.sync.Shared.with_mutex(queue,{mut q=>
+            try {append_trace(mut q.trace,key,id,chunk)?;true} catch {_=>{q.trace=Journal {};false}}
+        })
+        check(accepted,"Invalid or mismatched training observations")?
+        at+=end
+    }
+    let frame=std.sync.Shared.with_mutex(queue,{q=>trace_page(q.trace,after)})
+    if board.post[j].state.finished {
+        if frame.last is .Some(last) && last.finished {board.post[j].state.signal=last.signal.clone()}
+    } else {
+        if frame.last is .Some(last) {board.post[j].state=last.clone()}
+        board.post[j].checks=move frame.checks
+        board.post[j].validation=move frame.observations
+    }
+    board.post[j].traceFrom=frame.fromIndex
+    board.post[j].traceCount=frame.fromIndex+frame.points.len()
+    board.post[j].trace=move frame.points
+    frame.token.clone()
+}
+
+test "a returning reader gets only new updates, and a recovery clears the abandoned tail" {
+    let t=Journal {}
+    let id="20300102T000001Z-123456"
+    let s=TuneState {id:id.clone(),parent:"",stage:"base",recipe:"iris16",started:80.0}
+    assert start_trace(mut t,"owner",0,2)==0
+    for i in 1..5u64 {
+        s.step=i;s.seen=i*256u64;s.targets=i*250u64;s.slots=s.seen;s.elapsed=i.to_f64()*0.5;s.loss=9.0-i.to_f64()
+        append_trace(mut t,"owner",id,"${json(s)}\n")?
+    }
+    let first=trace_page(t,"")
+    assert first.fromIndex==0 && first.points.len()==4 && first.points[3].speed==512.0
+    assert trace_page(t,first.token).points.is_empty()
+    s.step=5;s.seen=1280;s.elapsed=2.5;s.targets=1250;s.slots=1280
+    append_trace(mut t,"owner",id,"${json(s)}\n")?
+    let delta=trace_page(t,first.token)
+    assert delta.fromIndex==4 && delta.points.len()==1 && delta.points[0].target_s==500.0
+    s.step=2;s.seen=512;s.elapsed=1.0;s.slots=512;s.targets=500
+    append_trace(mut t,"owner",id,"${json(s)}\n")?
+    let reset=trace_page(t,delta.token)
+    assert reset.fromIndex==0 && reset.points.len()==2
+    assert start_trace(mut t,"owner",8,4)==0
+    assert trace_page(t,reset.token).points.is_empty()
+    assert try {append_trace(mut t,"owner",id,"partial")?;false} catch {_=>true}
+}

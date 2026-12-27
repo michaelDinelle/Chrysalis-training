@@ -481,15 +481,19 @@ struct Model {
         CU(cudaGetLastError());
     }
 
-    void init(int mode){
-        TRY(dist_init());
+    void init(int mode,const Model* origin=nullptr){
+        if(!origin)TRY(dist_init());
         world=dist_world();rank=dist_rank();training=mode!=2;tuning=mode==3;
         fail_if(tuning&&world!=1,"post-training requires one device");
         out=env("CH_OUT");fail_if(out.empty(),"CH_OUT required");
         resume=env("CH_RESUME",out.c_str());
         if(rank==0)fs::create_directories(out);
         production=mode==4||mode==5;
-        if(mode==0||mode==4){configure();if(production)c.seconds=0;}
+        if(origin){
+            fail_if(training||!origin->training||origin->world!=1,"invalid snapshot context");
+            c=origin->c;routing=origin->routing;recurrence=origin->recurrence;
+            ple=origin->ple;split=origin->split;lexical=origin->lexical;sense_cfg=origin->sense_cfg;
+        }else if(mode==0||mode==4){configure();if(production)c.seconds=0;}
         else {
             string path=reading()+"/model";
             std::ifstream f(path,std::ios::binary);
@@ -1226,7 +1230,8 @@ struct Model {
     }
 };
 
-static std::unique_ptr<Model> active;
+static std::unique_ptr<Model> active, observer;
+static bool observing=false;
 template<class F> int guarded(F fn) {
     try{fn();return 0;}catch(const std::exception& e){
         fprintf(stderr,"CUDA backend: %s\n",e.what());dist_abort();return -1;
@@ -1257,6 +1262,6 @@ int ch_checkpoint(int final,const uint64_t* x,size_t n){return n!=5?-1:guarded([
 int ch_restore(uint64_t* x,size_t n){return n!=5?-1:guarded([=]{active->restore(x);});}
 int ch_logits(const int* tok,int n,float* scores){return guarded([=]{active->logits(tok,n,scores);});}
 int ch_evaluate(){return guarded([]{active->evaluate();});}
-int ch_close(){active.reset();return dist_close();}
+int ch_close(){observing=false;observer.reset();active.reset();return dist_close();}
 }
 #include "post.cuh"

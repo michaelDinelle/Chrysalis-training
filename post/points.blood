@@ -1,0 +1,13 @@
+namespace lab
+
+@derive(std.Json)
+struct RolloutPoint {
+    entropy:f64,length:f64,context:f64,truncated:f64,parsed:f64,mixed:f64,zero:f64,perfect:f64,
+    generation:f64,update:f64,policy:f64,graded:u64,correct:u64
+}
+@derive(std.Json)
+struct StagePoint {
+    minute:f64=0.0,step:u64=0,positions:u64=0,value:f64=0.0,lr:f64=0.0,grad:f64=0.0,updated:bool=false
+    target_s:f64=0.0,used:f64=0.0
+    memory:f64=0.0,targets:u64=0,seen:u64=0,speed:f64=0.0,step_ms:f64=0.0,rollout:Option<RolloutPoint> = .None
+}

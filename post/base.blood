@@ -26,13 +26,16 @@ fn base_ready(root:str,out:str,recipe:str) needs {std.sys.Fs,std.sys.Env} fails 
     let verified=question_report(root,RELEASE)?
     check(verified.matches==0 && verified.targets>=20000000000u64,"Question overlap or insufficient clean supply")?
 }
-fn pretrain_release(out:str,counts:[u64],mut st:TuneState)
+fn pretrain_release(root:str,out:str,counts:[u64],mut st:TuneState)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let data=validation_prefix(root)?
+    let tok=lexicon(root)?
     st.total=RELEASE_STEPS*262144u64
     st.step=counts[0];st.slots=counts[2];st.seen=st.slots;st.targets=counts[3]
     check(st.slots==st.step*262144u64 && st.targets<=st.slots && st.step<RELEASE_STEPS,"Invalid release cursor")?
     st.started-=counts[1].to_f64()/1e9
     tune_log(out,mut st)?
+    if st.step>0 && !has("$out/dev-1.jsonl") {observe_base(root,out,tok,data.view_of(),mut st,true)?}
     let info=[0.0f64;5]
     while st.step<RELEASE_STEPS {
         let p=st.step.to_f64()/RELEASE_STEPS.to_f64()
@@ -44,12 +47,14 @@ fn pretrain_release(out:str,counts:[u64],mut st:TuneState)
             info[3]==RELEASE_PARAMS.to_f64() && info[4]>=0.0 && info[4]<=262144.0,"Invalid release measurements")?
         st.step+=1;st.slots+=262144;st.seen=st.slots;st.targets+=info[4].to_u64()
         st.grad=info[1];st.loss=info[0];st.lr=0.000205*multiplier
-        if st.step==1 || st.step%20==0 || st.step==RELEASE_STEPS || release_phase(st.step)!=phase {
-            tune_log(out,mut st)?
-        }
+        st.memory_gb=info[2]
+        tune_log(out,mut st)?
         if st.step%2000==0 {
             let meta=[st.step,((now()-st.started)*1e9).round().to_u64(),st.slots,st.targets,0u64]
             check(Post.backup(meta)==0,"Failed to preserve release state")?
+        }
+        if st.step%256==0 || st.step%2000==0 {
+            observe_base(root,out,tok,data.view_of(),mut st,false)?
         }
     }
 }
@@ -60,4 +65,16 @@ test "corpus launch counts individual targets on a single continuous schedule" {
     assert release_phase(73160)==3
     assert release_multiplier(999)==1.0 && release_multiplier(50000)==1.0
     assert release_multiplier(RELEASE_STEPS-1u64)>0.0
+}
+
+fn observe_base(root:str,out:str,tok:Lexicon,holdout:[u8],mut s:TuneState,first:bool)
+    needs {Post,std.sys.Clock,std.sys.Stdio,std.sys.Fs} fails {Problem,std.sys.IoError} {
+    check(Post.observe(true)==0,"Cannot isolate the current weights")?
+    defer {let _=Post.observe(false)}
+    loss_point(holdout,out,mut s)?
+    let ordinal=if first || s.step==8000 {1u64}else if s.step%20000==0 {1u64+s.step/20000u64}else{0u64}
+    if ordinal>0 && !has("$out/dev-$ordinal.jsonl") {
+        evaluation_pass(tok,"$root/.cache/post",out,false,mut s,ordinal)?
+    }
+    tune_log(out,mut s)?
 }

@@ -28,3 +28,5 @@ int lex_load(Lex* l,const char* path,uint64_t steps,bool final_only=false);
 // cfg.bits is 16 + log2(slots), width=128, context=true.
 int sense_read(Lex*,const int* x,const __nv_bfloat16* scores,int n,int stride,__nv_bfloat16* value);
 int sense_backward(Lex*,const __nv_bfloat16* grad,int n,__nv_bfloat16* grad_scores);
+
+int lex_snapshot(Lex* dst,const Lex* src);

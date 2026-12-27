@@ -121,8 +121,8 @@ test "one model catalog selects the pretraining champion and serializes two comp
 test "post training is separate from the pretraining record and exposes the measured trace" {
     let d=std.json.Doc.parse(r#"{"post":[{"state":{"id":"20301225T000000Z-abac01","stage":"sft","step":5,"seen":100,"total":200,"elapsed":35,"targets":111,"recipe":"broad","finished":false},"trace":[{"minute":0.1,"value":2.1},{"minute":0.5,"value":1.7}]}]}"#)?
     let p=Page {}
-    post_page(mut p,d.root(),Options {})
-    assert p.plots.len()==1 && p.plots[0].lines[0].data.len()==2
+    post_page(mut p,d.root(),Options {},[StagePoint {minute:0.1,value:2.1},StagePoint {minute:0.5,value:1.7}])
+    assert p.plots.len()>=11 && p.plots[0].lines[0].data.len()==2
     assert std.text.contains(p.body,"Supervised fine-tuning") && !std.text.contains(p.body,"Official evaluation")
 }
 
@@ -140,13 +140,13 @@ test "a live release replaces all historical cards, sources and warnings togethe
 }
 
 test "a live evaluation shows a denominator but cannot create a completed point" {
-    let j=std.json.Doc.parse(r#"{"post":[{"name":"t","state":{"id":"t","recipe":"trial","stage":"rl","seen":40,"total":100,"samples":320,"step":16,"finished":false,"evaluation":{"ordinal":2,"task":"sciq","done":32,"total":1000,"scores":[{"n":22,"hits":2}]}},"checks":[{"step":8,"at":125.0,"elapsed":2.0,"finished":true,"scores":[{"hits":9,"n":224}]}]}]}"#)?
+    let j=std.json.Doc.parse(r#"{"post":[{"name":"t","state":{"id":"t","recipe":"trial","stage":"rl","seen":40,"total":100,"samples":320,"step":16,"finished":false,"evaluation":{"ordinal":2,"task":"sciq","done":32,"total":1000,"scores":[{"n":22,"hits":2}]}},"checks":[{"ordinal":1,"step":8,"at":125,"elapsed":2,"finished":true,"wiki":{"tokens":1000,"hits":300,"nll":2},"scores":[{"hits":9,"norm":12,"n":224},{"hits":10,"norm":13,"n":181},{"hits":11,"norm":14,"n":299},{"hits":12,"norm":15,"n":1000},{"hits":13,"norm":16,"n":570},{"hits":14,"norm":17,"n":1024},{"hits":15,"norm":18,"n":1024},{"hits":16,"norm":19,"n":1024}]}]}]}"#)?
     let page=Page {}
-    post_page(mut page,j.root(),Options {stage_axis:"step"})
+    post_page(mut page,j.root(),Options {stage_axis:"step"},[])
     assert std.text.contains(page.body,"Development check 2 of 4")
     assert std.text.contains(page.body,"22 graded")
-    assert page.plots.len()==1 && page.plots[0].lines[0].data.len()==1
-    assert page.plots[0].lines[0].data[0].x==8.0
+    assert page.plots.len()==10 && page.plots[0].lines[0].data.len()==1
+    assert page.plots[0].lines[0].data[0].x==1.0
     assert std.f64.abs(page.plots[0].lines[0].data[0].y-900.0/224.0)<1e-10
 }
 test "long development plots never inherit the one-hour x-axis" {
@@ -166,4 +166,46 @@ test "historical exposure never transfers to the release and clears only on meas
     let x=std.json.Doc.parse(r#"{"screening":{"history":null,"release":{"matches":0,"segments":0}}}"#)?
     assert std.text.contains(question_notice(x.root(),"history"),"unverified")
     assert std.text.contains(question_notice(x.root(),"release"),"unverified")
+}
+
+test "development charts keep honest axes before measurement and the header never drops the experiment control" {
+    let m=Model {}
+    m.json=r#"{"protocol":"post-v1","selection":"","now":10,"runs":[],"post":[{"name":"a","state":{"id":"a","stage":"base","seen":100,"total":200,"elapsed":15,"recipe":"iris16","finished":false},"trace":[]}]}"#
+    for tab in ["Overview","Data","Hardware","Setup","Playground","Overview"] {
+        m.opt.tab=tab.clone()
+        assert render(mut m)
+        assert std.text.contains(m.page.body,"data-option='cohort'")
+        if tab!="Overview" {continue}
+        assert std.text.split(m.page.body,"Awaiting evaluation").len()==11
+        for plot in m.page.plots {
+            assert plot.lines.is_empty()
+            let v=plot.clone()
+            v.width=354.0
+            autoscale(mut v)
+            assert v.range.x0==0.0 && v.range.x1==4.0
+            assert std.text.contains(labels(v),"Base")
+            assert !std.text.contains(labels(v),"NaN")
+            assert readout(v,2.0)=="\n"
+        }
+    }
+}
+test "a frozen public result and unrelated stages never replace the development trajectory" {
+    let entry=r#"{"ordinal":1,"step":8,"at":125,"elapsed":2,"finished":true,"wiki":{"tokens":1000,"hits":300,"nll":2},"scores":[{"hits":4,"norm":7,"n":224},{"hits":5,"norm":8,"n":181},{"hits":6,"norm":9,"n":299},{"hits":7,"norm":10,"n":1000},{"hits":8,"norm":11,"n":570},{"hits":9,"norm":12,"n":1024},{"hits":10,"norm":13,"n":1024},{"hits":11,"norm":14,"n":1024}]}"#
+    let j=std.json.Doc.parse("{\"post\":[{\"state\":{\"id\":\"exam\",\"stage\":\"bench\",\"parent\":\"policy\",\"recipe\":\"\"},\"checks\":[$entry]},{\"state\":{\"id\":\"other\",\"stage\":\"sft\",\"parent\":\"base\",\"recipe\":\"\"},\"checks\":[$entry]},{\"state\":{\"id\":\"policy\",\"stage\":\"rl\",\"parent\":\"sft\",\"recipe\":\"loo8\"},\"checks\":[$entry]},{\"state\":{\"id\":\"sft\",\"stage\":\"sft\",\"parent\":\"base\",\"recipe\":\"broad\"},\"checks\":[$entry]},{\"state\":{\"id\":\"base\",\"stage\":\"base\",\"parent\":\"\",\"recipe\":\"\"},\"checks\":[$entry]}]}")?
+    let d=dev_history(j.root())
+    assert d.marks.len()==3 && d.marks[0].x==0 && d.marks[1].x==2 && d.marks[2].x==6
+    assert std.text.contains(d.marks[0].name,"Base") && std.text.contains(d.marks[1].name,"broad") && std.text.contains(d.marks[2].name,"loo8")
+    assert d.end==9
+}
+
+test "a stage delta extends the current trace once and can never splice two models together" {
+    let a=std.json.Doc.parse(r#"{"protocol":"post-v1","selection":"","post":[{"state":{"id":"first"},"traceFrom":0,"traceCount":1,"trace":[{"step":21,"value":3.4}]}]}"#)?
+    let b=std.json.Doc.parse(r#"{"protocol":"post-v1","selection":"","post":[{"state":{"id":"first"},"traceFrom":1,"traceCount":2,"trace":[{"step":22,"value":3.3}]}]}"#)?
+    let bad=std.json.Doc.parse(r#"{"protocol":"post-v1","selection":"","post":[{"state":{"id":"second"},"traceFrom":1,"traceCount":2,"trace":[{"step":18,"value":0.7}]}]}"#)?
+    let s=Samples {}
+    assert !append_samples(mut s,b.root())
+    assert append_samples(mut s,a.root()) && append_samples(mut s,b.root()) && append_samples(mut s,b.root())
+    assert s.rows.len()==2 && s.rows[0].value==3.4 && s.rows[1].step==22
+    assert !append_samples(mut s,bad.root())
+    assert append_samples(mut s,a.root()) && s.rows.len()==1
 }

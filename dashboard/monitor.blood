@@ -1,7 +1,7 @@
 namespace board
 
 fn header(state: std.json.DocNode, runs: std.json.DocNode, sel: Selection,opt: Options) -> str {
-    let area=if opt.tab=="Playground" {"<span>playground</span>"}else{experiment_picker(state)}
+    let area=experiment_picker(state)
     let s="<header><div class='shell'><div class='brand'>Chrysalis $area</div><nav>"
     for tab in ["Overview","Playground","Data","Hardware","Setup"] { s.push(button(tab,tab,tab==opt.tab)) }
     let gpu=std.text.replace(std.text.replace(field(state,"gpu"),"NVIDIA ",""),"GeForce ","")

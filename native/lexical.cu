@@ -450,3 +450,10 @@ int lex_load(Lex* l,const char* path,uint64_t steps,bool final_only){
         (final_only||transfer(f,l->stats,l->rows*sizeof(float2),false))&&fgetc(f)==EOF&&!ferror(f);
     return (!fclose(f)&&ok)?0:-1;
 }
+
+int lex_snapshot(Lex* dst,const Lex* src){
+    if(!src&&!dst)return 0;
+    if(!src||!dst||dst->train||dst->rows!=src->rows||dst->d!=src->d||dst->context!=src->context)return -1;
+    return cudaMemcpyAsync(dst->table,src->table,src->rows*sizeof(lex::Row),
+                           cudaMemcpyDeviceToDevice,dst->s)==cudaSuccess?0:-1;
+}

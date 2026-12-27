@@ -149,7 +149,7 @@ fn state_tag(root:str,protocol:str,live:str,b:Book,checks:Screening) -> str need
     // Bound the conditional request header even with hundreds of revisions.
     "W/\"${std.hash.xxh64(tag,0)}\""
 }
-fn state_reply(root:str,req:http.Request) -> http.Response needs {std.sys.Fs,std.sys.Clock,std.sys.Env} fails {Problem} {
+fn state_reply(root:str,req:http.Request,queue:std.sync.Shared<std.sync.Mutex<Queue>>) -> http.Response needs {std.sys.Fs,std.sys.Clock,std.sys.Env} fails {Problem} {
     let query=std.bytes.to_str(req.query()) ?? ""
     let key=std.text.strip_prefix(query,"cohort=") ?? ""
     let b=ledger(root)?
@@ -166,10 +166,11 @@ fn state_reply(root:str,req:http.Request) -> http.Response needs {std.sys.Fs,std
     board.selection=key.clone()
     board.screening=move checks
     if std.sys.Env.var("CH_DEVICE") is .Some(device) { if device!="" { board.gpu=device.clone() } }
+    let cursor=if protocol==RELEASE {trace_packet(root,mut board,queue,req.header("x-chrysalis-after") ?? "")?}else{""}
     let body=json(board)
     let compressed=std.text.contains(req.header("accept-encoding") ?? "","gzip")
     let reply=if compressed {
         http.Response.bytes(200,std.compress.gzip.compress_level(body,1)).with_header("Content-Encoding","gzip")
     } else { http.Response.text(200,move body) }
-    reply.with_header("Cache-Control","no-store").with_header("Vary","Accept-Encoding").with_header("ETag",response_tag).with_content_type("application/json")
+    reply.with_header("X-Chrysalis-After",cursor).with_header("Cache-Control","no-store").with_header("Vary","Accept-Encoding").with_header("ETag",response_tag).with_content_type("application/json")
 }

@@ -38,7 +38,11 @@ fn stage_panel(p:std.json.DocNode,s:std.json.DocNode) -> str {
     let result="<section class='panel $side after'><div class='heading'><h3>$heading</h3><span class='signal push'><i class='dot'></i>$state</span>${trash(p,false)}</div>"
     let note=if key=="base" && num(p,"blocks")>0.0 {"${params(num(p,"params"))} stored · ${params(num(p,"blocks"))} active in blocks"}else if key=="base" {"${text(s,"recipe")} · single tokens"}else{"Chrysalis 1 · parent ${short_id(field(s,"parent"))}"}
     result.push("<h1>$title</h1><div class='runid' title='${esc(id)}'>$note · ${short_id(id)}</div>")
-    result.push("<div class='meter'><b>$amount</b><span>$label</span></div><div class='track'><i style='width:$pct%'></i></div><div class='vitals'>")
+    let observed=if p.get("validation") is .Some(rows) && rows.len()>0 && rows.at(rows.len()-1u64) is .Some(last) {num(last,"bpb")}else{NULL}
+    if observed>0.0 {
+        result.push("<div class='meter'><b>${fixed(observed,6)}</b><span>validation BPB</span></div><div class='runid'>$amount $label · $pct%</div>")
+    } else {result.push("<div class='meter'><b>$amount</b><span>$label</span></div>")}
+    result.push("<div class='track'><i style='width:$pct%'></i></div><div class='vitals'>")
     result.push(vital("Elapsed",if elapsed>=3600.0 {dur(elapsed)}else{stamp(elapsed)}))
     if fit {
         result.push(vital("Updates",group(num(s,"step"))))
@@ -57,7 +61,7 @@ fn stage_detail(name:str,value:str) -> str {
 fn stage_stats(s:std.json.DocNode,r:f64) -> str {
     let key=field(s,"stage")
     let fit=key=="sft" || key=="rl" || key=="base"
-    let v="<section class='panel savedpoints'><div class='heading'><h3>Stage details</h3></div><div class='stagefacts'>"
+    let v="<section class='livefacts' aria-label='Stage details'>"
     if fit {
         v.push(stage_detail("Input positions",group(num(s,"slots"))))
         v.push(stage_detail(if key=="base" {"Text targets"}else if key=="sft" {"Response targets"}else{"Credited tokens"},group(num(s,"targets"))))
@@ -80,7 +84,7 @@ fn stage_stats(s:std.json.DocNode,r:f64) -> str {
         let cost=fixed(num(s,"elapsed")*r/3600.0,3)
         v.push(stage_detail("Stage cost","USD $cost"))
     }
-    v.push("</div><p class='foot'>Separate from the one-hour pretraining records.</p></section>")
+    v.push("</section>")
     v
 }
 fn stage_scores(mut page:Page,list:std.json.DocNode,exam:bool,p:std.json.DocNode) {
@@ -96,7 +100,10 @@ fn stage_scores(mut page:Page,list:std.json.DocNode,exam:bool,p:std.json.DocNode
         let unit=if i<2 {"greedy"}else if scaled {"normalized"}else{"accuracy"}
         page.body.push("<section class='panel'><div class='heading'><h3>${names[i]}</h3><span class='caption push'>$unit</span></div><strong>${percentage(h,n)}</strong><div class='track'><i style='width:${percentage(h,n)}'></i></div><small>${group(h)} / ${group(n)}</small>")
         if exam && p.get("reference") is .Some(refs) && refs.at(i) is .Some(v) && v.as_f64() is .Some(score) {
-            page.body.push("<small class='refvalue'>Superintelligence 1 · ${fixed(score,2)}%</small>")
+            if p.get("paired") is .Some(rows) && rows.at(i) is .Some(row) && row.as_f64() is .Some(measured) {
+                page.body.push("<small class='refvalue'>SI 1 · shared grader ${fixed(measured,2)}%</small>")
+            }
+            page.body.push("<small class='refvalue'>SI 1 · published ${fixed(score,2)}%</small>")
         }
         if i<2 && exam {
             page.body.push("<small>Vote @ 8 · ${percentage(num(r,"vote8"),n)}</small>")
@@ -175,7 +182,7 @@ fn release_hero(state:std.json.DocNode) -> str {
     v.push("</section>")
     v
 }
-fn post_page(mut page:Page,state:std.json.DocNode,opt:Options) {
+fn post_page(mut page:Page,state:std.json.DocNode,opt:Options,samples:Vec<StagePoint>) {
     let .Some(rows)=state.get("post") else {return}
     let .Some(p)=rows.at(stage_index(state,false)) else {return}
     let .Some(s)=p.get("state") else {return}
@@ -183,11 +190,12 @@ fn post_page(mut page:Page,state:std.json.DocNode,opt:Options) {
     page.body.push(question_notice(state,"release"))
     evaluation_feed(mut page,s)
     if key=="sft" || key=="rl" || key=="base" {
-        stage_metrics(mut page,p,s,opt)
+        stage_metrics(mut page,state,p,s,opt,samples)
         page.body.push(eval_schedule(state,s))
     } else if p.get("scores") is .Some(list) {
         stage_scores(mut page,list,key=="bench",p)
         page.body.push(language_row(p))
         page.body.push(extra_results(p))
+        dev_charts(mut page,state,s)
     }
 }

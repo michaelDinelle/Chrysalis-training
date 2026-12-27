@@ -240,6 +240,7 @@ test "historical release telemetry can still be read before any probe" {
 // A CPU-only provider exercises the real batching, scoring and storage code.
 // Every model-changing operation and the official suite are unavailable.
 layer ReadOnlyFixture:Post {
+    fn observe(begin:bool) -> i32 {0}
     fn base_open(resumed:bool) -> i32 {-1}
     fn pretrain(step:i32,ph:i32,window:i32,p:f64,mult:f64,mut info:[f64]) -> i32 {-1}
     fn backup(meta:[u64]) -> i32 {-1}
@@ -266,10 +267,10 @@ test "all development checks complete without a weight update or an official ans
             let s=TuneState {id:rid(1),parent:rid(0),stage:"sft",recipe:"broad",started:now()-1.0,
                 step:200,slots:1200000,targets:810000,seen:499,total:2000}
             let next=1u64
-            checkpoint_eval(t,"$root/.cache/post",path,mut s,mut next)?
+            checkpoint_eval(t,"$root/.cache/post",path,mut s,mut next,[])?
             assert next==1
             s.seen=500
-            checkpoint_eval(t,"$root/.cache/post",path,mut s,mut next)?
+            checkpoint_eval(t,"$root/.cache/post",path,mut s,mut next,[])?
             let records=eval_events(path)?
             assert records.len()==1 && next==2 && s.evaluation.is_none()
             let p:view Probe=records[0]
@@ -318,5 +319,112 @@ test "the dashboard and release gate use the same pool receipts and invalidate s
         assert state_tag(root,FRESH,"",Book {},pending)!=tag
         assert try {let _=receipt("$first kept_targets=50 segments=30 matches=31",first,"matches")?;false} catch {_=>true}
         assert try {let _=receipt("$first kept_targets=50 segments=30 matches=0",first,"masked")?;false} catch {_=>true}
+    }
+}
+
+test "reference and Chrysalis grade the same raw answers with no keys in the request" {
+    let a=std.json.Doc.parse(r#"{"task":"gsm8k","q":"Sum of 36 and 48?","a":"84","choices":[]}"#)?
+    let b=std.json.Doc.parse(r#"{"task":"gsm8k","q":"Sum of 36 and 48?","a":"1000","choices":[]}"#)?
+    assert json(peer_request(a.root(),2)?)==json(peer_request(b.root(),2)?)
+    let x=Result {task:"gsm8k"}
+    let outputs:Vec<str> = ["Why\n#### 84","\\boxed{84}","#### 84","#### 13","#### 2","#### 6","#### 4","#### 3","#### 16"]
+    grade_item(mut x,a.root(),PeerOutput {i:2,responses:outputs.clone(),nll:[]})?
+    assert x.n==1 && x.hits==1 && x.vote4==1 && x.vote8==1 && x.pass8==1
+    assert try {grade_item(mut x,a.root(),PeerOutput {i:2,responses:outputs.slice(1,9),nll:[]})?;false} catch {_=>true}
+    let y=Result {task:"arc_challenge"}
+    let q=std.json.Doc.parse(r#"{"task":"arc_challenge","q":"Which?","a":"1","choices":["a","long"]}"#)?
+    grade_item(mut y,q.root(),PeerOutput {i:3,responses:[],nll:[1.0,2.0]})?
+    assert y.n==1 && y.hits==0 && y.norm==1
+    assert try {let _=grade_options(mut y,[1.0,NAN],[1u64,4],1)?;false} catch {_=>true}
+    let w=std.json.Doc.parse(r#"{"task":"winogrande","q":"arrived yesterday","choices":["Thomas","Bob"]}"#)?
+    let ctx=peer_request(w.root(),9)?
+    assert ctx.options[0][0]=="Thomas" && ctx.options[0][1]=="Thomas arrived yesterday"
+}
+test "a measured peer belongs to a single frozen result and cannot set a training record" {
+    let b=Book {series:[fake(1,[1.5,1.1,0.9,0.7],0)]}
+    let before=graph(b)
+    let r=PostRecord {state:TuneState {id:rid(2),stage:"bench",recipe:"frozen",parent:"",started:0.0,
+        finished:true,elapsed:200.0,step:14,targets:3500,samples:16371,correct:4,seen:1819,total:1819},rate:0.5}
+    for k in 0..8u64 {
+        let n=EXAM_N[k]
+        r.scores.push(Result {task:SUITE[k].clone(),n,hits:2,draws:if k<2 {8u64*n}else{0u64}})
+        r.peer.push(Result {task:SUITE[k].clone(),n,hits:9,draws:if k<2 {8u64*n}else{0u64}})
+    }
+    b.post.push(r.clone())
+    let raw=dump(b)
+    let trial=parse_table(raw)?
+    assert dump(trial)==raw && trial.post.len()==1 && trial.post[0].peer.len()==8
+    assert trial.post[0].peer[0].hits==9 && trial.post[0].scores[0].hits==2
+    assert graph(trial)==before
+    let page=public_table(trial)
+    assert std.text.contains(page,"SI 1 rerun") && std.text.contains(page,"SI 1 published")
+    assert std.text.contains(page,"-0.53 pp") && std.text.contains(page,"0.68%")
+    assert !std.text.contains(page,"NaN")
+    assert try {let _=parse_table("$raw${peer_line(r.state,r.peer)}\n")?;false} catch {_=>true}
+    assert try {let _=parse_table(std.text.replace(raw,"9/1319","9/1318"))?;false} catch {_=>true}
+    remove_entry(mut b,rid(2))
+    assert b.post.is_empty() && graph(b)==before
+}
+
+test "a full-size disposable comparison round trips both evidence formats with scrambled task order" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("lab-pair-shapes")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let path=std.r#test.TempDir.path(td)
+        make_path("$path/.cache/post")?
+        let exam=""
+        let responses=""
+        let requests=""
+        let actual=""
+        let secondary=""
+        let seq=0u64
+        let choices:Vec<str> = ["","","","","","","",""]
+        for k in [0u64,1,4,2,6,7,3,5] {
+            let task=SUITE[k]
+            let question=if k<2 {"{\"task\":\"$task\",\"q\":\"one plus two\",\"choices\":[],\"a\":\"3\"}"}
+                         else{"{\"task\":\"$task\",\"q\":\"fictional\",\"choices\":[\"one\",\"second\"],\"a\":\"0\"}"}
+            let d=std.json.Doc.parse(question)?
+            for j in 0..EXAM_N[k] {
+                exam.push("$question\n")
+                requests.push("${json(peer_request(d.root(),seq)?)}\n")
+                if k<2 {
+                    let y=PeerOutput {i:seq,responses:Vec.filled(9,"#### 3"),nll:[]}
+                    responses.push("${json(y)}\n")
+                    for h in 0..9u64 {
+                        let a=MathAnswer {task:task.clone(),i:seq,draws:if h==0 {1u64}else{8u64},index:if h==0 {0u64}else{h-1u64},response:"#### 3",answer:"3"}
+                        if h==0 {actual.push("${json(a)}\n")}else{secondary.push("${json(a)}\n")}
+                    }
+                } else {
+                    let y=PeerOutput {i:seq,responses:[],nll:[1.0,1.5]}
+                    let a=ChoiceAnswer {i:j,task:task.clone(),prediction:0,normalized:1,nll:[1.0,1.5]}
+                    responses.push("${json(y)}\n")
+                    choices[k].push("${json(a)}\n")
+                }
+                seq+=1
+            }
+        }
+        actual.push(secondary)
+        for lines in choices {actual.push(lines)}
+        fresh_text("$path/.cache/post/exam.jsonl",exam)?
+        fresh_text("$path/peer.jsonl",responses)?
+        fresh_text("$path/peer-input.jsonl",requests)?
+        fresh_text("$path/answers.jsonl",actual)?
+        let got=grade_peer(path,path)?
+        assert got[0].hits==1319 && got[1].vote4==500 && got[2].n==1172 && got[6].hits==10042 && got[2].norm==0
+        verify_answers(path,path,got)?
+        got[1].hits-=1
+        assert try {verify_answers(path,path,got)?;false} catch {_=>true}
+    }
+}
+
+test "validation uses only the complete frozen validation prefix and all twenty sources" {
+    provide {std.sys.Host,ReadOnlyFixture} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) {
+            let data=validation_prefix(root)?
+            let v=Validation {step:37,slots:262144,at:5.0}
+            heldout(data.view_of(),mut v)?
+            assert v.tokens>1000000 && v.bytes>v.tokens && v.nats==3.0
+            assert v.per_source.len()==20 && v.bpb>0.0 && v.bpb<3.0
+        }
     }
 }

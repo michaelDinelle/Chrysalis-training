@@ -3,6 +3,7 @@ namespace lab
 // Only the explicit GPU worker implements this service. The API and the data
 // preparation command have no capability to update a model.
 pub service Post {
+    fn observe(begin:bool) -> i32
     fn base_open(resumed:bool) -> i32
     fn pretrain(step:i32,ph:i32,window:i32,p:f64,mult:f64,mut info:[f64]) -> i32
     fn backup(meta:[u64]) -> i32
@@ -79,6 +80,7 @@ struct TuneState {
     slots:u64=0,targets:u64=0,grad:f64=0.0,loss:f64=0.0,lr:f64=0.0
     samples:u64=0,correct:u64=0,groups:u64=0,finished:bool=false
     signal:Signals=Signals {}, evaluation:Option<Probe> = .None
+    validation:Option<Validation> = .None, memory_gb:f64=0.0
 }
 fn tune_log(out:str,mut st:TuneState) needs {std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {std.sys.IoError} {
     st.elapsed=now()-st.started
@@ -86,7 +88,7 @@ fn tune_log(out:str,mut st:TuneState) needs {std.sys.Clock,std.sys.Fs,std.sys.St
     let f=std.sys.Fs.open("$out/log.jsonl",.Append)?
     defer {std.sys.Fs.close(move f) ?? ()}
     evidence_line(f,s)?
-    log_line(s)?
+    if st.step<=1 || st.finished || st.evaluation.is_some() || st.validation.is_some() || st.step%100==0 {log_line(s)?}
 }
 fn learn(b:TuneBatch,mut st:TuneState,rate:f64) needs {Post} fails {Problem} {
     let metrics=[0.0f64;2]
@@ -99,6 +101,7 @@ fn learn(b:TuneBatch,mut st:TuneState,rate:f64) needs {Post} fails {Problem} {
 }
 fn supervised(root:str,dir:str,out:str,mut st:TuneState) needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let d=training_data(dir,st.recipe)?
+    let validation=validation_prefix(root)?
     let t=lexicon(root)?
     let next=1u64
     st.total=d.order.len()
@@ -118,8 +121,8 @@ fn supervised(root:str,dir:str,out:str,mut st:TuneState) needs {Post,std.sys.Clo
         let started=now()
         learn(b,mut st,lr)?
         st.signal.train_s+=now()-started
-        checkpoint_eval(t,dir,out,mut st,mut next)?
-        if st.step==1 || st.step%40==0 || st.seen==st.total {tune_log(out,mut st)?}
+        tune_log(out,mut st)?
+        checkpoint_eval(t,dir,out,mut st,mut next,validation.view_of())?
     }
 }
 
@@ -156,6 +159,10 @@ fn post_parity(t:Lexicon) needs {Post,std.sys.Stdio} fails {std.sys.IoError,Prob
 
 fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {std.sys.IoError,Problem} {
     check(Post.terminal(),"An interactive rental terminal is required")?
+    if args.len()==3 && args[0]=="validate" {
+        inspect_snapshot(root_dir()?,args[1],natural(args[2])?)?
+        return
+    }
     check(args.len()==4 && run_id(args[1]) && (run_id(args[2]) || ((args[0]=="base" || args[0]=="resume") && args[2]=="scratch")) && recipe_name(args[3]),"Expected STAGE ID PARENT RECIPE")?
     let root=root_dir()?
     let resumed=args[0]=="resume"
@@ -182,15 +189,25 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     check(ok==0,"Worker could not initialize weights")?
     defer { let _=Post.close() }
     if stage!="base" || resumed {check(Post.restore(mut counters)==0 && counters[0]>0,"Invalid parent weights")?}
-    if stage=="base" {pretrain_release(out,counters,mut st)?}
+    if stage=="base" {pretrain_release(root,out,counters,mut st)?}
     else if stage=="sft" {supervised(root,data,out,mut st)?}
     else if stage=="rl" {reinforce(root,data,out,mut st)?}
-    else if stage=="dev" || stage=="bench" {evaluation_pass(lexicon(root)?,data,out,stage=="bench",mut st,0)?}
+    else if stage=="dev" || stage=="bench" {
+        let held=validation_prefix(root)?
+        loss_point(held.view_of(),out,mut st)?
+        evaluation_pass(lexicon(root)?,data,out,stage=="bench",mut st,0)?
+    }
     else if stage=="check" {post_parity(lexicon(root)?)?}
     else {fail .Invalid {msg:"Unknown post-training action"}}
     if train {
         let meta=[st.step,((now()-st.started)*1e9).round().to_u64(),st.slots,0u64,0u64]
         check(st.step>0 && Post.save(meta)==0,"Unable to write the tuned weights")?
+        if stage=="base" {
+            let data=validation_prefix(root)?
+            check(Post.observe(true)==0,"Cannot inspect the final blended weights")?
+            defer {let _=Post.observe(false)}
+            loss_point(data.view_of(),out,mut st)?
+        }
     }
     st.finished=true
     tune_log(out,mut st)?

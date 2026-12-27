@@ -144,32 +144,44 @@ fn release_chart(book:Book,kind:str,logo:str) -> str fails {Problem} {
 const REPORT_START:str="<!-- chrysalis:comparison -->"
 const REPORT_END:str="<!-- /chrysalis:comparison -->"
 fn percent_text(n:u64,d:u64) -> str {"${fix(100.0*n.to_f64()/d.to_f64(),2)}%"}
+fn shared_delta(a:f64,b:f64) -> str {
+    if !finite(a) || !finite(b) {return "—"}
+    let delta=a-b
+    let plus=if delta>0.0 {"+"}else{""}
+    "$plus${fix(delta,2)} pp"
+}
 fn public_table(b:Book) -> str {
     let j=release_index(b)
     if j==NONE {return "The public comparison is pending. Development runs stay separate."}
     let release:view PostRecord=b.post[j]
+    let paired=release.peer.len()==8
     let out="![GSM8K, one greedy answer per question](post/math.svg)\n\n![ARC-Challenge and MATH-500](post/science.svg)\n\n![SciQ, ARC-Easy and WinoGrande](post/general.svg)\n\n"
-    out.push("| Benchmark | Metric | Chrysalis 1 | Superintelligence 1 | Difference |\n")
-    out.push("| --- | --- | ---: | ---: | ---: |\n")
+    out.push("### Accuracy on the public splits\n\n")
+    out.push("The charts use published comparison scores. ")
+    if paired {out.push("The table also includes our run of Superintelligence 1 (SI 1) on the same 19,514 questions. The gap is Chrysalis minus our SI 1 measurement, in percentage points.\n\n")}
+    else {out.push("A dash means no independent reference measurement is available.\n\n")}
+    out.push("| Task | Metric | Chrysalis 1 | SI 1 rerun | Gap | SI 1 published |\n")
+    out.push("| --- | --- | ---: | ---: | ---: | ---: |\n")
     for i in 0..8u64 {
-        let result=release.scores[i].clone()
-        let measured=observed(result)
-        let basis=published_number(i)
-        let delta=measured-basis
-        let plus=if delta>0.0 {"+"}else{""}
-        let tag=if i<2 {"Greedy"}else if i==2 || i==6 {"Accuracy, length-normalized"}else{"Accuracy"}
-        out.push("| ${PUBLIC_TASKS[i]} | $tag | ${fix(measured,2)}% | ${fix(basis,2)}% | $plus${fix(delta,2)} pp |\n")
+        let score=observed(release.scores[i])
+        let ref=if paired {observed(release.peer[i])}else{NAN}
+        let shown=if finite(ref) {"${fix(ref,2)}%"}else{"—"}
+        let tag=if i<2 {"Greedy"}else if i==2 || i==6 {"Length-normalized"}else{"Raw"}
+        out.push("| ${PUBLIC_TASKS[i]} | $tag | ${fix(score,2)}% | $shown | ${shared_delta(score,ref)} | ${fix(published_number(i),2)}% |\n")
     }
-    let x:view Result=release.scores[0]
-    let y:view Result=release.scores[1]
-    out.push("\n| Multiple attempts | Chrysalis 1 | Superintelligence 1 |\n| --- | ---: | ---: |\n")
-    out.push("| GSM8K majority @ 8 | ${percent_text(x.vote8,x.n)} | 23.58% |\n")
-    out.push("| MATH-500 majority @ 4 | ${percent_text(y.vote4,y.n)} | 6.80% |\n")
-    out.push("| MATH-500 majority @ 8 | ${percent_text(y.vote8,y.n)} | 7.20% |\n")
-    out.push("| MATH-500 pass @ 8 | ${percent_text(y.pass8,y.n)} | 19.00% |\n\n")
-    out.push("Comparison run `${release.state.id}`")
-    if release.state.parent!="" {out.push(" uses frozen checkpoint `${release.state.parent}`")}
-    out.push(". The [results table](results.tsv) contains exact counts and both accuracy conventions where applicable.")
+    out.push("\n| Multiple attempts | Chrysalis 1 | SI 1 rerun | SI 1 published |\n| --- | ---: | ---: | ---: |\n")
+    for (i,title,official) in [(0u64,"GSM8K majority @ 8","23.58%"),(1u64,"MATH-500 majority @ 4","6.80%"),(2u64,"MATH-500 majority @ 8","7.20%"),(3u64,"MATH-500 pass @ 8","19.00%")] {
+        let row="| $title"
+        for scores in [release.scores.clone(),release.peer.clone()] {
+            if scores.is_empty() {row.push(" | —");continue}
+            let item:view Result=scores[if i==0 {0u64}else{1u64}]
+            let hits=if i==1 {item.vote4}else if i==3 {item.pass8}else{item.vote8}
+            row.push(" | ${percent_text(hits,item.n)}")
+        }
+        out.push("$row | $official |\n")
+    }
+    out.push("\n[Exact counts](results.tsv) · Evaluation `${release.state.id}`")
+    if release.state.parent!="" {out.push(" · Frozen checkpoint `${release.state.parent}`")}
     out
 }
 fn updated_readme(b:Book,s:str) -> str fails {Problem} {

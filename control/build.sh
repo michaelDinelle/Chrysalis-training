@@ -44,6 +44,8 @@ for file in "$root/prep/"*.blood;do
     if [[ $file == */columns.blood ]];then cp "$file" pkg/parquet/chrysalis.blood;else cp "$file" pkg/lab/;fi
 done
 cp "$root/dashboard/"*.blood pkg/board/
+# One wire type is shared by the native reader and WebAssembly consumer.
+sed 's/^namespace lab/namespace board/' "$root/post/points.blood" >pkg/board/points.blood
 cp "$root/playground/worker/"*.blood pkg/worker/
 # Embed the unchanged standalone packer as a direct Blood dependency.
 sed '/toolchain:/d;s/"prep_\*", //' "$root/prep/packing/package.blood" >pkg/packing/package.blood

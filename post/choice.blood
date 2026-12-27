@@ -25,9 +25,15 @@ struct ChoiceBatch {
     ids:Vec<u16> = [], cu:Vec<i32> = [0i32], rows:Vec<i32> = [],labels:Vec<u16> = []
     stops:Vec<u64> = [],lengths:Vec<u64> = [],options:Vec<u64> = [],answers:Vec<u64> = []
 }
-fn join_option(t:Lexicon,mut b:ChoiceBatch,prompt:str,suffix:str) fails {Problem} {
-    let context=std.text.trim_end(prompt)
-    let tokens=encode_text(t,"$prompt $suffix")
+// Both inference engines see these exact strings, including the WinoGrande reversal.
+fn option_input(row:std.json.DocNode,choice:str) -> (str,str,u64) {
+    let q=field(row,"q")
+    let (prompt,suffix)=if field(row,"task")=="winogrande" {(choice.clone(),q.clone())}else{(q.clone(),choice.clone())}
+    (std.text.trim_end(prompt),"$prompt $suffix",maxn(1,characters(suffix)))
+}
+fn join_option(t:Lexicon,mut b:ChoiceBatch,row:std.json.DocNode,choice:str) fails {Problem} {
+    let (context,full,length)=option_input(row,choice)
+    let tokens=encode_text(t,full)
     let cut=encode_text(t,context).len()
     check(tokens.len()>cut && cut>0 && tokens.len()<=2048,"Empty or overlength choice")?
     for j in 0..tokens.len()-1u64 {
@@ -39,24 +45,35 @@ fn join_option(t:Lexicon,mut b:ChoiceBatch,prompt:str,suffix:str) fails {Problem
     }
     b.cu.push(b.ids.len().to_i32())
     b.stops.push(b.rows.len())
-    b.lengths.push(maxn(1,characters(suffix)))
+    b.lengths.push(length)
 }
 fn pack_choice(t:Lexicon,row:std.json.DocNode,mut b:ChoiceBatch) fails {Problem} {
     let .Some(choices)=row.get("choices") else {fail .Invalid {msg:"No answer options"}}
     let gold=std.num.parse_u64(field(row,"a")) ?? NONE
     check(choices.len()>=2 && gold<choices.len(),"Bad answer key")?
-    let wino=field(row,"task")=="winogrande"
-    let q=field(row,"q")
     let it=choices.elems()
     while it.next(choices) is .Some(v) {
         let s=v.as_str() ?? fail .Invalid {msg:"Non-string option"}
-        if wino {join_option(t,mut b,s,q)?}
-        else {join_option(t,mut b,q,s)?}
+        join_option(t,mut b,row,s)?
     }
     b.options.push(b.stops.len());b.answers.push(gold)
 }
 fn evidence_line(f:std.os.Fd,s:str) needs {std.sys.Fs} fails {std.sys.IoError} {
     std.sys.Fs.write_all(f,"$s\n")?
+}
+fn grade_options(mut r:Result,loss:[f64],lengths:[u64],gold:u64) -> (u64,u64) fails {Problem} {
+    check(loss.len()>=2 && gold<loss.len() && lengths.len()==loss.len(),"Incomplete options")?
+    let scaled:Vec<f64> = []
+    for j in 0..loss.len() {
+        check(finite(loss[j]) && loss[j]>=0.0 && lengths[j]>0,"Invalid conditional negative log likelihood")?
+        scaled.push(loss[j]/lengths[j].to_f64())
+    }
+    let raw=first_min(loss)
+    let norm=first_min(scaled.view_of())
+    if raw==gold {r.hits+=1}
+    if norm==gold {r.norm+=1}
+    r.n+=1
+    (raw,norm)
 }
 fn choice_results(b:ChoiceBatch,mut r:Result,f:std.os.Fd) needs {Post,std.sys.Fs} fails {Problem,std.sys.IoError} {
     if b.answers.is_empty() {return}
@@ -67,19 +84,15 @@ fn choice_results(b:ChoiceBatch,mut r:Result,f:std.os.Fd) needs {Post,std.sys.Fs
     let begin:u64=0
     for j in 0..b.options.len() {
         let raw:Vec<f64> = []
-        let scaled:Vec<f64> = []
         for v in begin..b.options[j] {
             let sum=0.0
             while i<b.stops[v] {sum+=loss[i].to_f64();i+=1}
-            check(finite(sum),"Invalid option score")?
-            raw.push(sum);scaled.push(sum/b.lengths[v].to_f64())
+            raw.push(sum)
         }
-        let match_raw=first_min(raw.view_of())
-        let match_norm=first_min(scaled.view_of())
-        if match_raw==b.answers[j] {r.hits+=1}
-        if match_norm==b.answers[j] {r.norm+=1}
-        evidence_line(f,"{\"task\":\"${r.task}\",\"i\":${r.n},\"prediction\":$match_raw,\"normalized\":$match_norm,\"nll\":${json(raw)}}")?
-        r.n+=1;begin=b.options[j]
+        let index=r.n
+        let (match_raw,match_norm)=grade_options(mut r,raw.view_of(),b.lengths.slice(begin,b.options[j]),b.answers[j])?
+        evidence_line(f,"{\"task\":\"${r.task}\",\"i\":${index},\"prediction\":$match_raw,\"normalized\":$match_norm,\"nll\":${json(raw)}}")?
+        begin=b.options[j]
     }
 }
 fn choices(t:Lexicon,path:str,dev:bool,mut q:Probe,f:std.os.Fd,out:str,mut st:TuneState) needs {Post,std.sys.Fs,std.sys.Stdio,std.sys.Clock} fails {Problem,std.sys.IoError} {

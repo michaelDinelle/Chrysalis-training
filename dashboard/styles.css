@@ -362,3 +362,34 @@ nav button {white-space:nowrap}
 @media(min-width:841px) and (max-width:1060px){.brand .scope{width:145px}header .shell{gap:12px}nav{gap:10px;font-size:12px}.rental{font-size:11px}}
 @media(max-width:660px){header .shell{gap:6px 10px}.brand{flex:1;min-width:0}.brand .scope{flex:1;min-width:0;max-width:220px}header .rental{max-width:28vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
 @media(max-width:510px){header .rental{display:none}.brand .scope{margin-left:auto;width:0;max-width:64%}header .shell{padding-top:8px}.brand{gap:14px}}
+
+/* Keep experiment navigation stable across training, history and inference. */
+header .shell>.brand,header .shell>nav,header .shell>.theme{flex-shrink:0}
+header .shell>nav button{line-height:1.2;white-space:nowrap}
+header .shell>.rental{min-width:0;white-space:nowrap;overflow:hidden}
+header .shell>.rental span{white-space:nowrap}
+header .shell>.clock{white-space:nowrap}
+@media(min-width:926px) and (max-width:1080px){header .shell>.rental{font-size:10.5px;max-width:215px}}
+@media(max-width:925px){header .shell>nav{gap:10px}header .shell{row-gap:0}header .shell>.brand{flex-shrink:1}}
+.eval-grid .heading{flex-wrap:nowrap}
+.eval-grid .heading h3{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.eval-grid .devmetric{margin-left:auto;color:var(--ink);font:600 14px var(--mono);white-space:nowrap}
+.eval-grid .readout{min-height:17px}
+.eval-grid .pending,.eval-grid .emptyvalue{color:var(--muted)}
+.eval-grid .readout small{font-size:10.5px}
+.eval-grid .caption{font-size:11.5px}
+.eval-grid .gridx,.eval-grid .gridy{opacity:.86}
+.eval-grid .plot:has(.pending) .axes{opacity:.68}
+.evalhead{flex-wrap:wrap;row-gap:4px}
+.evalhead .caption{font-size:12px;line-height:1.4}
+.eval-grid+.section{margin-top:22px}
+
+.devmetric{font:600 14px var(--mono);font-variant-numeric:tabular-nums}
+.livefacts{display:grid;grid-template-columns:repeat(auto-fit,minmax(148px,1fr));margin:14px 0 19px;gap:12px}
+.livefacts>div{padding:5px 12px;border-left:1px solid var(--line);display:grid;gap:3px}
+.livefacts span{color:var(--muted);font-size:12px}
+.livefacts b{font:500 13px var(--mono)}
+.checktable{margin:14px 0}
+.checktable .scroll{overflow:auto}
+.checktable th,.checktable td{white-space:nowrap}
+.evalhead .caption{background:color-mix(in srgb,var(--bg) 85%,transparent);padding:3px 7px;border-radius:6px}

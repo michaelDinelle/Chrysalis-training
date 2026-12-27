@@ -119,35 +119,37 @@ for(const ev of ["pointerover","pointerout"])root.addEventListener(ev,event=>{
     draw(el)
   }
 })
-let cohort="",abort,timer,etag=""
+let cohort="",abort,timer,etag="",cursor="",interval=1000
 async function poll(){
   const ctl=abort=new AbortController()
   try{
     const r=await fetch("/api/state?cohort="+encodeURIComponent(cohort),{
-      signal:AbortSignal.any([ctl.signal,AbortSignal.timeout(12000)]),headers:etag?{"If-None-Match":etag}:{}})
+      signal:AbortSignal.any([ctl.signal,AbortSignal.timeout(12000)]),headers:{...(etag?{"If-None-Match":etag}:{}),...(cursor?{"X-Chrysalis-After":cursor}:{})}})
     if(r.status!==304){
       if(!r.ok)throw Error(r.statusText)
       const data=new Uint8Array(await r.arrayBuffer())
       if(ctl.signal.aborted)return
       show("data",data)
+      cursor=r.headers.get("X-Chrysalis-After")||""
+      interval=cursor?250:1000
       etag=r.headers.get("etag")||""
     }else if(!online)show("online")
     if(r.status===304)playground()
     online=true
   }catch(err){
     if(ctl.signal.aborted)return
-    etag=""
+    etag="";cursor="";interval=1000
     if(online){online=false;show("offline")}
     if(!wing)root.textContent="Connection interrupted · retrying…"
     console.error(err)
   }
-  if(!ctl.signal.aborted)timer=setTimeout(poll,document.hidden?10000:1000)
+  if(!ctl.signal.aborted)timer=setTimeout(poll,document.hidden?10000:interval)
 }
 root.addEventListener("input",ev=>{
   const x=ev.target,k=x.dataset.option
   if(!k)return
   if(k==="cohort"){
-    cohort=x.value;abort?.abort();clearTimeout(timer);etag="";mouse=null;poll()
+    cohort=x.value;abort?.abort();clearTimeout(timer);etag="";cursor="";mouse=null;drag=null;poll()
   }else show(k,x.type==="checkbox"?String(x.checked):x.value)
 })
 root.addEventListener("click",async ev=>{
@@ -162,7 +164,11 @@ root.addEventListener("click",async ev=>{
       if(!r.ok)throw Error(await r.text()||"Delete failed")
       location.reload()
     }catch(err){alert(String(err));button.disabled=false}
-  }else if(action){show(action);if(button.closest("header"))scrollTo(0,0)}
+  }else if(action){
+    const navigation=button.closest("header") && action!=="theme" && button.getAttribute("aria-pressed")!=="true"
+    show(action)
+    if(navigation)scrollTo(0,0)
+  }
 })
 window.addEventListener("resize",repaint,{passive:true})
 try{show("palette",sessionStorage.getItem("chrysalis.swatches")||"[]")}catch{}

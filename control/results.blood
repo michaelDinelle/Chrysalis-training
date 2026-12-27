@@ -276,7 +276,9 @@ fn parse_table(raw:str) -> Book fails { Problem } {
             entry=std.text.join(v.slice(0,33),"\t")
             if v[25]==RELEASE {
                 let data=row_from(entry,true)?
+                if data.status=="val-point" {read_holdout(mut book,data,v)?;continue}
                 if data.status=="dev-point" {read_point(mut book,data,v)?;continue}
+                if data.status=="peer" {read_peer(mut book,v)?;continue}
                 let post=load_post(data,v)?
                 valid_post(book,post)?
                 book.post.push(move post)
@@ -299,7 +301,7 @@ fn parse_table(raw:str) -> Book fails { Problem } {
     }
     validate(book)?
     for p in book.post {
-        if !p.checks.is_empty() {check(p.checks.len()==4 && p.checks[3].step==p.state.step,"Partial development trajectory")?}
+        if !p.checks.is_empty() && p.state.stage!="base" {check(p.checks.len()==4 && p.checks[3].step==p.state.step,"Partial development trajectory")?}
     }
     book
 }

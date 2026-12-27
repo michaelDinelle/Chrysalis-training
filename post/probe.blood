@@ -142,11 +142,14 @@ fn evaluation_pass(t:Lexicon,dir:str,out:str,exam:bool,mut st:TuneState,ordinal:
     st.signal.eval_s+=q.elapsed
     log_line(json(q.scores))?
 }
-fn checkpoint_eval(t:Lexicon,dir:str,out:str,mut st:TuneState,mut next:u64)
+fn checkpoint_eval(t:Lexicon,dir:str,out:str,mut st:TuneState,mut next:u64,validation:[u8])
     needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     if next>4 || st.step==0 || st.seen*4u64<next*st.total {return}
     // A synchronous barrier at the first whole minibatch crossing each
     // quarter. No held-out gradient, sampling change, update or cooldown.
+    check(Post.observe(true)==0,"Snapshot initialization failed")?
+    defer {let _=Post.observe(false)}
+    if validation.len()>0 {loss_point(validation,out,mut st)?}
     evaluation_pass(t,dir,out,false,mut st,next)?
     next+=1
 }

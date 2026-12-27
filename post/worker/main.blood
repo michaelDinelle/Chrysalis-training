@@ -2,6 +2,7 @@ namespace tune
 
 priv extern service CUDA {
     fn tty(fd:i32) -> i32 = "isatty"
+    fn observe(begin:i32) -> i32 = "ch_observe"
     fn micros() -> i32 = "ch_micros"
     fn begin(step:i32,ph:i32,window:i32,p:f64,mult:f64) -> i32 = "ch_begin"
     fn micro(i:i32) -> i32 = "ch_micro"
@@ -19,6 +20,7 @@ priv extern service CUDA {
     fn close() -> i32 = "ch_close"
 }
 priv layer Device:lab.Post needs {CUDA} {
+    fn observe(begin:bool) -> i32 {CUDA.observe(if begin {1i32}else{0i32})}
     fn base_open(resumed:bool) -> i32 {CUDA.init(if resumed {5i32}else{4i32})}
     fn pretrain(step:i32,ph:i32,window:i32,p:f64,mult:f64,mut info:[f64]) -> i32 {
         if CUDA.begin(step,ph,window,p,mult)!=0 {return -1}

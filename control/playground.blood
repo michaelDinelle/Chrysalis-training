@@ -121,7 +121,7 @@ fn worker_args(root:str,row:Row) -> std.sys.Command needs {std.sys.Fs,std.sys.En
         stderr:.Inherit,timeout_ns:255000000000u64}
 }
 struct Pending { id:http.ConnId,command:std.sys.Command,input:str }
-struct Queue { busy:bool=false,work:Option<Pending> = .None }
+struct Queue { trace:Journal=Journal {},busy:bool=false,work:Option<Pending> = .None }
 fn begin_job(work:Pending) -> std.sys.IoChild needs {std.sys.Process} fails {std.sys.IoError} {
     let child=std.sys.spawn_io(work.command,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Inherit,own_group:true,reset_sigpipe:true})?
     try {child.write_all(work.input)?} catch {err=>{child.abort();fail err}}
@@ -182,7 +182,7 @@ layer Dashboard(q:std.sync.Shared<std.sync.Mutex<Queue>>):http.StreamApp
             if http.unmatched_response(req) is .Some(r) {.Some(r.clone())}
             else if req.route_id==1 {.Some(models(root)?)}
             else if req.route_id==2 {request_job(root,req,id,q)?}
-            else if req.route_id==4 {.Some(state_reply(root,req)?)}
+            else if req.route_id==4 {.Some(state_reply(root,req,q)?)}
             else if req.route_id==5 {.Some(deletion(root,req))}
             else {.Some(asset(req))}
         } catch {
