@@ -1,6 +1,6 @@
 <p align="center"><img src="dashboard/logo.svg" width="119" alt="Chrysalis butterfly"></p>
 <h1 align="center">Chrysalis 1</h1>
-<p align="center">A 72.44M-parameter language model trained from scratch on one RTX 5090.<br>
+<p align="center">A 390.73M-parameter sparse language model trained from scratch on one RTX 5090.<br>
 <strong>Blood</strong> · CUDA · Sparse experts · WebAssembly</p>
 
 <p align="center">
@@ -37,8 +37,8 @@ Both models answer the same [eight public splits](post/data.sql) without demonst
 | | Chrysalis 1 | Superintelligence 1 rerun |
 | --- | --- | --- |
 | Checkpoint | One frozen release | Authors’ [F16 weights](https://huggingface.co/plasmova/Superintelligence-1-GGUF/tree/4d083ae48965e014b7b140615ef62cb32f1201ad) |
-| Parameters | 72,441,224 | 72,903,699 |
-| Pretraining | 19,999,752,192 individual input positions | 20B tokens reported |
+| Parameters | 390,734,174 | 72,903,699 |
+| Pretraining | 60 timed minutes on screened inputs | 20B tokens reported |
 | Inference | Native CUDA on an RTX 5090 | Authors’ [llama.cpp fork](https://github.com/CyberTofue/llama.cpp/tree/05b0251a47c0bfb660ed71246c789eb80cdaadfa) on CPU |
 | Math input | Question and answer prefix | [Medium-effort chat](https://huggingface.co/plasmova/Superintelligence-1/tree/70e467888ffab559bf556237a2fb77a65d3230b5) with the authors’ [boxed-answer instruction](https://github.com/CyberTofue/Superintelligence-1/blob/078be52ccd99e4c573dd8d702293bd53bb841727/sft.py) |
 
@@ -54,24 +54,25 @@ The original comparison also lists GPT-3 175B at 5.2% and MobileLLM-R1 140M Base
 
 ## Architecture
 
-Chrysalis alternates recurrent and attention layers. A token uses two of eight experts in every block. [Learned gates](native/iris.cuh) control each attention head and mix the first attention layer’s values into later layers.
+Chrysalis 1 uses the [V1 network](v1/model.cuh) that won the fresh-data comparison. We start with new weights on screened training data. Earlier checkpoints are numerical references only.
 
-| [Iris recipe](post/base.env) | Configuration |
+| [V1 recipe](post/base.env) | Configuration |
 | --- | --- |
-| Layers | 16 independent layers, width 256, four heads |
-| Active block parameters | 11,590,784 per token, excluding lookups, the copy mechanism and the full vocabulary projection |
-| Arithmetic | NVFP4 for wide QKV projections, BF16 for experts, backward passes and evaluation |
-| Context | Up to 2,048 positions |
-| Budget | 76,293 batches × 262,144 positions. Eligible text targets exclude padding, control symbols and masked labels. |
+| Backbone | Eight blocks, width 256. Six recurrent mixers and full attention in blocks 4 and 8. |
+| Experts | Every second block routes to three of 128 experts and one shared expert. |
+| Block parameters in use | 9,834,120 per position, excluding lookups, the copy mechanism and the vocabulary projection |
+| Context | Up to 2,048 positions. The first 20% of timed training groups eight tokens per position. |
+| Optimization | [Muon and AdamW](v1/optimizer.cuh) with V1's prefix targets, expert balancing and terminal weight averaging |
+| Schedule | 11 warm-up updates and 60 timed minutes. Bags, tokens, decay with metadata and untagged text begin at 0, 12, 33 and 51 minutes. The last phase uses the FP8 readout. |
 
 <details>
 <summary><strong>Data screening and evaluation boundaries</strong></summary>
 
-The [stream builder](prep/stream.blood) checks duplicate packed segments, excludes exact 64-token matches against validation and preserves the 640 held-out rows. The release starts from scratch on a separately [screened copy](post/screen.blood) of all 20 source pools. Its [reader](post/base.blood) consumes each selected packed row once. A source running out is an error.
+The [stream builder](prep/stream.blood) checks duplicate packed segments, excludes exact 64-token matches against validation and preserves the 640 held-out rows. The release starts from scratch on a separately [screened view](post/screen.blood) of all 20 source pools. Its [reader](post/base.blood) consumes each selected packed row once. A source running out is an error.
 
 The filter checks normalized 13-word windows, complete shorter public questions of at least three words, and 10-token prompt prefixes. One- and two-word questions require a co-occurring choice. All choices participate without consulting the answer key. The release screen excluded 85,948 document segments and retained **20,067,362,977 eligible text targets** in the available pools. These are pool counts, distinct from actual training exposure.
 
-A second scan of the 72 screened files found no further matches under those checks. Matching text can be ordinary prose. Tests can miss paraphrases, very short fragments or material split across boundaries. These checks cover the eight public tasks. WikiText-103 is an additional language diagnostic outside that claim.
+The reader applies exclusions to private memory mappings, leaving all source bytes unchanged. A second scan of the 72 screened streams found no further matches under those checks. Matching text can be ordinary prose. Tests can miss paraphrases, very short fragments or material split across boundaries. These checks cover the eight public tasks. WikiText-103 is an additional language diagnostic outside that claim.
 
 We split original math questions into supervised, reward and development sets before admitting variants. We screen the supervised examples and training reward prompts too. Evaluation uses zero demonstrations, although training includes examples from some benchmark training splits. All development and public predictions stay separate from training inputs.
 
@@ -129,7 +130,7 @@ make stream
 make verify
 ```
 
-Setup prepares pinned inputs and compiles the [Blood controller](main.blood) and [CUDA kernels](native). The stream builder resumes completed sources. Allow space for original, protected and screened copies plus checkpoints. No setup command starts training.
+Setup prepares pinned inputs and compiles the [Blood controller](main.blood) and [CUDA kernels](native). The stream builder resumes completed sources. Allow space for original and protected packs plus checkpoints. The [build](v1/fla.sh) uses pinned FLA and Triton ahead of time and uses PyTorch headers for seed compatibility. The V1 worker runs Blood and CUDA without a Python or PyTorch runtime. No setup command starts training.
 
 <details>
 <summary><strong>Release commands</strong></summary>
@@ -140,8 +141,9 @@ Run each step explicitly in an interactive terminal. Pass the emitted run ID to 
 | --- | --- |
 | Prepare inputs | `bash post/fetch.sh` |
 | Screen each release pool and check the result | `bash post/screen.sh` |
-| Start release pretraining | `bash post/run.sh base scratch iris16` |
-| Resume an interrupted base from the latest saved cursor | `bash post/run.sh resume BASE_ID iris16` |
+| Replay the four original V1 checkpoints on this host | `make verify-v1` |
+| Start release pretraining | `bash post/run.sh base scratch v1` |
+| Resume an interrupted base from the latest saved cursor | `bash post/run.sh resume BASE_ID v1` |
 | Compare packed and interactive scores | `bash post/run.sh check BASE_ID parity` |
 | Supervised fine-tuning | `bash post/run.sh sft BASE_ID broad` |
 | Concise reasoning pass | `bash post/run.sh sft SFT_ID concise` |
@@ -151,9 +153,9 @@ Run each step explicitly in an interactive terminal. Pass the emitted run ID to 
 | Prepare the fixed external reference on CPU | `bash post/peer.sh` |
 | Score the frozen model once | `bash post/run.sh bench MODEL_ID frozen` |
 
-The optional [reference adapter](post/peer.cpp) builds the pinned CPU inference library with CMake and a C++17 compiler. Its input contains only prompts and options. It stores ungraded outputs on the host. Finish this step before the frozen evaluation to include the same-grader comparison. The public evaluation replays raw answers and option likelihoods before accepting results. In `results.tsv`, `dev-point` and `peer` rows belong to their stage. Neither creates a revision.
+The optional [reference adapter](post/peer.cpp) builds the pinned CPU inference library with CMake and a C++17 compiler. Its input contains only prompts and options. It stores ungraded outputs on the host. Finish this step before the frozen evaluation to include the same-grader comparison. The public evaluation replays raw answers and option likelihoods before accepting results. In `results.tsv`, `val-point`, `dev-point` and `peer` rows belong to their stage. These rows do not create revisions.
 
-The release saves the optimizer, data cursors and weights every 2,000 batches. Resume only with the same inputs. A changed corpus requires a fresh run.
+The replay needs the archived fresh-data V1 weights, per-horizon scores and original evaluation pack on the host. It compares six measurements at all four checkpoints and binds the pass to the exact native library. A rebuild that changes the library requires another replay. Training saves recovery state at 5, 15 and 30 minutes, including the optimizer and sampler. Resume only with the same inputs. A changed corpus requires a fresh run.
 
 </details>
 
@@ -162,7 +164,7 @@ The release saves the optimizer, data cursors and weights every 2,000 batches. R
 
 Use `bash box.sh --references` to provision the historical reference engines. Set `HOURLY_USD` to the actual quoted rate. In an interactive terminal, run `./lab run ENGINE RUN_ID [NATIVE_SOURCE]` with a fresh UTC ID of the form `YYYYMMDDTHHMMSSZ-xxxxxx`. The last six characters are lowercase hexadecimal. Native engines take the absolute path of the built revision. Retry incomplete scoring with `./lab eval RUN_ID`. Re-record nanochat only for an explicitly requested matched comparison.
 
-The [NCCL launcher](launch.sh) supports 1, 2, 4, 8 or 16 ranks with 262,144 global positions per batch. Multi-node jobs need shared inputs, outputs and a private rendezvous directory. `make SM=103` cross-compiles for B300. The adaptive hardware controller requires one GPU. The reported measurements cover a single 5090.
+The V1 release worker runs on a single 5090. For the separate native scaling experiments, the [NCCL launcher](launch.sh) supports 1, 2, 4, 8 or 16 ranks with 262,144 global positions per batch. Multi-node jobs need shared inputs, outputs and a private rendezvous directory. `make SM=103` cross-compiles for B300. The adaptive hardware controller requires one GPU. The reported measurements cover a single 5090.
 
 </details>
 
@@ -170,7 +172,7 @@ The [NCCL launcher](launch.sh) supports 1, 2, 4, 8 or 16 ranks with 262,144 glob
 
 Run `bash dashboard.sh` on the host and use a private SSH tunnel to [open the dashboard](http://127.0.0.1:8686/). One Blood server serves the [WebAssembly interface](https://github.com/anomalyco/blood/tree/f3fc22cb0beab5bef698feaf274a7d472deb61af/pkg/ui/web) and the playground. Opening the dashboard never launches an evaluation or loads a model.
 
-**Follow** tracks the active stage. Use the same selector to pin a stage or inspect a saved comparison. The [MiMo RL portal](https://mimo.xiaomi.com/rl/) inspired the separation of live traces, rollouts and measured evaluations. Overview shows partial counts while grading. Only complete checks become chart points. Costs include grading, and the live clock estimates time between trainer samples.
+**Follow** tracks the active stage. Use the same selector to pin a stage or inspect a saved comparison. The [MiMo RL portal](https://mimo.xiaomi.com/rl/) inspired the separation of live traces, rollouts and measured evaluations. Overview keeps live training loss, a fixed validation sample and the complete validation set distinct. Development probes stream between full checks. Incomplete checks show coverage without adding a final score. Costs include grading, and the live clock estimates time between trainer samples.
 
 Run `./lab audit` to check retained evidence, weights and README projections. `./lab graph` prints the training SVG.
 
