@@ -43,7 +43,7 @@ else
 fi
 case "$stage/$recipe" in
     validate/*) [[ $recipe == final || $recipe =~ ^[1-9][0-9]{1,4}m?$ ]] || usage ;;
-    base/v1|base/v1-text|sft/broad|sft/concise|sft/practice|sft/balanced|sft/mixed|sft/transfer|rl/loo8|rl/focused8|dev/greedy|bench/frozen|check/parity) ;;
+    base/v1|base/v1-text|sft/broad|sft/concise|sft/practice|sft/balanced|sft/mixed|sft/transfer|rl/loo8|rl/long8|rl/focused8|dev/greedy|bench/frozen|check/parity) ;;
     *) usage ;;
 esac
 if [[ $stage == base ]]; then [[ $parent == scratch ]] || usage

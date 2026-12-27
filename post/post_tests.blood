@@ -652,3 +652,38 @@ test "the 20B phase allocation follows measured exposure and never confuses grou
         assert crossed_mark(n-1u64,n)==i+1u64 && crossed_mark(n,n+262144u64)==0
     }
 }
+
+test "training rewards reject unfinished answers, conflicting claims and repeated guesses" {
+    assert reward_answer("#### 42",false)==""
+    assert reward_answer("#### 2\n#### 42",true)==""
+    assert reward_answer("\\boxed{2} or \\boxed{42}",true)==""
+    assert reward_answer("\\boxed{2}\n#### 42",true)==""
+    assert reward_answer("work\n#### 42",true)=="42"
+    assert reward_answer("\\boxed{42}",true)=="42"
+    assert policy_limit("loo8")==256 && policy_limit("long8")==512
+    assert policy_salt("loo8")!=policy_salt("focused8") && policy_salt("long8")!=policy_salt("focused8")
+}
+test "policy receipts reject stale draws, invalid logits, wrong credit and stop state" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) {
+            let t=lexicon(root)?
+            let full=encode_text(t,"work\n#### 42")
+            let v=full.slice(1,full.len())
+            v.push(0)
+            let n=v.len()
+            let a=Attempt {seed:77,stop:"eos",tokens:v,logp:Vec.filled(n,-1.25f32),ref_nll:Vec.filled(n,1.25f32),
+                reward:true,advantage:credit(true,3,8),entropy:3.0}
+            let p=std.json.decode<Attempt>(json(a))?
+            assert check_attempt(t,"42",p,256,3,77)?
+            assert try {let _=check_attempt(t,"42",p,256,3,78)?;false} catch {_=>true}
+            assert try {let _=check_attempt(t,"42",p,256,4,77)?;false} catch {_=>true}
+            assert try {let _=check_attempt(t,"41",p,256,3,77)?;false} catch {_=>true}
+            p.logp[0]=0.1f32
+            assert try {let _=check_attempt(t,"42",p,256,3,77)?;false} catch {_=>true}
+            p.logp[0]= -1.25f32;p.stop="limit"
+            assert try {let _=check_attempt(t,"42",p,256,3,77)?;false} catch {_=>true}
+            p.stop="eos";p.advantage=0.0f32
+            assert check_attempt(t,"42",p,256,8,77)?
+        }
+    }
+}

@@ -25,9 +25,14 @@ fn extra_supply(root:str,plan:Vec<Pool>) -> Vec<Pool> needs {std.sys.Fs} fails {
 fn stock_release(root:str,verify:bool) needs {std.sys.Fs,std.sys.Process,std.sys.Stdio,packing.Zlib} fails {Problem,std.sys.IoError} {
     let lock=trial_file(root)?
     defer {std.sys.Fs.close(move lock) ?? ()}
-    std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?
-    // A maintenance lease has no active training run.
-    std.sys.Fs.truncate(lock,0)?
+    if verify {
+        std.sys.Fs.lock(lock,.SharedNonBlocking)?
+        check(live_post(root)=="","Audit requires an idle model")?
+    }else{
+        std.sys.Fs.lock(lock,.ExclusiveNonBlocking)?
+        // A maintenance lease has no active training run.
+        std.sys.Fs.truncate(lock,0)?
+    }
     let dest="$root/.cache/production"
     let base="$root/data/v4"
     let plan=extra_supply(root,loader(plain_text("$root/native/data.cu")?)?)?

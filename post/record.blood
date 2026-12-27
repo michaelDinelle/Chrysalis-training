@@ -206,7 +206,9 @@ fn post_sample(s:TuneState,old:TuneState) -> StagePoint {
             mixed:100.0*ratio((s.groups-old.groups).to_f64(),groups.to_f64()),
             zero:100.0*ratio((a.wins[0]-b.wins[0]).to_f64(),groups.to_f64()),
             perfect:100.0*ratio((a.wins[8]-b.wins[8]).to_f64(),groups.to_f64()),
-            generation:dt,update:train,policy:s.loss,graded:samples,correct:s.correct-old.correct
+            generation:dt,update:train,policy:s.loss,graded:samples,correct:s.correct-old.correct,
+            traced:a.traced>b.traced,log_ratio:if a.traced>b.traced {(a.drift-b.drift)/(a.traced-b.traced).to_f64()}else{0.0},
+            ref_s:a.ref_s-b.ref_s,useful:ratio((s.groups-old.groups).to_f64(),time)
         })
     }
     p
@@ -342,7 +344,7 @@ fn post_parent(root:str,st:TuneState) needs {std.sys.Fs,std.sys.Env} fails {Prob
         check(checked,"Complete development checks before the public evaluation")?
     }
 }
-fn check_post_files(root:str,p:PostRecord) needs {std.sys.Fs} fails {Problem} {
+fn check_post_files(root:str,p:PostRecord) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     let st:view TuneState=p.state
     let id=st.id.clone()
     let dir="$root/runs/$id"
@@ -357,7 +359,7 @@ fn check_post_files(root:str,p:PostRecord) needs {std.sys.Fs} fails {Problem} {
         check(post_counts(p.scores)==post_counts(rows),"Different post-training scores in $id")?
     }
 }
-fn audit_post(root:str) needs {std.sys.Fs} fails {Problem} {
+fn audit_post(root:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     let b=ledger(root)?
     for p in b.post {
         check_post_files(root,p)?

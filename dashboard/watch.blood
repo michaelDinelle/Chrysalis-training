@@ -50,6 +50,9 @@ fn chart_value(r:StagePoint,key:str) -> f64 {
                 "mixed"=>v.mixed
                 "zero"=>v.zero
                 "perfect"=>v.perfect
+                "drift"=>if v.traced {v.log_ratio}else{NULL}
+                "ref_s"=>if v.traced {v.ref_s}else{NULL}
+                "useful"=>v.useful
                 "generation"=>v.generation
                 "update"=>v.update
                 "policy"=>v.policy
@@ -116,7 +119,7 @@ fn observed_x(s:std.json.DocNode,axis:str) -> f64 {
 fn watch_chart(past:std.json.DocNode,mut page:Page,p:std.json.DocNode,rows:Vec<StagePoint>,o:Options,key:str,title:str,unit:str,detail:str) {
     let .Some(v)=p.get("state") else {return}
     let id=field(v,"id")
-    let log=o.stage_log && key!="policy" && unit!="%"
+    let log=o.stage_log && key!="policy" && key!="drift" && unit!="%"
     let series=Plot {id:title.clone(),axis:o.stage_axis.clone(),until:observed_x(v,o.stage_axis),link:"stage:$id:${o.stage_axis}",log,
         height:if key=="value" || key=="policy" || key=="probe" {197.0}else{128.0}}
     let line=Line {id:id.clone(),label:"${field(v,"recipe")} · ${short_id(id)}",rgb:PINK}
@@ -460,7 +463,8 @@ fn stage_metrics(mut page:Page,state:std.json.DocNode,p:std.json.DocNode,s:std.j
         for (name,label,u) in [("entropy","Policy entropy","nats / token"),("value","Rewarded samples","%"),("mixed","Mixed groups","%"),
             ("length","Response length","tokens"),("context","Total context","tokens"),("parsed","Answers parsed","%"),
             ("truncated","Reached token limit","%"),("zero","None correct","%"),("perfect","All correct","%"),
-            ("generation","Rollout time","s"),("update","Optimizer time","s"),("step_ms","Iteration time","ms")] {
+            ("drift","Sampled log ratio to parent","nats / token"),("useful","Mixed groups / s","groups / s"),
+            ("ref_s","Parent scoring time","s"),("generation","Rollout time","s"),("update","Optimizer time","s"),("step_ms","Iteration time","ms")] {
             if opt.expand_rl || name=="entropy" || name=="value" || name=="mixed" {watch_chart(past,mut page,p,rows,opt,name,label,u,"")}
         }
     }

@@ -10,6 +10,7 @@ fn release_at(total:u64,original_s:u64) -> u64 {original_s*total/V1_HOUR}
 struct RolloutPoint {
     entropy:f64,length:f64,context:f64,truncated:f64,parsed:f64,mixed:f64,zero:f64,perfect:f64,
     generation:f64,update:f64,policy:f64,graded:u64,correct:u64
+    traced:bool=false,log_ratio:f64=0.0,ref_s:f64=0.0,useful:f64=0.0
 }
 @derive(std.Json)
 struct StagePoint {
