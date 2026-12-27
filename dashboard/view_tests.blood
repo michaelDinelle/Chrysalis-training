@@ -295,3 +295,12 @@ test "a measured stage ends its band at the current clock without extending a sp
         assert p.range.x1==3600.0 && p.lanes[0].end==end
     }
 }
+
+test "setup and overview assign the same progress units to each stage" {
+    let v=std.json.Doc.parse(r#"{"stage":"base","recipe":"v1","seen":915000000,"total":3600000000,"slots":2500000000}"#)?
+    let (_,_,a,t)=stage_progress(v.root())
+    assert a=="15:15 / 1:00:00" && t=="timed"
+    let b=std.json.Doc.parse(r#"{"stage":"bench","seen":1819,"samples":1872,"total":1819}"#)?
+    let (n,d,_,unit)=stage_progress(b.root())
+    assert n==1872.0 && d==16371.0 && unit=="generations"
+}

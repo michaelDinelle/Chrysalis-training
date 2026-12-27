@@ -29,6 +29,22 @@ fn stage_clock(seconds:f64) -> str {
     let t=seconds.to_u64()
     "${t/3600}:${two(t/60u64%60u64)}:${two(t%60u64)}"
 }
+fn stage_progress(s:std.json.DocNode) -> (f64,f64,str,str) {
+    let key=field(s,"stage")
+    let actual=num(s,if key=="bench" {"samples"}else{"seen"})
+    let goal=num(s,"total")*if key=="bench" {9.0}else{1.0}
+    if key=="base" && field(s,"recipe")=="v1" {
+        return (actual,goal,"${stage_clock(actual/1e6)} / ${stage_clock(goal/1e6)}","timed")
+    }
+    let unit=match key {
+        "base"=>"positions"
+        "bench"=>"generations"
+        "sft" | "rl"=>"examples"
+        _=>"math prompts"
+    }
+    let amount=if !(goal>0.0) {"Loading"}else if key=="base" {"${short(actual,4)} / ${short(goal,3)}"}else{"${group(actual)} / ${group(goal)}"}
+    (actual,goal,amount,unit)
+}
 fn stage_panel(p:std.json.DocNode,s:std.json.DocNode,server:f64) -> str {
     let key=field(s,"stage")
     let id=field(s,"id")
@@ -39,12 +55,9 @@ fn stage_panel(p:std.json.DocNode,s:std.json.DocNode,server:f64) -> str {
     let seen=num(s,"seen")
     let samples=num(s,"samples")
     let elapsed=num(s,"elapsed")
-    let actual=if key=="bench" {samples}else{seen}
-    let goal=if key=="bench" {total*9.0}else{total}
+    let (actual,goal,amount,label)=stage_progress(s)
     let v1=key=="base" && field(s,"recipe")=="v1"
-    let label=if v1 {"timed"}else if key=="base" {"positions"}else if fit {"examples"}else if key=="bench" {"generations"}else{"math prompts"}
     let title=if v1 {"Chrysalis V1"}else if key=="base" && flag(p,"paused") {"Paused experiment"}else{stage_name(key)}
-    let amount=if v1 {"${stage_clock(seen/1e6)} / ${stage_clock(total/1e6)}"}else if key=="base" && goal>0.0 {"${short(actual,4)} / ${short(goal,3)}"}else if goal>0.0 { "${group(actual)} / ${group(goal)}" } else {"Loading"}
     let pct=if goal>0.0 {fixed(clip(100.0*actual/goal,0.0,100.0),1)}else{"0"}
     let heading=if v1 {"Pretraining"}else if key=="base" {text(s,"recipe")}else{"Post-training"}
     let side=if key=="base" {"summary"}else{"savedpoints"}
@@ -143,7 +156,13 @@ fn experiment_picker(state:std.json.DocNode) -> str {
     let chosen=field(state,"selection")
     let v="<select class='scope' data-option='cohort' aria-label='Experiment or saved comparison'>"
     let release=field(state,"protocol")=="post-v1"
-    let current=if release && chosen=="" {stage_identity(state)}else if release {"Current work"}else{dataset(field(state,"protocol"))}
+    let current=if release && chosen=="" {
+        let name=stage_identity(state)
+        if state.get("post") is .Some(rows) && rows.at(0) is .Some(p) && p.get("state") is .Some(s) && field(s,"stage")!="base" {
+            let stage=match field(s,"stage") {"sft"=>"SFT","rl"=>"RL","bench"=>"Frozen",_=>"Dev"}
+            "$name · $stage"
+        }else{name}
+    }else if release {"Current work"}else{dataset(field(state,"protocol"))}
     v.push(option("","Follow · $current",chosen==""))
     if state.get("post") is .Some(rows) && rows.len()>0 {
         v.push("<optgroup label='Experiment stages'>")

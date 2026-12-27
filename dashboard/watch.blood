@@ -254,7 +254,8 @@ fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<S
     for i in 0..10u64 {
         let plot=Plot {id:WATCH_NAMES[i].clone(),axis:"check",link:"checks:$id",height:125.0,points:true,
             checks:h.end,stages:Vec.filled(h.end+1u64,"")}
-        let line=Line {id:id.clone(),label:if field(state,"protocol")=="post-v1" {stage_identity(state)}else{field(s,"recipe")},rgb:PINK}
+        let title=if online {"${field(s,"recipe")} · ${short_id(id)}"}else{stage_identity(state)}
+        let line=Line {id:id.clone(),label:title.clone(),rgb:PINK}
         if online {
             plot.axis=opt.stage_axis.clone()
             plot.until=observed_x(s,opt.stage_axis)
@@ -396,7 +397,8 @@ fn validation_chart(past:std.json.DocNode,mut page:Page,p:std.json.DocNode,s:std
     add(mut plot,move line)
     if s.get("signal") is .Some(signals) {phases(mut plot,signals,PINK)}
     overlays(past,mut plot,o,"validation")
-    card(mut page,move plot,"BPB","Full holdout · 640 rows · 20 sources","<b class='devmetric push'>$value</b>","Awaiting the first complete holdout pass.",false)
+    let empty=if field(s,"stage")=="sft" || field(s,"stage")=="rl" {"First full holdout at 25% of examples"}else{"Awaiting the first complete holdout pass."}
+    card(mut page,move plot,"BPB","Full holdout · 640 rows · 20 sources","<b class='devmetric push'>$value</b>",empty,false)
 }
 fn check_table(mut page:Page,h:DevHistory) {
     let t="<section class='panel results checktable'><div class='heading'><h3>Development results by checkpoint</h3><span class='caption push'>Accuracy in % · Wiki loss in nats</span></div><div class='scroll'><table><thead><tr><th>Checkpoint</th>"
@@ -503,7 +505,7 @@ fn eval_schedule(state:std.json.DocNode,s:std.json.DocNode) -> str {
               else if stage=="bench" {"Frozen evaluation protocol"}
               else {"Evaluation protocol"}
     let out="<details class='panel portalplan'><summary>$title · 8 tasks and WikiText-103</summary>"
-    out.push("<p>Checks run at 25%, 50%, 75% and 100% of supervised and RL examples. Only development data is used until a model is frozen.</p><ul>")
+    out.push("<p>V1 checks run at 5, 15, 30 and 60 timed minutes. Supervised and RL checks run at 25%, 50%, 75% and 100% of examples. Only development data is used until a model is frozen.</p><ul>")
     for i in 0..8u64 {
         let .Some(row)=list.at(i) else {continue}
         out.push("<li><b>${WATCH_NAMES[i]}</b>${group(num(row,"dev"))} dev · ${group(num(row,"official"))} public</li>")

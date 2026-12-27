@@ -69,9 +69,14 @@ fn release_setup(mut page:Page,state:std.json.DocNode) {
     pair(mut out,"Recipe",text(s,"recipe"))
     pair(mut out,"Parent",text(s,"parent"))
     pair(mut out,"Started",local(num(s,"started")))
-    pair(mut out,"Progress","${group(num(s,"seen"))} / ${group(num(s,"total"))} ${if key=="base" {"positions"}else if key=="sft" || key=="rl" {"examples"}else{"math prompts"}}")
-    if key=="base" {pair(mut out,"Recovery update",group(num(p,"backup")))}
-    if key=="sft" || key=="rl" {pair(mut out,"Development checks","${count(p,"checks")} / 4")}
+    let (_,_,amount,unit)=stage_progress(s)
+    pair(mut out,"Progress","$amount $unit")
+    if key=="base" {
+        pair(mut out,"Raw input slots",group(num(s,"slots")))
+        pair(mut out,"Text targets",group(num(s,"targets")))
+        if num(p,"backup")>0.0 {pair(mut out,"Recovery update",group(num(p,"backup")))}
+    }
+    if key=="sft" || key=="rl" || (key=="base" && field(s,"recipe")=="v1") {pair(mut out,"Development checks","${count(p,"checks")} / 4")}
     out.push("</dl></section>")
     if rows.at(stage_index(state,true)) is .Some(b) && b.get("state") is .Some(base) {
         out.push("<section class='panel setup'><h3>Pretraining recipe</h3><dl>")
