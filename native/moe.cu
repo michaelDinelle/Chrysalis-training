@@ -34,9 +34,9 @@ struct Layout {
 };
 using WarpMMA=GemmShape<16,8,16>;
 #ifndef MOE_FWD_M
-#define MOE_FWD_M 64
+#define MOE_FWD_M 128
 #define MOE_FWD_N 128
-#define MOE_STAGES 3
+#define MOE_STAGES 2
 #define MOE_GRAD_M 64
 #define MOE_GRAD_N 64
 #endif

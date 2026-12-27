@@ -426,12 +426,11 @@ int lex_save(Lex* l,const char* path,bool final,uint64_t steps){
     if(!ok)remove(path);
     return ok?0:-1;
 }
-int lex_load(Lex* l,const char* path,uint64_t steps,bool final_only){
-    if(l&&!l->train)final_only=true;
+int lex_load(Lex* l,const char* path,uint64_t steps){
     if(!l||l->offset||!path||cudaStreamSynchronize(l->s))return -1;
     FILE* f=fopen(path,"rb");
     lex::Header h{};
-    if(!f&&errno==ENOENT&&final_only){
+    if(!f&&errno==ENOENT&&!l->train){
         f=fopen((std::string(path)+".p2.zst").c_str(),"rb");
         if(!f)return -1;
         bool ok=weights::frames<false>(f,&h,sizeof(h),size_t(l->rows)*sizeof(lex::Row),
@@ -446,14 +445,7 @@ int lex_load(Lex* l,const char* path,uint64_t steps,bool final_only){
     if(!f)return -1;
     bool ok=fread(&h,1,sizeof(h),f)==sizeof(h)&&h.magic==lex::MAGIC+uint64_t(l->context)&&h.steps==steps&&
         h.cfg.bits==l->cfg.bits&&h.cfg.gain==l->cfg.gain&&h.cfg.lr==l->cfg.lr&&h.cfg.wd==l->cfg.wd&&
-        h.d==l->d&&h.final==int(final_only)&&transfer(f,l->table,l->rows*sizeof(lex::Row),false)&&
-        (final_only||transfer(f,l->stats,l->rows*sizeof(float2),false))&&fgetc(f)==EOF&&!ferror(f);
+        h.d==l->d&&h.final==int(!l->train)&&transfer(f,l->table,l->rows*sizeof(lex::Row),false)&&
+        (!l->train||transfer(f,l->stats,l->rows*sizeof(float2),false))&&fgetc(f)==EOF&&!ferror(f);
     return (!fclose(f)&&ok)?0:-1;
-}
-
-int lex_snapshot(Lex* dst,const Lex* src){
-    if(!src&&!dst)return 0;
-    if(!src||!dst||dst->train||dst->rows!=src->rows||dst->d!=src->d||dst->context!=src->context)return -1;
-    return cudaMemcpyAsync(dst->table,src->table,src->rows*sizeof(lex::Row),
-                           cudaMemcpyDeviceToDevice,dst->s)==cudaSuccess?0:-1;
 }

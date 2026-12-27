@@ -101,15 +101,13 @@ __global__ void distribution(const float* z,const int* x,const int* pos,const in
 // softmax log-likelihood derivative by this responsibility yields the exact
 // pointer gradient. When the true token is absent, its contribution is zero.
 __global__ void backward_scores(const float* z,const int* x,const int* y,const float* mass,
-                                const float* gate,const float* dg,float scale,B* dz,const float* weights) {
+                                const float* gate,const float* dg,float scale,B* dz) {
     int t=blockIdx.x,j=threadIdx.x;
     int lag=W+(t%T)-j;
     float m=mass[t],d=0;
     if(lag>0&&lag<=W&&lag<=t&&m>0){
         float prob=z[t*P+j];
-        float prior=scale/(1.f+__expf(-gate[t]));
-        // A signed policy advantage scales the entire likelihood gradient.
-        float posterior=weights?prior*weights[t]-dg[t]:fmaxf(0.f,prior-dg[t]);
+        float posterior=fmaxf(0.f,scale/(1.f+__expf(-gate[t]))-dg[t]);
         d=posterior*(prob-(x[t-lag]==y[t]?prob/m:0.f));
     }
     dz[t*P+j]=B(d);
@@ -163,10 +161,10 @@ struct Pointer {
     }
     void backward(Blas& b,Stream s,const B* h,int n,const int* ids,const int* y,
                   const float* target,const float* gates,const float* dg,float scale,
-                  B* scratch,B* grad,const float* weights=nullptr){
+                  B* scratch,B* grad){
         int nb=n/T,d=projection.c;
         const float zero=0;
-        backward_scores<<<n,P,0,s>>>(scores,ids,y,target,gates,dg,scale,dz,weights);
+        backward_scores<<<n,P,0,s>>>(scores,ids,y,target,gates,dg,scale,dz);
         TRY(cublasGemmStridedBatchedEx(b.h,CUBLAS_OP_N,CUBLAS_OP_N,D,T,P,&SCALE,
             qk-W*QK+D,CUDA_R_16BF,QK,T*QK,dz,CUDA_R_16BF,P,T*P,&zero,
             dqk,CUDA_R_16BF,QK,T*QK,nb,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT));
