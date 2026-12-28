@@ -1,0 +1,299 @@
+#pragma once
+// A frozen-backbone, post-training-only residual. The same forward path
+// serves training, validation, diagnostic packets and autoregressive reads.
+#include <sstream>
+#include <iomanip>
+namespace first::work {
+constexpr int R=32;
+enum Kind { Linear=1, Memory=2, Two=3, Four=4, Adaptive=5, Sparse=6 };
+constexpr int DOWN=0, UP=R*D, CONTEXT=UP+R*D, SHARED=CONTEXT+R,
+    DEPTH=SHARED+R*R, ROUTER=DEPTH+R+1, SECOND=ROUTER+R+1, MAX=SECOND+R*R;
+inline int parameters(int k){
+    require(k>=Linear&&k<=Sparse,"unknown V5 residual geometry");
+    return k==Linear?CONTEXT:k==Memory?SHARED:k<=Four?DEPTH:k==Adaptive?ROUTER:MAX;
+}
+struct Batch {
+    int n,kind,real;
+    const int* pos;
+    float *w,*g,*x,*z,*states,*features,*delta,*grad,*dz,*dc;
+    unsigned long long* counters;
+    bool fitting;
+};
+__device__ inline float sigmoid5(float x){return 1.f/(1.f+expf(-x));}
+__device__ inline float sum32(float x){
+    for(int m=16;m;m>>=1)x+=__shfl_xor_sync(0xffffffffu,x,m);
+    return x;
+}
+__device__ inline float projection5(const float* a,float x){
+    return sum32(a[threadIdx.x]*x)+a[R];
+}
+__device__ inline float prior(const float* z,const int* pos,int t,int j){
+    int count=min(16,pos[t]);
+    float x=0;
+    for(int i=1;i<=count;++i)x+=z[(t-i)*R+j];
+    return count?x/count:0.f;
+}
+__device__ inline float recur(const float* w,float state,bool transpose){
+    // Each warp owns one position. No other request or future position
+    // participates, including when the physical batch contains padding.
+    int j=threadIdx.x;
+    float a=0;
+    #pragma unroll
+    for(int k=0;k<R;++k){
+        float b=__shfl_sync(0xffffffffu,state,k);
+        a+=w[transpose?k*R+j:j*R+k]*b;
+    }
+    return a;
+}
+struct Route {
+    int times,expert;
+    float depth,gate,mix,confidence;
+    __device__ Route(Batch b,float s):times(0),expert(0),depth(0),gate(0),mix(0),confidence(1) {
+        if(b.kind<Two)return;
+        depth=b.kind==Two?1.f:3.f; // number of refinements after initialization
+        if(b.kind>=Adaptive){
+            gate=sigmoid5(projection5(b.w+DEPTH,s));
+            depth=fminf(3.f,fmaxf(0.f,3.5f*gate-.25f));
+        }
+        times=int(ceilf(depth));
+        if(b.kind==Sparse){
+            mix=sigmoid5(projection5(b.w+ROUTER,s));
+            expert=mix>=.5f;
+            confidence=expert?mix:1.f-mix;
+        }
+    }
+    __device__ float step(int i)const{return fminf(1.f,depth-i);}
+};
+__global__ void project_forward(Batch b){
+    int t=blockIdx.x,j=threadIdx.x,i=t*R+j;
+    float s=b.z[i];
+    if(b.kind>=Memory)s=tanhf(s+sigmoid5(b.w[CONTEXT+j])*prior(b.z,b.pos,t,j));
+    float initial=s;
+    b.states[i]=s;
+    Route r(b,initial);
+    const float* w=b.w+(r.expert?SECOND:SHARED);
+    for(int l=0;l<r.times;l++){
+        float h=tanhf(initial+recur(w,s,false));
+        s+=.5f*r.step(l)*r.confidence*(h-s);
+        b.states[(l+1)*b.n*R+i]=s;
+    }
+    b.features[i]=s;
+    if(b.fitting&&!j){
+        if(t<b.real){
+            atomicAdd(b.counters+r.times,1ull);
+            if(b.kind==Sparse&&r.times)atomicAdd(b.counters+4+r.expert,static_cast<unsigned long long>(r.times));
+        }else{
+            atomicAdd(b.counters+6,1ull);atomicAdd(b.counters+7,1ull+r.times);
+        }
+    }
+}
+__global__ void add_output(B* y,const float* delta,int size){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<size)y[i]=B(float(y[i])+delta[i]);
+}
+__global__ void project_backward(Batch b){
+    int t=blockIdx.x,j=threadIdx.x,i=t*R+j;
+    float original=b.states[i],v=b.grad[i],skip=0.f,dDepth=0.f,dExpert=0.f;
+    Route r(b,original);
+    int table=r.expert?SECOND:SHARED;
+    for(int l=r.times-1;l>=0;l--){
+        float before=b.states[l*b.n*R+i];
+        float h=tanhf(original+recur(b.w+table,before,false));
+        float part=r.step(l);
+        float u=.5f*part*r.confidence;
+        float dh=v*u*(1.f-h*h);
+        if(part<1.f)dDepth+=.5f*r.confidence*v*(h-before);
+        dExpert+=.5f*part*v*(h-before);
+        skip+=dh;
+        #pragma unroll 4
+        for(int k=0;k<R;k++){
+            float x=__shfl_sync(0xffffffffu,before,k);
+            atomicAdd(b.g+table+j*R+k,x*dh);
+        }
+        v=v*(1.f-u)+recur(b.w+table,dh,true);
+    }
+    v+=skip;
+    if(b.kind>=Adaptive && r.depth>0 && r.depth<3.f){
+        // Marginal charge per refinement, averaged over the packed
+        // positions. The endpoint is piecewise smooth between full passes.
+        float dx=(sum32(dDepth)+(t<b.real?.0002f/b.real:0.f))*3.5f*r.gate*(1.f-r.gate);
+        atomicAdd(b.g+DEPTH+j,dx*original);
+        if(!j)atomicAdd(b.g+DEPTH+R,dx);
+        v+=b.w[DEPTH+j]*dx;
+    }
+    if(b.kind==Sparse){
+        float dx=sum32(dExpert)*r.mix*(1.f-r.mix)*(r.expert?1.f:-1.f);
+        atomicAdd(b.g+ROUTER+j,dx*original);
+        if(!j)atomicAdd(b.g+ROUTER+R,dx);
+        v+=b.w[ROUTER+j]*dx;
+    }
+    if(b.kind>=Memory){
+        v*=1.f-original*original;
+        float gate=sigmoid5(b.w[CONTEXT+j]);
+        atomicAdd(b.g+CONTEXT+j,v*prior(b.z,b.pos,t,j)*gate*(1.f-gate));
+    }
+    b.dc[i]=v;
+}
+__global__ void context_backward(Batch b){
+    int t=blockIdx.x,j=threadIdx.x,i=t*R+j;
+    float v=0.f;
+    // Transpose of the causal mean. pos=0 marks every new document.
+    for(int k=1;k<=16&&t+k<b.n;k++){
+        int p=b.pos[t+k];
+        if(p<k)break;
+        v+=b.dc[i+k*R]/min(16,p);
+    }
+    b.dz[i]=b.dc[i]+sigmoid5(b.w[CONTEXT+j])*v;
+}
+__global__ void magnitude(const float* g,int count,float* stats){
+    float v=0;
+    for(int i=threadIdx.x;i<count;i+=blockDim.x)v+=g[i]*g[i];
+    v=total(v);
+    if(!threadIdx.x)stats[1]=sqrtf(v);
+}
+__global__ void update5(float* w,float* m,float* v,const float* g,int count,float lr,float mscale,float vscale,const float* stats){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<count){
+        float x=g[i]*fminf(1.f,.5f/fmaxf(1e-9f,stats[1]));
+        m[i]=.9f*m[i]+.1f*x;
+        v[i]=.98f*v[i]+.02f*x*x;
+        w[i]-=lr*(m[i]*mscale/(sqrtf(v[i]*vscale)+1e-8f)+.01f*w[i]);
+    }
+}
+inline void mm(Network& m,bool at,bool bt,int rows,int cols,int common,const float* a,const float* b,float* c){
+    const float one=1,zero=0;
+    CUDA1(cublasSgemm(m.blas,at?CUBLAS_OP_T:CUBLAS_OP_N,bt?CUBLAS_OP_T:CUBLAS_OP_N,
+        rows,cols,common,&one,a,at?common:rows,b,bt?cols:common,&zero,c,rows));
+}
+struct Workspace {
+    Batch b{};
+    float *storage=nullptr,*current=nullptr,*snapshot=nullptr,*first=nullptr,*second=nullptr;
+    int count=0;
+    bool observing=false;
+    string basis;
+    ~Workspace(){if(storage)cudaFree(storage);}
+    void init(Network& m,int kind,const string& root){
+        require(!storage,"workspace already open");
+        basis=root+"/source/foundation.safetensors";
+        count=parameters(kind);b.kind=kind;
+        size_t n=Width;
+        size_t floats=5*MAX+2*n*D+9*n*R+16;
+        CUDA1(cudaMalloc(&storage,floats*sizeof(float)));
+        clear(storage,floats,m.s);
+        auto* p=storage;
+        auto take=[&](size_t n){auto* a=p;p+=n;return a;};
+        b.w=current=take(MAX);snapshot=take(MAX);first=take(MAX);second=take(MAX);b.g=take(MAX);
+        b.x=take(n*D);b.delta=take(n*D);
+        b.z=take(n*R);b.states=take(4*n*R);b.features=take(n*R);
+        b.grad=take(n*R);b.dz=take(n*R);b.dc=take(n*R);
+        b.counters=reinterpret_cast<unsigned long long*>(take(16));
+        require(size_t(p-storage)<=floats,"workspace storage overflow");
+        vector<float> init(count,0.f);
+        std::mt19937 rng(821703);std::normal_distribution<float> normal;
+        for(int i=DOWN;i<UP;i++)init[i]=normal(rng)/sqrtf(float(D));
+        if(kind>=Two)for(int i=0;i<R*R;i++)init[SHARED+i]=.35f*normal(rng)/sqrtf(float(R));
+        if(kind>=Adaptive)for(int i=0;i<R;i++)init[DEPTH+i]=normal(rng)/sqrtf(float(R));
+        if(kind==Sparse){
+            for(int i=0;i<R;i++)init[ROUTER+i]=normal(rng)/sqrtf(float(R));
+            for(int i=0;i<R*R;i++)init[SECOND+i]=.35f*normal(rng)/sqrtf(float(R));
+        }
+        upload(current,init.data(),count,m.s);CUDA1(cudaStreamSynchronize(m.s));
+    }
+    void observe(int k,Stream s){
+        if(k==2)CUDA1(cudaMemcpyAsync(snapshot,current,count*sizeof(float),cudaMemcpyDeviceToDevice,s));
+        observing=k!=0;b.w=k>=2?snapshot:current;
+    }
+    void forward(Network& m){
+        require(storage&&m.n>0&&m.n<=Width,"no active workspace");
+        int n=m.n;b.n=n;b.pos=m.pos;b.fitting=m.train&&!observing;
+        convert<<<divup(n*D),256,0,m.s>>>(m.hidden,b.x,n*D);
+        mm(m,false,false,R,n,D,b.w+DOWN,b.x,b.z);
+        project_forward<<<n,R,0,m.s>>>(b);
+        mm(m,false,false,D,n,R,b.w+UP,b.features,b.delta);
+        add_output<<<divup(n*D),256,0,m.s>>>(m.hidden,b.delta,n*D);
+        CUDA1(cudaPeekAtLastError());
+    }
+    void backward(Network& m,const B* grad,int tick,float lr,float* stats){
+        int n=m.n;
+        require(b.fitting&&b.w==current&&b.n==n,"attempted workspace update on observation weights");
+        clear(b.g,count,m.s);
+        convert<<<divup(n*D),256,0,m.s>>>(grad,b.delta,n*D);
+        mm(m,false,true,D,R,n,b.delta,b.features,b.g+UP);
+        mm(m,true,false,R,n,D,b.w+UP,b.delta,b.grad);
+        project_backward<<<n,R,0,m.s>>>(b);
+        if(b.kind>=Memory)context_backward<<<n,R,0,m.s>>>(b);
+        mm(m,false,true,R,D,n,b.kind>=Memory?b.dz:b.dc,b.x,b.g+DOWN);
+        magnitude<<<1,256,0,m.s>>>(b.g,count,stats);
+        update5<<<divup(count),256,0,m.s>>>(current,first,second,b.g,count,lr,1.f/(1.f-powf(.9f,tick)),
+            1.f/(1.f-powf(.98f,tick)),stats);
+        CUDA1(cudaPeekAtLastError());
+    }
+    string header()const{
+        std::ostringstream f;
+        f<<"{\"workspace.v5."<<b.kind<<"\":{\"dtype\":\"F32\",\"shape\":["<<count<<"],\"data_offsets\":[0,"<<4*count<<"]}}";
+        auto text=f.str();text.resize(pad(text.size(),8),' ');return text;
+    }
+    void save(Network& m,const fs::path& dir,Counters meta){
+        auto data=download(current,count,m.s);
+        for(float x:data)require(std::isfinite(x),"nonfinite adapter");
+        auto counters=download(b.counters,8,m.s);
+        auto hdr=header();uint64_t len=hdr.size();
+        std::ofstream f(dir/"model.safetensors",std::ios::binary);
+        f.exceptions(std::ios::failbit|std::ios::badbit);
+        f.write((const char*)&len,8);f.write(hdr.data(),len);f.write((const char*)data.data(),4*count);f.close();
+        std::ofstream d(dir/"meta.json");
+        d.exceptions(std::ios::failbit|std::ios::badbit);
+        d<<"{\"step\":"<<meta[0]<<",\"tokens_seen\":"<<meta[2]<<",\"config\":{\"d\":256,\"layers\":8,\"d_ff\":640},"
+            <<"\"train_ns\":"<<meta[1]<<",\"targets\":"<<meta[3]<<",\"bag_updates\":"<<meta[4]
+            <<",\"workspace\":"<<b.kind<<",\"rank\":32,\"trained\":"<<count<<",\"passes\":[";
+        for(int i=0;i<4;i++)d<<(i?",":"")<<counters[i];
+        d<<"],\"expert_passes\":["<<counters[4]<<","<<counters[5]<<"],\"padding\":"<<counters[6]<<",\"padding_passes\":"<<counters[7]<<"}\n";d.close();
+    }
+    void load(Network& m,const string& path){
+        auto text=header();
+        auto bytes=read<char>(path+"/model.safetensors");
+        uint64_t n=0;
+        require(bytes.size()==8+text.size()+4*count,"adapter file size");
+        memcpy(&n,bytes.data(),8);
+        require(n==text.size()&&!memcmp(bytes.data()+8,text.data(),n),"adapter type or geometry mismatch");
+        vector<float> w(count);memcpy(w.data(),bytes.data()+8+n,4*count);
+        for(float x:w)require(std::isfinite(x),"invalid workspace tensor");
+        upload(current,w.data(),count,m.s);CUDA1(cudaStreamSynchronize(m.s));
+    }
+    void moments(Network& m,const fs::path& dir,bool saving){
+        const int bytes=2*count*4+8*8;
+        vector<char> raw(bytes);
+        if(saving){
+            CUDA1(cudaMemcpyAsync(raw.data(),first,count*4,cudaMemcpyDeviceToHost,m.s));
+            CUDA1(cudaMemcpyAsync(raw.data()+count*4,second,count*4,cudaMemcpyDeviceToHost,m.s));
+            CUDA1(cudaMemcpyAsync(raw.data()+2*count*4,b.counters,64,cudaMemcpyDeviceToHost,m.s));
+            CUDA1(cudaStreamSynchronize(m.s));
+            std::ofstream f(dir/"optimizer",std::ios::binary);
+            f.exceptions(std::ios::badbit|std::ios::failbit);f.write(raw.data(),bytes);f.close();
+        }else{
+            raw=read<char>((dir/"optimizer").string());
+            require(raw.size()==size_t(bytes),"invalid workspace optimizer");
+            CUDA1(cudaMemcpyAsync(first,raw.data(),count*4,cudaMemcpyHostToDevice,m.s));
+            CUDA1(cudaMemcpyAsync(second,raw.data()+count*4,count*4,cudaMemcpyHostToDevice,m.s));
+            CUDA1(cudaMemcpyAsync(b.counters,raw.data()+2*count*4,64,cudaMemcpyHostToDevice,m.s));
+            CUDA1(cudaStreamSynchronize(m.s));
+        }
+    }
+};
+inline std::unique_ptr<Workspace> adapter;
+inline void initialize(Network& m,const string& root){
+    auto cfg=read<char>(root+"/source/workspace");
+    require(cfg.size()==2 && cfg[0]>='1' && cfg[0]<='6' && cfg[1]=='\n',"missing or invalid adapter identity");
+    adapter=std::make_unique<Workspace>();adapter->init(m,cfg[0]-'0',root);
+}
+inline Counters restore(Network& m,const string& path,bool from_base){
+    if(from_base)require(fs::equivalent(path+"/model.safetensors",adapter->basis),"wrong frozen parent");
+    m.p.load(adapter->basis,m.s);m.p.sync(m.s);
+    if(!from_base)adapter->load(m,path);
+    CUDA1(cudaStreamSynchronize(m.s));
+    return load_counters(path);
+}
+}
+namespace first {
+void working_memory(Network& m){work::adapter->forward(m);}
+}

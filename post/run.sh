@@ -2,7 +2,7 @@
 # Explicit operations only. No stage submits a successor or a public score.
 set -euo pipefail
 cd "$(dirname "$0")"/..
-usage() { echo 'usage: bash post/run.sh base scratch v1 20000000000 | resume ID | replay ID | validate|measure ID 100m|...|final | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
+usage() { echo 'usage: bash post/run.sh base scratch v1 20000000000 | resume ID | replay ID | cap5 ID dev|confirm | validate|measure ID 100m|...|final | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
 [[ -t 0 && -t 1 && $# -ge 2 ]] || usage
 stage=$1 parent=$2 recipe=${3:-}
 token_recipe() { sed 's/^CH_SECONDS=3600$/CH_TARGETS=20000000000/' post/base.env; }
@@ -13,19 +13,34 @@ verify_worker(){
     cmp -s .cache/v1-parity/libchcuda.so lib/v1/libchcuda.so || { echo 'Replay the four V1 checkpoints with make verify-v1 first.' >&2;exit 1; }
 }
 [[ -x .cache/app/tune ]]
+engine="$PWD/lib/v1"
+profile=0
+# Always load a saved adapter through its own captured runtime. The
+# baseline loader rejects adapter-only weights if a marker is missing.
+read_engine(){
+    local src="$PWD/runs/$parent/source"
+    if [[ -f "$src/workspace" ]];then
+        [[ -s $src/foundation.safetensors && ! -L $src/foundation.safetensors && ! -L $src/lib/libchcuda.so ]]
+        read -r kind recorded ancestor name < "$src/stage"
+        [[ $kind == sft && $recorded == "$parent" && $(cat "$src/workspace") == "$(./lab workspace-kind "$name")" ]]
+        engine="$src/lib"
+    fi
+}
 if [[ $stage != base ]];then [[ $parent =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ ]] || usage;fi
 restore_parent() {
     if [[ -s runs/$1/final/model.safetensors.delta && ! -f runs/$1/final/model.safetensors ]];then ./lab restore-post "$1";fi
 }
-if [[ $stage == replay ]];then
-    [[ $# == 2 && -s runs/$parent/final/model.safetensors && ! -L runs/$parent &&
+if [[ $stage == replay || $stage == cap5 ]];then
+    if [[ $stage == replay ]];then [[ $# == 2 ]] || usage;else [[ $# == 3 && ($recipe == dev || $recipe == confirm) ]] || usage;fi
+    [[ -s runs/$parent/final/model.safetensors && ! -L runs/$parent &&
        ! -L runs/$parent/final && ! -L runs/$parent/final/model.safetensors ]]
     verify_worker
-    cmp "runs/$parent/source/lib/libchcuda.so" lib/v1/libchcuda.so
+    read_engine
+    cmp "runs/$parent/source/lib/libchcuda.so" "$engine/libchcuda.so"
     bash post/production.sh check-post
     exec env -i PATH=/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin LC_ALL=C.UTF-8 HOME="$HOME" \
-      LD_LIBRARY_PATH="$PWD/lib/v1:/usr/local/cuda/lib64" CH_RESUME="$PWD/runs/$parent" CH_OUT="$PWD/.cache" \
-      CH_EVAL="$PWD/data/eval.bin" .cache/app/tune replay "$parent"
+      LD_LIBRARY_PATH="$engine:/usr/local/cuda/lib64" CH_RESUME="$PWD/runs/$parent" CH_OUT="$PWD/.cache" \
+      CH_EVAL="$PWD/data/eval.bin" .cache/app/tune "$@"
 fi
 rate=$(./lab rate)
 test -n "$rate"
@@ -37,7 +52,10 @@ if [[ $stage == resume ]];then
     [[ -s "$out/resume/commit" || -s "$out/resume.prev/commit" ]]
     read -r stage parent recipe < "$out/source/stage"
     [[ $stage =~ ^(base|rl|sft)$ ]] || usage
-    cmp "$out/source/lib/libchcuda.so" lib/v1/libchcuda.so
+    if [[ -f "$out/source/workspace" ]];then
+        [[ $(cat "$out/source/workspace") == "$(./lab workspace-kind "$recipe")" ]]
+        engine="$out/source/lib"
+    else cmp "$out/source/lib/libchcuda.so" lib/v1/libchcuda.so;fi
     check_plan "$out/source/recipe.env"
     diff -qr "$out/source/v1" v1
     for f in .cache/post/prompts.tsv .cache/post/audits/*.clean .cache/post/omissions/*/*.bin;do
@@ -57,6 +75,8 @@ fi
 case "$stage/$recipe" in
     validate/*|measure/*) [[ $recipe == final || $recipe =~ ^[1-9][0-9]{1,4}m?$ ]] || usage ;;
     rl/v41-adaptive|rl/v41-fixed|sft/v41-clean-u1503|sft/v41-pairs-u1503|sft/v41-contrast-u1503|sft/v41-retain-u1503|sft/v41-combine-u1503|sft/v41-wide-u1503|sft/v41-ground-u1503|sft/v41-calibrate-u1503|sft/v41-emphasis-u1503) ;;
+    rl/v5-*) [[ $recipe =~ ^v5-(uniform|adaptive|length)(-repeat)?$ ]] || usage ;;
+    sft/v5-*) [[ $recipe =~ ^v5-(acquire|pref|retain|transfer|linear|memory|recur2|recur4|depth|sparse)(-repeat)?$ ]] || usage ;;
     sft/v4-*) [[ $recipe =~ ^v4-(mixed|cover|half|coverhalf|quarter)-u[1-9][0-9]*$ ]] || usage ;;
     base/v1|base/v1-text|sft/broad|sft/concise|sft/practice|sft/balanced|sft/mixed|sft/transfer|sft/joint|sft/rank|rl/loo8|rl/long8|rl/focused8|dev/greedy|bench/frozen|check/parity|check/transfer|check/dev|check/confirm) ;;
     *) usage ;;
@@ -65,12 +85,13 @@ if [[ $stage == base ]]; then [[ $parent == scratch ]] || usage
 else [[ $parent =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ ]] || usage; fi
 if [[ $stage != base ]];then restore_parent "$parent";fi
 if [[ $stage == validate || $stage == measure ]];then
+    read_engine
     dir="$PWD/runs/$parent"
     at=$recipe; tag=${recipe%m}
     if [[ $at == final ]];then at=;tag=0;fi
     [[ -d "$dir" && ! -L "$dir" && -s "$dir/source/v1/model.cuh" && -s "$dir/source/lib/libchcuda.so" ]]
     exec env -i PATH=/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin LC_ALL=C.UTF-8 HOME="$HOME" \
-      LD_LIBRARY_PATH="$PWD/lib/v1:/usr/local/cuda/lib64" CH_RESUME="$dir" CH_OUT="$dir" CH_AT="$at" CH_EVAL="$PWD/data/eval.bin" \
+      LD_LIBRARY_PATH="$engine:/usr/local/cuda/lib64" CH_RESUME="$dir" CH_OUT="$dir" CH_AT="$at" CH_EVAL="$PWD/data/eval.bin" \
       .cache/app/tune "$stage" "$parent" "$tag"
 fi
 env_args=()
@@ -98,6 +119,23 @@ else
     [[ -f "$checkpoint/model.safetensors" && ! -L "$checkpoint" && ! -L "$checkpoint/model.safetensors" ]]
     env_args+=("CH_EVAL=$PWD/data/eval.bin")
     if [[ $stage == rl || $stage == sft ]];then
+        if [[ $recipe == v5-* ]];then
+            if [[ $stage == sft ]];then profile=$(./lab workspace-kind "$recipe");fi
+            if [[ $profile != 0 ]];then
+                [[ $stage == sft && $profile =~ ^[1-6]$ && $parent == 20261228T051416Z-f5b4fc ]]
+                work="$PWD/.cache/workspace-${SM:-120}"
+                cmp "$work/libchcuda.so" "$work/verified"
+                for input in workspace.cuh workspace.patch gradient_test.cu workspace_test.cc;do
+                    cmp "post/worker/$input" "$work/$input"
+                done
+                if [[ $recover == 0 ]];then engine="$work";else cmp "$engine/libchcuda.so" "$work/verified";fi
+            fi
+            for name in skills5 language5;do
+                cmp ".cache/post/$name.pack" ".cache/production/inputs/$name.pack"
+                if [[ $recover == 1 ]];then cmp ".cache/post/$name.pack" "$out/source/$name.pack";fi
+            done
+            for component in capability environment points;do cmp "post/$component.blood" ".cache/v5/protected/$component.blood";done
+        fi
         if [[ $recipe == v41-* && $recipe != v41-clean-* ]];then
             cmp .cache/post/requests.pack .cache/production/inputs/requests.pack
             if [[ $recover == 1 ]];then cmp .cache/post/requests.pack "$out/source/requests.pack";fi
@@ -108,13 +146,19 @@ else
         diff -qr "$base/source/v1" v1
         env_args+=("CH_RESUME=$checkpoint" CH_OBSERVATIONS=5)
         if [[ $stage == rl ]];then env_args+=("CH_POLICY_REF=$checkpoint");fi
-        if [[ $recipe == mixed || $recipe == joint || $recipe == v4-* || ( $recipe == v41-* && $stage == sft ) ]];then ./lab verify;fi
-        if [[ $recipe == v4-cover* || $recipe == v41-wide-* || $recipe == v41-ground-* ]];then ./lab verify-stock;fi
+        if [[ $recipe == mixed || $recipe == joint || $recipe == v4-* || $recipe == v5-* || ( $recipe == v41-* && $stage == sft ) ]];then ./lab verify;fi
+        if [[ $recipe == v4-cover* || $recipe == v41-wide-* || $recipe == v41-ground-* || $recipe == v5-* ]];then ./lab verify-stock;fi
         # Account for the rolling pair and a third generation in staging.
         # The final weights link to the last generation after validation.
         free=$(df -PB1 . |awk 'END{print $4}')
-        (( free >= (recover ? 2900000000 : 7900000000) )) || { echo 'Insufficient space for durable post-training recovery' >&2;exit 1; }
+        need=$((recover ? 2900000000 : 7900000000))
+        # Residual arms store only the small trainable tensors and moments.
+        # Three generations, captured code and data fit under 200 MB. Keep
+        # an additional two GB available. Full-model budgets are unchanged.
+        if [[ $profile != 0 ]];then need=2200000000;fi
+        (( free >= need )) || { echo 'Insufficient space for durable post-training recovery' >&2;exit 1; }
     else
+        read_engine
         env_args+=("CH_RESUME=$base")
     fi
 fi
@@ -127,9 +171,16 @@ else
     mkdir -p "$out/source/lib"
     cp -R post control prep v1 main.blood package.blood Makefile "$out/source/"
     cp -R native "$out/source/"
-    cp lib/v1/libchcuda.so "$out/source/lib/"
+    cp -p "$engine/libchcuda.so" "$out/source/lib/"
+    if [[ $profile != 0 ]];then
+        printf '%s\n' "$profile" >"$out/source/workspace"
+        ln "$checkpoint/model.safetensors" "$out/source/foundation.safetensors"
+    fi
     cp .cache/app/tune "$out/source/"
     if [[ $recipe == v41-* && $recipe != v41-clean-* ]];then cp .cache/post/requests.pack "$out/source/";fi
+    if [[ $recipe == v5-* ]];then
+        for name in skills5 language5;do cp -p ".cache/post/$name.pack" "$out/source/$name.pack";done
+    fi
     printf '%s %s %s\n' "$stage" "$parent" "$recipe" >"$out/source/stage"
     if [[ $stage == base ]];then
         if [[ $recipe == v1-text ]];then

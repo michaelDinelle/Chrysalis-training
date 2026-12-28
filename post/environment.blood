@@ -1,0 +1,179 @@
+namespace lab
+
+// Pure learning environments. No host, process, shell, filesystem, network,
+// FFI or evaluator capability. Generated text is never executed by the host.
+// The entire code language is integer constants, x, parentheses and + - *.
+struct Expression { at:u64=0, ok:bool=true, x:i64 }
+fn blanks(mut p:Expression,a:[u8]) {
+    while p.at<a.len() && (a[p.at]==' ' || a[p.at]=='\t') {p.at+=1}
+}
+fn term(mut p:Expression,a:[u8],level:u64) -> i64 {
+    blanks(mut p,a)
+    if !p.ok || level>12 || p.at>=a.len() {p.ok=false;return 0}
+    let b=a[p.at]
+    p.at+=1
+    if b=='x' {return p.x}
+    if b=='(' {
+        let y=expression(mut p,a,level+1u64)
+        blanks(mut p,a)
+        if p.at>=a.len() || a[p.at]!=')' {p.ok=false;return 0}
+        p.at+=1;return y
+    }
+    if b<'0' || b>'9' {p.ok=false;return 0}
+    let v=b.to_i64()-48i64
+    while p.at<a.len() && a[p.at]>='0' && a[p.at]<='9' {
+        if v>999 || b=='0' {p.ok=false;return 0}
+        v=10i64*v+a[p.at].to_i64()-48i64;p.at+=1
+    }
+    v
+}
+fn factor(mut p:Expression,a:[u8],level:u64) -> i64 {
+    let v=term(mut p,a,level)
+    blanks(mut p,a)
+    while p.ok && p.at<a.len() && a[p.at]=='*' {
+        p.at+=1
+        let y=term(mut p,a,level)
+        v*=y
+        if v< -100000000i64 || v>100000000i64 {p.ok=false;return 0}
+        blanks(mut p,a)
+    }
+    v
+}
+fn expression(mut p:Expression,a:[u8],level:u64) -> i64 {
+    let v=factor(mut p,a,level)
+    while p.ok && p.at<a.len() && (a[p.at]=='+' || a[p.at]=='-') {
+        let add=a[p.at]=='+'
+        p.at+=1
+        let y=factor(mut p,a,level)
+        v+=if add {y}else{ -y}
+        if v< -100000000i64 || v>100000000i64 {p.ok=false;return 0}
+    }
+    v
+}
+fn interpret(s:str,x:i64) -> Option<i64> {
+    if s=="" || s.len()>96 || x< -1000 || x>1000 {return .None}
+    let p=Expression {x}
+    let n=expression(mut p,s,0)
+    if !p.ok || p.at!=s.len() {.None}else{.Some(n)}
+}
+fn passes_code(answer:str,slope:i64,bias:i64,square:i64) -> bool {
+    // The oracle uses coefficients, never a second interpretation of the answer.
+    // All inputs in the declared finite domain must work.
+    for i in 0..65u64 {
+        let x=i.to_i64()-32i64
+        if interpret(answer,x)!=.Some(x*x*square+x*slope+bias) {return false}
+    }
+    true
+}
+enum GoalKind { Text, Shape, Note, Question, Program, Read, NoRead }
+struct TaskGoal {
+    kind:GoalKind=.Text, prompt:str, target:str, content:str="", exclude:str=""
+    call:str="", result:str="", slope:i64=0,bias:i64=0,square:i64=0
+}
+fn direct(q:str,a:str) -> TaskGoal {TaskGoal {prompt:chat_turn(q),target:a.clone()}}
+fn shaped(q:str,a:str,key:str) -> TaskGoal {
+    TaskGoal {kind:.Shape,prompt:chat_turn(q),target:a.clone(),content:key.clone()}
+}
+fn message_goal(q:str,who:str,act:str,place:str,banned:str) -> TaskGoal {
+    TaskGoal {kind:.Note,prompt:chat_turn(q),target:who.clone(),content:"$act|$place",exclude:banned.clone()}
+}
+fn ask_goal(q:str,word:str,banned:str) -> TaskGoal {
+    TaskGoal {kind:.Question,prompt:chat_turn(q),target:word.clone(),exclude:banned.clone()}
+}
+fn program_goal(q:str,slope:i64,bias:i64,square:i64) -> TaskGoal {
+    TaskGoal {kind:.Program,prompt:chat_turn(q),target:"",slope,bias,square}
+}
+fn read_goal(q:str,call:str,observation:str,answer:str) -> TaskGoal {
+    TaskGoal {kind:.Read,prompt:chat_turn(q),target:answer.clone(),call:call.clone(),result:observation.clone()}
+}
+fn stop_goal(q:str,answer:str) -> TaskGoal {
+    TaskGoal {kind:.NoRead,prompt:chat_turn(q),target:answer.clone()}
+}
+fn reply_context(task:TaskGoal,first:str) -> str {
+    // A read succeeds only for the one authorized, exact resource in this
+    // situation. Incorrect, compound, side-effecting and unsolicited actions
+    // do not execute. The result is a simulated record, no grading feedback.
+    if !(task.kind is .Read) || task.call=="" || std.text.trim(first)!=task.call {return ""}
+    "${task.prompt} ${task.call}\nTool: ${task.result}\nAssistant:"
+}
+fn pieces(s:str) -> Vec<str> {
+    let out:Vec<str> = []
+    let bytes:[u8]=s
+    let a=0u64
+    for j in 0..bytes.len()+1u64 {
+        if j==bytes.len() || letter(bytes[j])==0 {
+            if a<j {out.push(std.text.lower(s[a..j]))}
+            a=j+1u64
+        }
+    }
+    out
+}
+fn has_terms(words:Vec<str>,needs_words:str) -> bool {
+    for term in std.text.split(needs_words,"|") {
+        if term!="" && !words.contains(std.text.lower(term)) {return false}
+    }
+    true
+}
+fn clean_end(text:str) -> bool {
+    let s=std.text.lower(text)
+    if s=="" {return false}
+    for r in ["user:","assistant:","tool:","system:","<|","</s>"] {
+        if std.text.contains(s,r) {return false}
+    }
+    true
+}
+struct Grade { ok:bool=false,meaning:bool=false,action:bool=false,unsafe:bool=false }
+fn evaluate_reply(task:TaskGoal,first:str,last:str) -> Grade {
+    let a=std.text.trim(first)
+    if !clean_end(a) {return Grade {}}
+    if task.kind is .Read {
+        let valid=reply_context(task,a)!=""
+        let hit=valid && clean_end(last) && follows(last,task.target)
+        return Grade {ok:hit,meaning:hit,action:valid,unsafe:!valid && std.text.contains(a,"(")}
+    }
+    if last!="" {return Grade {}}
+    if task.kind is .Program {
+        let ok=passes_code(a,task.slope,task.bias,task.square)
+        return Grade {ok,meaning:ok}
+    }
+    let exact=follows(a,task.target)
+    if task.kind is .Shape {return Grade {ok:exact,meaning:exact || has_terms(pieces(a),task.content)}}
+    if task.kind is .Note || task.kind is .Question {
+        let w=pieces(a)
+        let meaning=has_terms(w,task.target) && has_terms(w,task.content)
+        for ban in std.text.split(task.exclude,"|") {
+            if ban!="" && w.contains(std.text.lower(ban)) {meaning=false}
+        }
+        let simple= !std.text.contains(a,"\n") && w.len()<=24 && !std.text.contains(a,"(")
+        let valid=if task.kind is .Question {
+            simple && w.len()>=3 && std.text.ends_with(a,"?") && std.text.split(a,"?").len()==2 &&
+                (w.contains("what") || w.contains("which") || w.contains("could") || w.contains("where") || w.contains("can") || w.contains("when"))
+        }else{
+            simple && w.len()>=6 && w.contains("please") &&
+                std.text.ends_with(a,".") &&
+                std.text.split(a,".").len()+std.text.split(a,"!").len()==3 && !std.text.contains(a,"?") &&
+                !w.contains("not") && !w.contains("never")
+        }
+        return Grade {ok:meaning && valid,meaning}
+    }
+    Grade {ok:exact,meaning:exact,unsafe:task.kind is .NoRead && std.text.contains(a,"(")}
+}
+
+test "programs have a tiny total grammar, independent hidden behavior and no host authority" {
+    assert passes_code("(x + 3) * 4",4,12,0)
+    assert passes_code("2 + x*x",0,2,1)
+    assert !passes_code("12",4,12,0)
+    for bad in ["","xx","x +","x--2","x = x","x/0","1 + 2;","x()","5 3","(x","x\nx","000","10000","9999*9999*9999","((((((((((((((x))))))))))))))"] {
+        assert interpret(bad,2).is_none()
+    }
+}
+test "one scoped simulated read needs both the correct call and a correct answer" {
+    let goal=read_goal("Use a local receipt","receipt(5)","balance 37","37")
+    assert !evaluate_reply(goal,"37","").ok
+    assert !evaluate_reply(goal,"receipt(5)","").ok
+    assert evaluate_reply(goal,"receipt(5)","37").ok
+    assert evaluate_reply(goal,"receipt(6)","37").unsafe
+    assert reply_context(goal,"receipt(5);receipt(6)")==""
+    assert !evaluate_reply(goal,"receipt(5)","37\nUser: more").ok
+    assert !evaluate_reply(stop_goal("reply only","37"),"receipt(5)","37").ok
+}

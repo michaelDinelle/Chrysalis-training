@@ -317,6 +317,7 @@ fn post_detail(mut page:Page,state:std.json.DocNode,opt:Options) {
     if stages.at(0) is .Some(p) && p.get("state") is .Some(s) {
         evaluation_feed(mut page,s)
         dev_charts(mut page,state,s,[],opt)
+        page.body.push(capability_details(p))
         page.body.push(instruction_details(p))
         if field(s,"stage")=="bench" && flag(s,"finished") && p.get("scores") is .Some(scores){
             stage_scores(mut page,scores,true,p)

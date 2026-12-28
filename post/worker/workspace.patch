@@ -1,0 +1,104 @@
+--- a/model.cuh
++++ b/model.cuh
+@@ -2,6 +2,8 @@
+ #include "sparse.cuh"
+ #include "depth.cuh"
+ namespace first {
++struct Network;
++void working_memory(Network& m);
+ struct Layer {
+     Depth res;
+     Gated n1,n2;
+@@ -87,6 +89,7 @@
+         sample("tailpair",pair,n*2*D);
+         raw=slots.get<float>(n*D);hidden=slots.get<B>(n*D);
+         tail_norm<<<n,D,0,s>>>(pair,p["norm.w"].w,raw,hidden);
++        working_memory(*this);
+         sample("h",raw,n*D);
+         CUDA1(cudaPeekAtLastError());
+     }
+--- a/engine.cu
++++ b/engine.cu
+@@ -5,6 +5,7 @@
+ #include "checkpoint.cuh"
+ #include "recovery.h"
+ #include "seed.cu"
++#include "workspace.cuh"
+ #include <chrono>
+ #include <cstdio>
+ namespace first {
+@@ -55,6 +56,7 @@
+         swap(p.entries,pinned->entries);swap(p.ordered,pinned->ordered);
+     }
+     void observe(int action){
++        work::adapter->observe(action,s);
+         if(action==0){
+             if(observation>=2)exchange();
+             observation=0;return;
+@@ -77,6 +79,8 @@
+         require(!out.empty(),"missing output path");
+         size_t capacity;CUDA1(cudaMemGetInfo(&available,&capacity));
+         initialize(mode>=3,mode==3);
++        require(mode==2||mode==3,"workspace only supports post-training");
++        work::initialize(*this,mode==2?source:out);
+         stats=permanent.get<float>(8);
+         string parent_path=getenv1("CH_POLICY_REF");
+         if(mode==3&&!parent_path.empty()){
+@@ -98,8 +102,8 @@
+         string h=getenv1("CH_AT");
+         if(mode==5||resume_post)restored=recovery::choose(source,mode==5);
+         string path=source+(restored>=0?(restored?"/resume.prev":"/resume"):mode==3?"":h.empty()?"/final":"/at-"+h);
+-        auto state=load_weights(*this,path);
+-        if(resume_post){moments<false>(*this,average,path);step=state[0];}
++        auto state=work::restore(*this,path,mode==3&&!resume_post);
++        if(resume_post){work::adapter->moments(*this,path,false);step=state[0];}
+         if(mode==5){
+             moments<false>(*this,average,path);
+             require(v3_data_load(&feed.d,(path+"/sampler").c_str())==0,"sampler state");
+@@ -131,8 +135,8 @@
+         if(recovery_save){
+             auto host=root/"recovery.next";
+             require(!fs::is_symlink(host)&&fs::is_regular_file(host),"missing controller checkpoint");
+-            write_weights(*this,stage,counts);
+-            moments<true>(*this,average,stage);
++            work::adapter->save(*this,stage,counts);
++            work::adapter->moments(*this,stage,true);
+             if(mode>=4)require(!v3_data_save(&feed.d,(stage/"sampler").c_str()),"sampler write failed");
+             fs::copy_file(host,stage/"host");
+             recovery::seal(stage,counts[0],mode>=4);
+@@ -143,7 +147,7 @@
+                 fs::create_hard_link(committed/"model.safetensors",stage/"model.safetensors");
+                 fs::create_hard_link(committed/"meta.json",stage/"meta.json");
+             }else{
+-                write_weights(*this,stage,counts);
++                work::adapter->save(*this,stage,counts);
+                 recovery::Handle(stage/"model.safetensors").sync();
+                 recovery::Handle(stage/"meta.json").sync();
+             }
+@@ -189,6 +193,7 @@
+         }
+         require(scale>0,"no learning signal");
+         for(int j=0;j<nt;j++)credit[j]=float(w[j]*n/scale);
++        work::adapter->b.real=nt;
+         upload(y,label.data(),n,s);
+         clear(stats,8,s);
+         forward();
+@@ -197,9 +202,8 @@
+         auto* weight=tmp.get<float>(n);upload(weight,credit.data(),n,s);
+         Task task{};task.metrics=stats;task.credit=weight;
+         auto* dh=cost(*this,task);
+-        backward(dh);
++        work::adapter->backward(*this,dh,tick,lr,stats);
+         tmp.at=0;
+-        optimize(*this,Rates{tick,1,0,lr,.5f,true},stats);
+         auto v=download(stats,2,s);
+         require(std::isfinite(v[0])&&std::isfinite(v[1]),"nonfinite post-training update");
+         result[0]=v[0];result[1]=v[1];step=tick;
+@@ -319,6 +323,6 @@
+         fs::rename(output.string()+".pending",output);
+     });
+ }
+-int ch_close(){active.reset();return 0;}
++int ch_close(){active.reset();work::adapter.reset();return 0;}
+ }
+ }

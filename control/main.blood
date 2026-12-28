@@ -82,7 +82,20 @@ fn dispatch(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.s
     if (a=="seal-stock" || a=="verify-stock") && n==1 {verify_stock(home,a=="seal-stock")?;return}
     if a=="peer-questions" && n==1 {peer_questions(home)?;return}
     if (a=="stock" || a=="audit-stock") && n==1 {stock_release(home,a=="audit-stock")?;return}
+    if a=="workspace-kind" && n==2 {log_line("${workspace_kind(args[1])}")?;return}
+    if a=="v5-policy" && n==2 {report_policy(home,args[1])?;return}
+    if a=="v5-report" && n==1 {report5(ledger(home)?)?;return}
+    if a=="candidate" && n==3 && (args[2]=="v5" || args[2]=="v5-confirmed" || args[2]=="v5-sft") {
+        check(args[1]==I_BASE,"Expected the 20B comparison cohort")?
+        let b=ledger(home)?
+        let best=if args[2]=="v5-confirmed" {confirmed5(b)?}else{pick5(b,args[2]=="v5-sft")?}
+        check_post_files(home,b.post[best])?
+        log_line(b.post[best].state.id)?;return
+    }
     if a=="paired-report" && n==2 {compare_instructions(home,args[1])?;return}
+    if a=="screen-transfer" && n==1 {screen_transfer(home)?;return}
+    if a=="prepare-v5" && n==1 {prepare5(home)?;prepare_human5(home)?;return}
+    if a=="prepare-dialogue" && n==1 {prepare_human5(home)?;return}
     if a=="prepare-requests" && n==1 {build_practice(home)?;return}
     if a=="prepare-post" && n==1 {
         check(live_id(home)=="" && live_post(home)=="","Cannot replace inputs during a run")?

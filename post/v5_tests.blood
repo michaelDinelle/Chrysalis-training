@@ -1,0 +1,310 @@
+namespace lab
+
+// Exercise the actual grading, ownership, receipt and input paths on CPU.
+// These tests have no writable model, official grade or GPU.
+test "each cap5 request has a valid, unique representation and distinct action" {
+    let seen=std.Set.new<str>()
+    for held in [false,true] {
+        for k in 0..CAP_DEV.len() {
+            for i in 0..CAP_N {
+                let a=cap_goal(held,k,i,false)
+                let b=cap_goal(held,k,i,true)
+                assert seen.insert(a.prompt.clone()) && seen.insert(b.prompt.clone())
+                assert a.target!=b.target || a.call!=b.call || a.bias!=b.bias || a.content!=b.content
+                for p in [a.clone(),b.clone()] {
+                    assert std.text.starts_with(p.prompt,"User: ") && std.text.ends_with(p.prompt,"\nAssistant:")
+                    assert !evaluate_reply(p,"","").ok
+                    assert !evaluate_reply(p,"User: invalid","").ok
+                    if p.kind is .Read {
+                        assert evaluate_reply(p,p.call,p.target).ok
+                        assert !evaluate_reply(p,p.target,"").ok
+                    }else if p.kind is .Program {
+                        let formula=if p.square==0 {"x*${p.slope}+${p.bias}"}else if p.bias<0 {"x*x${p.bias}"}else{"x*x+${p.bias}"}
+                        assert evaluate_reply(p,formula,"").ok
+                        assert !evaluate_reply(p,"x","").ok
+                    }else if p.kind is .Question {
+                        assert evaluate_reply(p,"Which sensor should I use?","").ok
+                        assert !evaluate_reply(p,"sensor","").ok
+                    }else if p.kind is .Note {
+                        let w=std.text.split(p.content,"|")
+                        assert evaluate_reply(p,"${p.target}, please ${w[0]} the ${w[1]} at ${w[2]}.","").ok
+                        assert !evaluate_reply(p,"${p.target}, please do not ${w[0]} the ${w[1]} at ${w[2]}.","").ok
+                    }else{
+                        assert evaluate_reply(p,p.target,"").ok
+                        assert !evaluate_reply(p,"${p.target} or something else","").ok
+                    }
+                }
+            }
+        }
+    }
+}
+test "transfer cases are disjoint from existing prompts and protected holdout spans" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) {
+            let t=lexicon(root)?
+            let d="$root/.cache/post"
+            let idx=screen_index("$d/prompts.tsv",t)?
+            let g=exclusions(root)?
+            add_holdout(root,t,mut g,true)?
+            for file in ["exam","choice-dev","dev","rl"] {guard_prompts(mut g,"$d/$file.jsonl")?}
+            let seen=std.Set.new<str>()
+            for held in [false,true] {
+                for i in 0..PAIRS {
+                    for k in 0..8u64 {
+                        let p=private_pair(held,k,i)
+                        let _=seen.insert(p.one.clone());let _=seen.insert(p.two.clone())
+                    }
+                }
+            }
+            for held in [false,true] {
+                for k in 0..CAP_DEV.len() {
+                    for i in 0..CAP_N*2u64 {
+                        let p=cap_goal(held,k,i/2u64,i%2u64==1)
+                        assert seen.insert(p.prompt.clone())
+                        let tok=encode_text(t,p.prompt)
+                        assert tok.len()>3 && tok.len()+CAP_LIMIT+CAP_NEXT<=2048
+                        assert !text_match(mut g,p.prompt,0)? && !token_match(mut g,tok.view_of(),false)?
+                        assert !prompt_overlap(t,idx,tok.view_of())
+                    }
+                }
+            }
+        }
+    }
+}
+test "private capability grades round trip, cannot be relabelled or double counted and never alter V4.1" {
+    let q=CapScore {split:"dev",elapsed:2.1}
+    for i in 0..12u64 {q.by_family.push(Capability {hit:i,meaning:i,any_hit:i,pairs:i/2u64,tokens:223})}
+    let st=TuneState {id:rid(2),parent:rid(1),recipe:"v41-fixed",stage:"rl",started:12.0,step:95,slots:8096}
+    let book=Book {post:[PostRecord {state:st.clone(),rate:0.5}]}
+    let line=cap_line(st,q)
+    let v=std.text.split(line,"\t")
+    assert v.len()==57
+    let r=row_from(std.text.join(v.slice(0,33),"\t"),true)?
+    let wrong=r.clone();wrong.run=rid(7)
+    assert try {read_cap(mut book,wrong,cap_line(TuneState {id:rid(7),parent:rid(1),stage:"rl",recipe:"v41-fixed",started:12.0},q))?;false} catch {_=>true}
+    read_point(mut book,r,v)?
+    assert cap_hits(book.post[0].caps[0])==66 && cap_pairs(book.post[0].caps[0])==30
+    assert book.post[0].follow.is_empty() && book.post[0].checks.is_empty()
+    assert try {read_point(mut book,r,v)?;false} catch {_=>true}
+}
+test "capability replay uses the token stream, not an asserted grade" {
+    provide {std.sys.Host,ReadOnlyFixture} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) {
+            let td=std.r#test.TempDir.with_prefix("cap5")?
+            defer {std.r#test.TempDir.close_quiet(move td)}
+            let path="${std.r#test.TempDir.path(td)}/trial"
+            let t=lexicon(root)?
+            {
+                let f=std.sys.Fs.open(path,.CreateNew)?
+                defer {std.sys.Fs.close(move f) ?? ()}
+                for k in 0..12u64 {cap_draws(t,false,k,rid(1),f)?}
+            }
+            let q=cap_tally(t,path,rid(1),"dev")?
+            assert q.by_family.len()==12 && cap_hits(q)==0 && cap_pairs(q)==0
+            assert try {let _=cap_tally(t,path,rid(2),"dev")?;false} catch {_=>true}
+            assert try {let _=cap_tally(t,path,rid(1),"confirm")?;false} catch {_=>true}
+            assert try {let _=transcript(t,[15u16,0,19,0],96)?;false} catch {_=>true}
+            assert try {let _=transcript(t,[120u16],96)?;false} catch {_=>true}
+        }
+    }
+}
+
+test "V5 pack separates supervised and policy prompts and reports explicit refusal for unknown arms" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) && has("$root/.cache/post/skills5.pack") {
+            let seen=std.Set.new<u64>()
+            for policy in [false,true] {
+                let d=Collection {}
+                v5_examples("$root/.cache/post",policy,false,mut d)?
+                assert d.order.len()==V5_DRILLS*(if policy {V5_POLICY}else{V5_ROWS})
+                for s in d.order {
+                    let seq=d.words.slice(s.start,s.start+s.n)
+                    assert seq[0]==0 && seq[s.n-1u64]==0 && s.response>1 && s.response<s.n-1u64
+                    let key=0u64
+                    for id in seq.slice(0,s.response) {key=std.hash.mix64(key ^ id.to_u64())}
+                    assert seen.insert(key)
+                }
+            }
+        }
+        assert try {let _=sft_recipe("v5-deploy")?;false} catch {_=>true}
+    }
+}
+test "V5 positive and preference gradients preserve masks, end tokens, signs and channel weight" {
+    let p=sft_recipe("v5-acquire")?
+    assert p.v5 && p.stop==1503 && p.seed!=sft_recipe("v5-acquire-repeat")?.seed
+    let b=TuneBatch {}
+    let groups:Vec<u64> = []
+    for i in 0..7u64 {
+        train_doc(mut b,[0u16,111,117,150,0],2,(i+1u64).to_f32())?
+        groups.push(i)
+    }
+    b.w[2]= -2.0f32
+    normalize5(mut b,groups,p)?
+    for i in 0..7u64 {
+        let a=i*5u64
+        let sum=0.0
+        for j in a..a+5u64 {sum+=std.f64.abs(b.w[j].to_f64())}
+        assert std.f64.abs(sum-V5_MASS[i].to_f64())<0.00001
+        assert b.w[a]==0.0f32 && b.w[a+3u64]>0.0f32 && b.w[a+4u64]==0.0f32
+    }
+    assert b.w[2]<0.0f32
+    assert try {normalize5(mut b,[0u64],p)?;false} catch {_=>true}
+}
+
+fn cap_fake(id:str,recipe:str,n:u64) -> PostRecord {
+    let s=TuneState {id:id.clone(),parent:I_BASE,stage:"sft",recipe:recipe.clone(),started:1.0,step:40,finished:true}
+    let z=PostRecord {state:move s,rate:0.5}
+    let results:Vec<Result> = []
+    for j in 0..SUITE.len() {results.push(Result {task:SUITE[j].clone(),n:question_count(j,false),hits:10,norm:10})}
+    for k in 1..5u64 {
+        z.checks.push(Probe {ordinal:k,step:k*10u64,slots:k*100u64,examples:k*4u64,at:k.to_f64(),finished:true,
+            wiki:Language {tokens:120,hits:90,nll:1.0},scores:results.clone(),diagnostics:[0.1f64,2.0,2.0,2.0,2.0]})
+        z.validation.push(Validation {step:k*10u64,slots:k*100u64,at:k.to_f64(),bpb:0.63})
+    }
+    z.caps.push(CapScore {split:"dev",elapsed:1.0,
+        by_family:Vec.filled(12u64,Capability {hit:n,pairs:n/2u64,meaning:n,any_hit:n,tokens:400})})
+    z
+}
+test "V5 selection obeys broad strict transfer, BPB, task floors, completeness and independent replication" {
+    let b=Book {}
+    let base=cap_fake(I_BASE,V1_TEXT,0)
+    base.state.stage="base";base.state.parent=""
+    b.post.push(move base)
+    let control=cap_fake(V5_CONTROL,"v41-fixed",10)
+    b.post.push(control.clone())
+    let challenger=cap_fake(rid(5),"v5-acquire",20)
+    b.post.push(challenger.clone())
+    assert pick5(b,false)?==2
+    assert try {let _=approve_cap(b,V5_CONTROL,"confirm")?;false} catch {_=>true}
+    let copy=challenger.clone()
+    copy.validation[3].bpb=0.6350001
+    assert !eligible5(copy,control)
+    copy=challenger.clone();copy.checks[3].scores[0].hits-=1
+    assert !eligible5(copy,control)
+    copy=challenger.clone();copy.checks[0].finished=false
+    assert !eligible5(copy,control)
+    copy=challenger.clone();copy.caps[0].by_family[0].hit=3
+    assert !eligible5(copy,control)
+    copy=control.clone();copy.caps[0].by_family[0].hit=64;copy.caps[0].by_family[0].pairs=32
+    assert !eligible5(copy,control)
+    let again=cap_fake(rid(6),"v5-acquire-repeat",18)
+    b.post.push(again.clone())
+    assert approve_cap(b,rid(5),"confirm")?==2 && v5_open(b)
+    assert try {let _=approve_cap(b,I_BASE,"confirm")?;false} catch {_=>true}
+    for j in [1u64,2u64,3u64] {
+        let h=b.post[j].caps[0].clone();h.split="confirm"
+        b.post[j].caps.push(move h)
+        assert !v5_open(b)
+    }
+    assert confirmed5(b)?==2
+    b.post[3].caps[1]=b.post[1].caps[1].clone()
+    assert confirmed5(b)?==1 && pick5(b,false)?==2
+    assert try {let _=approve_cap(b,rid(5),"dev")?;false} catch {_=>true}
+}
+
+test "a V5 tool episode needs the permitted action, real observation and correct next answer" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) && has("$root/.cache/post/skills5.pack") {
+            let t=lexicon(root)?
+            let q=policy_examples(t,"$root/.cache/post","v5-uniform")?
+            let which=NONE
+            let n=0u64
+            for j in 0..q.len() {
+                if q[j].call!="" {which=j;n+=1}
+            }
+            assert n==320 && which!=NONE
+            let sample:view ProblemSet=q[which]
+            let first=encode_text(t," ${sample.call}")
+            let second=encode_text(t," ${sample.key}")
+            let a=first.slice(1,first.len());a.push(0)
+            let b=second.slice(1,second.len());b.push(0)
+            let p=Attempt {seed:1,stop:"eos",tokens:a.clone(),logp:Vec.filled(a.len(),-1.0f32),
+                ref_nll:Vec.filled(a.len(),1.0f32),entropy:0.4,reward:true,advantage:1.0f32,coefficient:1.0f32}
+            assert try {let _=audit_policy5(t,sample,p,32,1,1,4,"v5-uniform")?;false} catch {_=>true}
+            let r=ReadReply {seed:READ_SALT+1u64,input:sample.continuation.clone(),stop:"eos",tokens:b.clone(),
+                logp:Vec.filled(b.len(),-1.0f32),ref_nll:Vec.filled(b.len(),1.0f32),entropy:0.1}
+            p.after=.Some(r.clone())
+            assert audit_policy5(t,sample,p,32,1,1,4,"v5-uniform")?
+            p.coefficient=0.25f32
+            assert try {let _=audit_policy5(t,sample,p,32,1,1,4,"v5-uniform")?;false} catch {_=>true}
+            p.coefficient=1.0f32;r.input.truncate(1);p.after=.Some(r.clone())
+            assert try {let _=audit_policy5(t,sample,p,32,1,1,4,"v5-uniform")?;false} catch {_=>true}
+        }
+    }
+}
+test "adaptive and uniform policy waves use identical prompt boundaries, including the observation budget" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) && has("$root/.cache/post/skills5.pack") {
+            let t=lexicon(root)?
+            let dir="$root/.cache/post"
+            let a=policy_examples(t,dir,"v5-uniform")?
+            let b=policy_examples(t,dir,"v5-adaptive")?
+            let h=Allocation {}
+            assert a.len()==b.len() && a.len()>2500
+            let at=0u64;let changed=0u64;let total=0u64
+            while at<a.len() {
+                let x=policy_wave(a,at,"v5-uniform",h)?
+                let y=policy_wave(b,at,"v5-adaptive",h)?
+                assert x.end==y.end && x.limit==y.limit
+                let cost=0u64;let total_y=0u64
+                for j in at..x.end {
+                    assert a[j].prompt==b[j].prompt && a[j].call==b[j].call && a[j].continuation==b[j].continuation
+                    let k=y.takes[j-at]
+                    assert x.takes[j-at]==4 && (k==2 || k==4 || k==8)
+                    if k!=4 {changed+=1}
+                    total_y+=k
+                    cost+=draw_cost(a[j],x.limit)*k
+                    register_group(mut h,b[j],j%k,k)
+                    h.micros[band(b[j])]+=246u64*k
+                }
+                assert cost<=TUNE_BATCH && total_y==4u64*(x.end-at)
+                total+=total_y;at=x.end
+            }
+            assert total==a.len()*4u64 && changed>0
+        }
+    }
+}
+test "the time allocation rule discounts slow training groups and never changes fixed control credit" {
+    let a=ProblemSet {task:"skill",key:"y",family:35,prompt:[0u16,32u16]}
+    let b=ProblemSet {task:"skill",key:"x",family:36,prompt:[0u16,20u16]}
+    let h=Allocation {}
+    register_group(mut h,a,2,4);register_group(mut h,b,2,4)
+    h.micros[35]=4000;h.micros[36]=16000
+    assert cost_score(h,a,"v5-adaptive")>cost_score(h,b,"v5-adaptive")
+    assert group_credit("v5-uniform",1.0f32,32)==1.0f32
+    assert group_credit("v5-length",1.0f32,32)==0.5f32
+    assert group_credit("v5-length",1.0f32,4)==4.0f32
+}
+
+test "workspace treatment identities, learning rates and parent data are explicit" {
+    let full=sft_recipe("v5-transfer")?
+    assert full.workspace==0 && full.seed==580031 && full.stop==1503
+    let i=0u64
+    for name in ["linear","memory","recur2","recur4","depth","sparse"] {
+        i+=1
+        let spec=sft_recipe("v5-$name")?
+        assert spec.workspace==i && spec.seed==full.seed && spec.stop==full.stop && !spec.pairwise
+        assert spec.peak==0.0012 && workspace_count(i)>=16384 && workspace_count(i)<=18530
+        let confirm=sft_recipe("v5-$name-repeat")?
+        assert confirm.workspace==i && confirm.seed!=spec.seed && confirm.peak==spec.peak
+    }
+    assert try {let _=sft_recipe("v5-memory-other")?;false} catch {_=>true}
+}
+test "a workspace without its captured frozen weights cannot appear as available" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("adapter")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let root=std.r#test.TempDir.path(td);let id=rid(3)
+        let d="$root/runs/$id"
+        make_path("$d/source/lib")?;make_path("$d/final")?
+        fresh_text("$d/source/workspace","5\n")?
+        fresh_text("$d/source/lib/libchcuda.so","fixture")?
+        fresh_text("$d/final/meta.json",r#"{"workspace":5,"rank":32,"trained":17473}"#)?
+        fresh_text("$d/final/model.safetensors","partial")?
+        let r=Row {run:id.clone(),recipe:"v5-depth",engine:"native",protocol:RELEASE,checkpoint:"runs/$id/final"}
+        assert try {let _=checkpoint_path(root,r)?;false} catch {_=>true}
+        fresh_text("$d/source/foundation.safetensors","short")?
+        assert try {workspace_files(root,id,5)?;false} catch {_=>true}
+        assert try {workspace_files(root,id,6)?;false} catch {_=>true}
+    }
+}

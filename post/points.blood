@@ -97,3 +97,33 @@ struct InstructionScore {
 struct TrainingMix {
     names:Vec<str> = [],fixed:u64=0,variable:bool=false,objective:str=""
 }
+
+const CAP_N:u64=32
+const CAP_LIMIT:u64=96
+const CAP_NEXT:u64=64
+const CAP_SAMPLES:u64=2
+const CAP_SEED:u64=5070089
+const CAP_DEV:[str;12]=["freight","headlines","serialization","filter","amendment","courtesy","inventory","ordering","loop","formula","shelf","availability"]
+const CAP_CONFIRM:[str;12]=["arbor","broadcast","markup","exception","itinerary","handover","baking","timetable","branch","fix","inspection","disambiguation"]
+const CAP_DOMAINS:[str;6]=["Grounding","Constraints","Dialogue","Reasoning","Code","Tools"]
+fn cap_family(held:bool,k:u64) -> str {
+    if held {CAP_CONFIRM[k].clone()}else{CAP_DEV[k].clone()}
+}
+
+@derive(std.Json)
+struct Capability {
+    hit:u64=0,pairs:u64=0,meaning:u64=0,any_hit:u64=0,clipped:u64=0,
+    calls:u64=0,invalid:u64=0,repeated:u64=0,tokens:u64=0
+}
+@derive(std.Json)
+struct CapScore {split:str,elapsed:f64=0.0,by_family:Vec<Capability> = []}
+fn cap_hits(q:CapScore) -> u64 {
+    let n=0u64
+    for c in q.by_family {n+=c.hit}
+    n
+}
+fn cap_pairs(q:CapScore) -> u64 {
+    let n=0u64
+    for c in q.by_family {n+=c.pairs}
+    n
+}

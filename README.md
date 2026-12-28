@@ -248,6 +248,29 @@ Run `bash post/run.sh check MODEL_ID dev` once for the control and each complete
 </details>
 
 <details>
+<summary><strong>V5 · Measuring transfer</strong></summary>
+
+V5 is a private post-training experiment. The published release and the pretraining comparisons above keep their original identities. The fixed control is V4.1 `20261228T055319Z-946419`. All experimental models trace back to the same screened 20B base.
+
+[Transfer tasks](post/capability.blood) cover grounding, constraints, dialogue, reasoning, code and simulated tools. Each split has 384 paired situations across 12 families. The primary score counts requests completed on the first greedy attempt out of 768. A pair succeeds only when both requests pass. Coverage with two extra samples is a separate diagnostic. Code scores require the correct behavior for all 65 inputs in a bounded integer expression language. Tool tasks allow one scoped simulated read and test the answer after the observation. These measures do not establish repository-level coding ability or human preference.
+
+The [curriculum](post/curriculum.blood) combines procedurally generated practice, the existing screened QA and training sources, unused continuation data, and reviewed English replies from the [OpenAssistant/oasst1 training split](https://huggingface.co/datasets/OpenAssistant/oasst1/tree/fdf72ae0827c1cda404aff25b6603abec9e3399b) under [Apache 2.0](https://huggingface.co/datasets/OpenAssistant/oasst1/blob/fdf72ae0827c1cda404aff25b6603abec9e3399b/LICENSE). Run `bash post/prepare-v5.sh` to regenerate and compare the practice packs and `./lab screen-transfer` for an exact token overlap check. The latter cannot exclude paraphrases.
+
+| Inspection | Command |
+| --- | --- |
+| Read all measured transfer results and family uncertainty | `./lab v5-report` |
+| Inspect verified reward groups and attributed time | `./lab v5-policy RUN_ID` |
+| Check the private development choice | `./lab candidate BASE_ID v5` |
+| Check the independent decision after confirmation | `./lab candidate BASE_ID v5-confirmed` |
+| Verify retained data, results and evidence | `./lab audit` |
+
+A challenger must improve total first attempts and complete pairs, improve first attempts in at least four areas, stay within the [registered family and retention limits](post/decision.blood), and qualify on a second seed before confirmation opens. The independent families then close the campaign to fitting. [Results](results.tsv) keep each observation attached to its owner. The dashboard reads that table. No inspection command starts training.
+
+The [workspace variants](post/worker/workspace.cuh) train a small residual over a frozen model. They require a verified variant library, the original captured foundation and the adapter tensors together. The same forward pass is used for inference and scoring. The native baseline stays available unchanged.
+
+</details>
+
+<details>
 <summary><strong>Release commands</strong></summary>
 
 Run each step explicitly in an interactive terminal. Pass the emitted run ID to the next operation.

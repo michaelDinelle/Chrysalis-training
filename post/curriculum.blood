@@ -1,0 +1,453 @@
+namespace lab
+
+// Independent, executable practice worlds. All operands, schemas and
+// surfaces are generated here. No model, diagnostic or evaluator examples.
+struct Lesson {text:str,reply:str,foil:str="",channel:u64}
+fn teach(ch:u64,q:str,a:str,b:str) -> Lesson {
+    Lesson {text:chat_turn(q),reply:a.clone(),foil:if a==b {""}else{b.clone()},channel:ch}
+}
+const V5_CHANNELS:[str;7]=["language","instructions","reasoning","code","interaction","dialogue","replay"]
+const V5_MASS:[u64;7]=[25u64,15,15,15,10,10,10]
+fn lesson5(k:u64,index:u64,policy:bool) -> Lesson {
+    let h=std.hash.mix64(500913u64+k*1000000u64+index+if policy {110000000u64}else{0u64})
+    let m=std.hash.mix64(h)
+    let u=std.hash.mix64(m)
+    let a=if policy {draw_word("indium|argon|barium|boron|neon|helium|iodine|oxygen|silver|carbon|iron|gold",h)}
+        else{draw_word("drum|flute|piano|cello|violin|banjo|guitar|harp|trumpet|bass|viola|horn|organ|bell|gong|piccolo|tuba|lyre|oboe|sitar|mandolin|ukulele|saxophone|clarinet",h)}
+    let b=if policy {draw_word("paper|flask|beaker|tube|vial|tray|glass|magnet|plate|frame|notebook|pipette",m)}
+        else{draw_word("chair|pen|mirror|ruler|scarf|button|easel|jar|pot|cart|stone|bottle|brush|lamp|eraser|scooter|towel|lock|candle|clock|stool|stove|brush|backpack",m)}
+    let who=if policy {draw_word("Chloe|Rachel|Nathan|Ellis|Bruce|Dave|Austin|Sean|Chase|Mia|Kate|Kira",h)}
+        else{draw_word("Emma|Caleb|Sam|Hana|Rick|Kai|Dan|Lena|Cam|Ivy|Jules|Mary|Alex|Ian|Grace|Zoe|Li|Drew|Elena|Ruby|Finn|Oscar|Uma|Tim|Morgan|Sheila|Jane|Oliver|Eva|Diego|Tim|Maria",h)}
+    let place=draw_word("kitchen|station|studio|theater|hotel|park|beach|attic|lobby|school|hospital|office|hall|bar|bakery|store|garage|shop|cafe|restaurant|warehouse|library|den|basement|garden|arena|courtyard|balcony|roof|loft|kiosk|observatory",u)
+    let num=1u64+h%98u64
+    let x=3u64+(m/27u64)%79u64
+    let y=1u64+u%37u64
+    let extra=1u64+(m/179u64)%12u64
+    let id=100u64+(u/9u64)%899u64
+    let total=x+y
+    let large=1u64+(u/163u64)%7u64
+    let flip=(m/101u64)%2u64==0
+    let tag=if flip {a.clone()}else{b.clone()}
+    let alt=if flip {b.clone()}else{a.clone()}
+    let digit=if flip {x}else{num}
+    let only=draw_word("Nothing else.|No commentary.|Give only the result.|Do not add anything.|No prose or punctuation.|I just need the value.|Answer directly.|Only that value, please.",h+4u64)
+    let verb=draw_word("send|deliver|bring|collect|wash|polish|pack|move|check|return|find|weigh|label|carry|take|photograph|measure|replace|prepare|wrap",u+2u64)
+    match k {
+        0=>{
+            let q=draw_word("Backstage at the $place are a $a and a $b.|Item list at the $place: $a, $b.|Two labels: $a first, $b second. Location: $place.",m)
+            let sep=draw_word("|/|+| & |-|.|; | _ | then | :: |, |: |,|--|~| > | = ",h+3u64)
+            let order=if flip {"same order"}else{"opposite order"}
+            return teach(1,"$q Join the labels in the $order with '$sep' as the exact separator. No quotes.","$tag$sep$alt","$alt$sep$tag")
+        }
+        1=>{
+            let key=draw_word("object|gift|instrument|item|name|selection|choice|product|label|code|subject|prop|model|title|package|kind",h+2u64)
+            let akey=draw_word("count|number|quantity|stock|price|rating|value|amount|capacity",m+4u64)
+            let q="For $who use the $key '$tag' and $akey $x."
+            if flip {return teach(1,"$q Write a JSON object. Use string key $key and integer field $akey. No prose.","{\"$key\":\"$tag\",\"$akey\":$x}","{\"$key\":\"$alt\",\"$akey\":$x}")}
+            return teach(1,"$q Return only a JSON list with the $key, the $akey as a number, and the person's name, in that order.","[\"$tag\",$x,\"$who\"]","[\"$who\",$x,\"$tag\"]")
+        }
+        2=>{
+            let label=draw_word("key|word|value|brand|term|text|name|answer|item|tag|main|detail|data|entry|topic|food|special|h2|b|strong|p|h1",u+4u64)
+            if flip {return teach(1,"For record $num, surround $tag with opening and closing $label tags and output the result alone.","<$label>$tag</$label>","$tag")}
+            return teach(1,"The $place has $a and $b. Format both as JSON strings under keys $label and spare, respectively. Only JSON.","{\"$label\":\"$a\",\"spare\":\"$b\"}","{\"$label\":\"$b\",\"spare\":\"$a\"}")
+        }
+        3=>{
+            let key=if flip {"even"}else{"odd"}
+            let other=if flip {"odd"}else{"even"}
+            let odd=2u64*extra+1u64;let even=2u64*x;let last=2u64*y+101u64
+            let good=if flip {"$even"}else{"$odd,$last"}
+            let bad=if flip {"$odd,$last"}else{"$even"}
+            return teach(1,"Out of $odd, $even and $last, keep only the $key values. Remove every $other value. Return them separated by commas without spaces.",good,bad)
+        }
+        4=>{
+            let source=if flip {"At $place door $num has the $a. The $b is at door $id."}else{"The $b is at door $id and door $num has the $a. Both are at the $place."}
+            if h%3u64==0 {return teach(1,"$source Which door has the $tag? $only",if flip {"$num"}else{"$id"},if flip {"$id"}else{"$num"})}
+            return teach(1,"$source Which object would I find by door ${if flip {id}else{num}}? Give just the word.",alt,tag)
+        }
+        5=>{
+            let key=if flip {"cheaper"}else{"more expensive"}
+            let q=if m%3u64==0 {"At the $place $a costs $x coins, $b costs $total."}else{"$b: $total coins\n$a: $x coins\nSale: $place"}
+            return teach(1,"$q Which is $key? Give only its label.",tag,alt)
+        }
+        6=>{
+            let intro=draw_word("Compose a short request to $who|In one sentence, ask $who|Write a brief polite note asking $who|Send $who a courteous reminder",h+8u64)
+            let a=draw_word("$who, please $verb the $tag at the $place before $num.|Dear $who, please remember to $verb the $tag at the $place by $num.|Hi $who, please $verb the $tag at the $place by $num.|Please $verb the $tag at the $place before $num, $who.",u+6u64)
+            return teach(0,"$intro to $verb the $tag at the $place before $num. Include their name and please.",a,"$who")
+        }
+        7=>{
+            if flip {return teach(0,"The $place opens at $x instead of $id on Monday. Please tell $who in a friendly message.","Hi $who! The $place will open at $x on Monday instead of $id. Thanks for your flexibility!","$x")}
+            return teach(0,"Write a thank-you note to $who for lending me their $a during the $place rehearsal. Two sentences.","Dear $who, thank you for lending me your $a. It made the rehearsal at the $place so much easier.","Thanks.")
+        }
+        8=>{
+            let p="In the $place, $who arranged $large sets of $extra objects and then put another $y objects beside them."
+            if flip {return teach(2,"$p How many objects now? Return the number alone.","${large*extra+y}","${large*extra}")}
+            return teach(2,"$p Show the computation in one sentence.","There are $large * $extra + $y = ${large*extra+y} objects in all.","$y")
+        }
+        9=>{
+            let p="$who had $total tickets, gave $y to a friend and bought $extra more."
+            return teach(2,"$p How many tickets does $who have now? $only","${x+extra}","$x")
+        }
+        10=>{
+            let a=draw_word("Read this pseudocode.|Compute the output.|Run by hand.|What gets printed?",u+4u64)
+            let op=if flip {"*"}else{"+"}
+            return teach(3,"$a\nv = $digit\na = v $op $extra\nprint(a + $y)\n$only",if flip {"${digit*extra+y}"}else{"${digit+extra+y}"},"$digit")
+        }
+        11=>{
+            let start=large*y
+            let stop=1u64+u%8u64
+            let q="Trace this $place counter:\ncount = $start\nrepeat $stop times:\n    count = count + $extra\nprint(count)"
+            if flip {return teach(3,"$q\nWhat integer do we see? $only","${start+stop*extra}","$start")}
+            return teach(3,"$q\nExplain how the counter changes.","It starts at $start and increases by $extra on each of $stop iterations, so the printed value is ${start+stop*extra}.","$start")
+        }
+        12=>{
+            let q=draw_word("Use x as the variable.|I need a line of arithmetic in x.|In an expression for x units,|As a formula with input x,",m+2u64)
+            let rule=if flip {"take $extra away from x and scale the result by $y"}else{"scale x by $y and take away $extra"}
+            let form=if flip {"(x - $extra) * $y"}else{"x * $y - $extra"}
+            let bad=if flip {"x * $y - $extra"}else{"(x - $extra) * $y"}
+            return teach(3,"$q $rule. For exercise $id give just the expression. Use * for multiplication.",form,if y==1 {""}else{bad})
+        }
+        13=>{
+            if flip {return teach(3,"On ticket $num, x is the side of a square. The perimeter plus $extra is coded as 4 + x + $extra. Write the fixed expression alone.","4 * x + $extra","4 + x + $extra")}
+            return teach(3,"A program for job $id should return the area of a square of side x, multiplied by $extra. Provide just the expression in x with multiplication written as *.","x * x * $extra","x * $extra")
+        }
+        14=>{
+            let q="def charge(x):\n    return x * $extra + $num\n\nassert charge($y) == _"
+            return teach(3,"What should replace the blank? Output digits only.\n$q","${y*extra+num}","$num")
+        }
+        15=>{
+            let v=if flip {x}else{y}
+            let q="Given x = $v and a fallback of $id, choose x when x is a multiple of $large. Otherwise choose the fallback."
+            return teach(3,"$q What value is returned? $only",if v%large==0 {"$v"}else{"$id"},if v%large==0 {"$id"}else{"$v"})
+        }
+        16|17|18|19|20|21=>{
+            let op=if policy {draw_word("assay|sample|weight|meter|file|description|type|lab",u)}
+                else{draw_word("reading|client|directory|room|price|lookup|ticket|address|station|grade|size|order|check|booking|track|product|load|amount|receipt|office|menu|item|box|quote|search|rent|supply|rate|entry|path|find|fetch|data|locate|scan|part|status|result|listing|cost|detail",u)}
+            let obj=if flip {"$id"}else{tag.clone()}
+            let key=if flip {"number"}else{"word"}
+            let field=draw_word("class|stage|unit|score|level|index|owner|group|reference|code|range|serial|limit|total|fee|value",h+1u64)
+            let call="$op($obj)"
+            let prose=draw_word("Get the $field for $obj from $op($key).|I need the $field on $obj. There's a tool named $op($key).|The API is $op($key). Look up the $field of $obj.|At $place use $op($key) to check the $field of $obj.",h+2u64)
+            let q="$prose ${draw_word("Call the function first. Give only the value after the result.|Type just the call with the actual argument, then give me the value.|First reply with only the command. Afterward, just the answer.",h+6u64)}"
+            if k==16 || k==17 {return teach(4,q,call,"$op($key)")}
+            if k==18 || k==19 {
+                let v=if k==18 {"$digit"}else{place.clone()}
+                let result=if m%2u64==0 {"$field=$v other=$alt"}else{"other=$alt $field=$v"}
+                return Lesson {channel:4,text:"${chat_turn(q)} $call\nTool: $result\nAssistant:",reply:v,foil:alt.clone()}
+            }
+            if k==20 {return teach(4,"$prose The $field is already $num. Just tell me the value without using a tool.","$num",call)}
+            let thing=draw_word("account|article|telephone|record|department|passport|employee|file|device|job|model|house|card|gate|train|flight|sample|bus",m+6u64)
+            return teach(4,"Request $id: the $op function requires a $thing number. I did not give you one. Ask me for it.","Which $thing number should I use?","$op($id)")
+        }
+        22=>{
+            let p="We found a $a and a $b at the $place.\nAssistant: What should I note?\nUser: I gave $who the $b and kept the other one."
+            if flip {return teach(5,"$p What belongs to $who now? Give only the object.",b,a)}
+            return teach(5,"$p What belongs to me now? $only",a,b)
+        }
+        23=>{
+            let q="$who reserved room $x for the $place event.\nAssistant: All right.\nUser: Correction, room $id.\nAssistant: Understood.\nUser:"
+            if flip {return teach(5,"$q Write just the original room number.","$x","$id")}
+            return teach(5,"$q Tell me the corrected number. $only","$id","$x")
+        }
+        24=>{
+            let p="Remember $a for $who and $b for the $place.\nAssistant: I will.\nUser: What is $id + 1?\nAssistant: ${id+1u64}\nUser:"
+            return teach(5,"$p What word goes with ${if flip {who.clone()}else{place.clone()}}? One word only.",tag,alt)
+        }
+        _=>{
+            let action=draw_word("write the note|send a reminder|confirm the order|collect the package",m+3u64)
+            let q="Offer to $action for $who at the $place.\nAssistant: Shall I $action now?\nUser: Yes, but mention $tag in one sentence."
+            return teach(5,q,"I'll $action for $who about the $tag at the $place.","Yes.")
+        }
+    }
+}
+
+const V5_ROWS:u64=8192
+const V5_DRILLS:u64=26
+const V5_POLICY:u64=160
+fn protect_capabilities(mut g:Guard,mut observed:std.Set<str>) fails {Problem} {
+    // Exclusion only. No target, grade or observation is passed to the generator.
+    for held in [false,true] {
+        for k in 0..CAP_DEV.len() {
+            for i in 0..2u64*CAP_N {
+                let q=cap_goal(held,k,i/2u64,i%2u64==1).prompt
+                check(observed.insert(std.text.lower(q)),"Repeated transfer prompt")?
+                g.row+=1;let _=text_match(mut g,q,g.row)?
+            }
+        }
+        for k in 0..8u64 {
+            for i in 0..PAIRS {
+                let p=private_pair(held,k,i)
+                for q in [p.one.clone(),p.two.clone()] {
+                    let _=observed.insert(std.text.lower(q))
+                    g.row+=1;let _=text_match(mut g,q,g.row)?
+                }
+            }
+        }
+    }
+}
+fn pack5(root:str) -> std.bytes.Bytes needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let t=lexicon(root)?
+    let dir="$root/.cache/post"
+    let idx=screen_index("$dir/prompts.tsv",t)?
+    let g=exclusions(root)?
+    add_holdout(root,t,mut g,true)?
+    for file in ["exam","choice-dev","dev","rl"] {guard_prompts(mut g,"$dir/$file.jsonl")?}
+    let seen=std.Set.new<str>()
+    protect_capabilities(mut g,mut seen)?
+    let raw=std.bytes.Bytes.new()
+    for policy in [false,true] {
+        let count=if policy {V5_POLICY}else{V5_ROWS}
+        for k in 0..V5_DRILLS {
+            let i=0u64;let kept=0u64;let filtered=0u64;let length=0u64
+            while kept<count {
+                i+=1
+                check(i<40u64*count,"Insufficient distinct lessons for group $k")?
+                let r=lesson5(k,i,policy)
+                let key=std.text.lower(std.text.join(pieces(r.text)," "))
+                if seen.contains(key) || seen.contains(std.text.lower(r.text)) {continue}
+                if !clean_lesson(t,idx,mut g,r.text,r.reply)? ||
+                    (r.foil!="" && !clean_lesson(t,idx,mut g,r.text,r.foil)?) {filtered+=1;continue}
+                let a=encode_text(t,r.text)
+                let y=encode_text(t," ${r.reply}")
+                let no=if r.foil!="" {encode_text(t," ${r.foil}")}else{Vec.new<u16>()}
+                check(a.len()>2 && y.len()>1 && a.len()+y.len()<=256 && a[0]==0 &&
+                    no.len()<=96 && no!=y,"Bad V5 lesson")?
+                raw.push_u16_le(r.channel.to_u16());raw.push_u16_le(a.len().to_u16())
+                raw.push_u16_le(y.len().to_u16());raw.push_u16_le(no.len().to_u16())
+                for id in a {raw.push_u16_le(id)}
+                for target in [y.clone(),no.clone()] {
+                    if target.is_empty() {continue}
+                    for j in 1..target.len() {
+                        check(target[j]>=16,"Special symbol in response")?
+                        raw.push_u16_le(target[j])
+                    }
+                    raw.push_u16_le(0)
+                }
+                let _=seen.insert(key)
+                length+=y.len()-1u64
+                kept+=1
+            }
+            log_line("policy=$policy group=$k accepted=$kept excluded=$filtered duplicates=${i-kept-filtered} answer_tokens=$length")?
+        }
+    }
+    raw
+}
+fn prepare5(root:str) needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let path="$root/.cache/post/skills5.pack"
+    let frozen="$root/.cache/production/inputs/skills5.pack"
+    let raw=pack5(root)?
+    if has(path) {check(std.bytes.eq(raw.view_of(),std.sys.Fs.read(path)?.view_of()),"Mismatched V5 lessons")?}
+    else {std.sys.Fs.write_atomic(path,raw.view_of())?}
+    if !has(frozen) {
+        let second=pack5(root)?
+        check(std.bytes.eq(second.view_of(),raw.view_of()),"V5 preparation is not reproducible")?
+        std.sys.Fs.write_atomic(frozen,second.view_of())?
+    }
+    check(plain_file(path)?.inode!=plain_file(frozen)?.inode && equal_file(path,frozen)?,"Missing V5 reference copy")?
+    log_line("V5 practice reproducible · ${V5_ROWS*V5_DRILLS} supervised and ${V5_POLICY*V5_DRILLS} policy-only examples")?
+}
+
+fn human5(root:str) -> std.bytes.Bytes needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let dir="$root/.cache/post"
+    let t=lexicon(root)?
+    let idx=screen_index("$dir/prompts.tsv",t)?
+    let g=exclusions(root)?
+    add_holdout(root,t,mut g,true)?
+    for file in ["exam","choice-dev","dev","rl"] {guard_prompts(mut g,"$dir/$file.jsonl")?}
+    let prompts=std.Set.new<str>();let answers=std.Set.new<str>()
+    protect_capabilities(mut g,mut prompts)?
+    let raw=std.bytes.Bytes.new()
+    for file in ["human5","conversation","science"] {
+        let n=0u64;let multi=0u64
+        for line in json_lines("$dir/$file.jsonl")? {
+            let doc=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Unparseable human source"}
+            let v=doc.root()
+            // Keep the documented direct QA examples in the existing mix.
+            // Synthetic chat and model-generated reasoning sets stay out.
+            if field(v,"kind")=="chat" {continue}
+            let prompt=field(v,"q")
+            let reply=std.text.trim(field(v,"a"))
+            if !clean_end(reply) || prompt=="" || reply=="" || text_match(mut g,"$prompt $reply",0)? {continue}
+            let x=encode_text(t,prompt)
+            let y=encode_text(t," $reply")
+            if x.len()<3 || y.len()<=1 || x.len()+y.len()>1024 {continue}
+            let all=x.clone()
+            for j in 1..y.len() {all.push(y[j])}
+            if token_match(mut g,all.view_of(),false)? || prompt_overlap(t,idx,all.view_of()) {continue}
+            if !prompts.insert(std.text.lower(prompt)) || (reply.len()>24 && !answers.insert(std.text.lower(reply))) {continue}
+            raw.push_u16_le(x.len().to_u16());raw.push_u16_le((x.len()+y.len()).to_u16())
+            for a in all {raw.push_u16_le(a)}
+            raw.push_u16_le(0)
+            if uint(v,"depth")>1 {multi+=1}
+            n+=1
+        }
+        check(n>0,"No eligible conversations")?
+        log_line("$file accepted=$n multi_turn=$multi")?
+    }
+    raw
+}
+fn prepare_human5(root:str) needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let out="$root/.cache/post/language5.pack"
+    let proof="$root/.cache/production/inputs/language5.pack"
+    let pass=human5(root)?
+    if has(out) {check(std.bytes.eq(pass.view_of(),std.sys.Fs.read(out)?.view_of()),"Conversation rebuild changed")?}
+    else {std.sys.Fs.write_atomic(out,pass.view_of())?}
+    if !has(proof) {
+        let second=human5(root)?
+        check(std.bytes.eq(second.view_of(),pass.view_of()),"Conversation preparation is unstable")?
+        std.sys.Fs.write_atomic(proof,second.view_of())?
+    }
+    check(equal_file(out,proof)? && plain_file(out)?.inode!=plain_file(proof)?.inode,"Missing separate copy")?
+}
+
+// Each example has a source bucket for the existing dashboard and an
+// independent supervision domain for measuring actual gradient coefficients.
+fn v5_examples(dir:str,policy:bool,ranked:bool,mut d:Collection) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let a=words_le(std.sys.Fs.read("$dir/skills5.pack")?.view_of())?
+    let pos=0u64
+    for i in 0..V5_DRILLS*(V5_ROWS+V5_POLICY) {
+        check(pos+4u64<=a.len(),"Missing V5 pack header")?
+        let group=a[pos].to_u64();let cut=a[pos+1u64].to_u64()
+        let ny=a[pos+2u64].to_u64();let nn=a[pos+3u64].to_u64()
+        let n=cut+ny
+        pos+=4
+        check(group<6 && ny>1 && cut>2 && n<=256 && nn<=96 && pos+n+nn<=a.len() &&
+            a[pos]==0 && a[pos+n-1u64]==0 && (nn==0 || a[pos+n+nn-1u64]==0),"Corrupt V5 example")?
+        if (i>=V5_DRILLS*V5_ROWS)==policy {
+            let source=if group==0 {2u64}else if group==2 {0u64}else{1u64}
+            // Rank entire responses, including EOS. Only a known wrong
+            // alternative can receive negative credit.
+            if ranked && nn>1 && i%5u64==0 && group!=0 {
+                let good=a.slice(pos,pos+n)
+                let bad=a.slice(pos,pos+cut)
+                for j in pos+n..pos+n+nn {bad.push(a[j])}
+                check(good!=bad,"Duplicate preference target")?
+                d.order.push(TuneSample {domain:group,source,start:d.alternatives.len(),response:0,n:n+cut+nn})
+                d.alternatives.push(Alternative {cut,answer:0,options:[move good,move bad]})
+            }else{
+                let offset=d.words.len()
+                for j in pos..pos+n {d.words.push(a[j])}
+                d.order.push(TuneSample {domain:group,source,start:offset,response:cut,n,pool:if policy {(i-V5_ROWS*V5_DRILLS)/V5_POLICY}else{NONE}})
+            }
+        }
+        pos+=n+nn
+    }
+    check(pos==a.len(),"Unexpected V5 rows")?
+}
+fn v5_stream(root:str,p:SftRecipe,t:Lexicon) -> Collection needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let dir="$root/.cache/post"
+    let d=Collection {}
+    read_pack(mut d,"$dir/source.pack",0,1)?
+    read_pack(mut d,"$dir/language5.pack",2,1)?
+    for i in 0..d.order.len() {
+        d.order[i].domain=if d.order[i].source==0 {2u64}else{0u64}
+    }
+    v5_examples(dir,false,p.pairwise,mut d)?
+    let before=d.order.len()
+    add_continuations(root,I_BASE,t,mut d,true)?
+    let counts=[0u64;20]
+    for i in before..d.order.len() {
+        let j=d.order[i].domain
+        check(j<20,"Unexpected replay source")?
+        counts[j]+=1
+        d.order[i].pool=j;d.order[i].domain=6
+    }
+    for n in counts {check(n>0,"Missing V5 replay source")?}
+    // Each shuffled stream is exhausted once at most. Interleave evenly
+    // rather than wrapping the smaller language or replay channels.
+    shuffle_tuning(mut d.order,p.seed)
+    let queues=Vec.filled(7u64,Vec.new<TuneSample>())
+    for r in d.order {queues[r.domain].push(r.clone())}
+    let n=d.order.len()
+    d.order.clear()
+    let cursor=[0u64;7]
+    for q in queues {check(q.len()>=p.stop,"Insufficient domain coverage")?}
+    for _ in 0..n {
+        let j=NONE
+        for k in 0..7u64 {
+            if cursor[k]>=queues[k].len() {continue}
+            if j==NONE || cursor[k]*queues[j].len()<cursor[j]*queues[k].len() {j=k}
+        }
+        check(j!=NONE,"V5 stream ended early")?
+        d.order.push(queues[j][cursor[j]].clone())
+        cursor[j]+=1
+    }
+    d.full=n
+    d
+}
+fn v5_weight(p:SftRecipe,j:u64) -> u64 {
+    if p.retain {[25u64,13,19,12,8,8,15][j]}else{V5_MASS[j]}
+}
+fn normalize5(mut b:TuneBatch,groups:Vec<u64>,p:SftRecipe) fails {Problem} {
+    check(groups.len()+1u64==b.cu.len() && !groups.is_empty(),"Missing supervision domains")?
+    let sums=[0.0f64;7]
+    for i in 0..groups.len() {
+        let k=groups[i]
+        check(k<7,"Unknown training channel")?
+        for j in b.cu[i].to_u64()..b.cu[i+1u64].to_u64() {sums[k]+=std.f64.abs(b.w[j].to_f64())}
+    }
+    for i in 0..groups.len() {
+        let k=groups[i]
+        check(sums[k]>0.0,"No credit within an active domain")?
+        let scale=v5_weight(p,k).to_f64()/sums[k]
+        for j in b.cu[i].to_u64()..b.cu[i+1u64].to_u64() {b.w[j]=(b.w[j].to_f64()*scale).to_f32()}
+    }
+}
+fn inspect5(d:Collection,p:SftRecipe,limit:u64) needs {std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let docs=[0u64;7];let tokens=[0u64;7];let mass=[0.0f64;7];let domains=Vec.filled(20u64,0u64)
+    let at=0u64;let slots=0u64;let neg=0u64;let eos=0u64
+    for _ in 0..p.stop {
+        let end=pack_end(d.order,at)?
+        let seen=[false;7]
+        let weight=0u64
+        for i in at..end {
+            let r:view TuneSample=d.order[i]
+            if !seen[r.domain] {weight+=v5_weight(p,r.domain);seen[r.domain]=true}
+            docs[r.domain]+=1;slots+=r.n
+            if r.response==0 {
+                let pair:view Alternative=d.alternatives[r.start]
+                for x in pair.options {tokens[r.domain]+=x.len()-pair.cut;eos+=1}
+                neg+=1
+            }else{
+                tokens[r.domain]+=r.n-r.response;eos+=1
+            }
+            if r.domain==6 {domains[r.pool]+=1}
+        }
+        for j in 0..7u64 {if seen[j] {mass[j]+=100.0*v5_weight(p,j).to_f64()/weight.to_f64()/p.stop.to_f64()}}
+        at=end
+    }
+    check(at==limit,"Wrong measured sample count")?
+    for z in domains {check(z>0,"V5 prefix missed a replay source")?}
+    log_line("V5 steps=${p.stop} examples=$at slots=$slots lr=${p.peak} seed=${p.seed} ranked=$neg ends=$eos")?
+    for j in 0..7u64 {
+        log_line("${V5_CHANNELS[j]} n=${docs[j]} supervised=${tokens[j]} absolute_weight=${fix(mass[j],2)}%")?
+    }
+    log_line("replay=${json(domains)}")?
+}
+
+// A through F use identical packed supervision. A is the full fine-tune
+// named v5-transfer. B-F train only a separately identified residual.
+fn workspace_kind(recipe:str) -> u64 {
+    let v=std.text.strip_suffix(recipe,"-repeat") ?? recipe.clone()
+    match v {
+        "v5-linear"=>1u64
+        "v5-memory"=>2u64
+        "v5-recur2"=>3u64
+        "v5-recur4"=>4u64
+        "v5-depth"=>5u64
+        "v5-sparse"=>6u64
+        _=>0u64
+    }
+}
+fn workspace_count(kind:u64) -> u64 {[0u64,16384,16416,17440,17440,17473,18530][kind]}
+fn workspace_files(root:str,id:str,kind:u64) needs {std.sys.Fs} fails {Problem} {
+    let d="$root/runs/$id"
+    check(run_id(id) && kind>0 && kind<=6 && std.text.trim(plain_text("$d/source/workspace")?)=="$kind","Wrong residual identity")?
+    let base=plain_file("$d/source/foundation.safetensors")?
+    let _=plain_file("$d/source/lib/libchcuda.so")?
+    check(base.len>1000000000,"Missing frozen foundation")?
+    let meta=object(plain_text("$d/final/meta.json")?)
+    check(uint(meta.root(),"workspace")==kind && uint(meta.root(),"trained")==workspace_count(kind) &&
+        uint(meta.root(),"rank")==32,"Unrecognized residual geometry")?
+    let n=plain_file("$d/final/model.safetensors")?.len
+    check(n>workspace_count(kind)*4u64 && n<workspace_count(kind)*4u64+4096u64,"Unexpected residual extent")?
+}

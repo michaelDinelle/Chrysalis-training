@@ -1,0 +1,143 @@
+namespace lab
+
+// Private generalization gates are orthogonal to the BPB ladder, the
+// previous private winners and the public release. Never use best-of-N
+// coverage, development diagnostics or a confirmation result to tune weights.
+fn v5_fit(p:PostRecord) -> bool {
+    std.text.starts_with(p.state.recipe,"v5-") && (p.state.stage=="sft" || p.state.stage=="rl")
+}
+fn repeat5(p:PostRecord) -> bool {std.text.ends_with(p.state.recipe,"-repeat")}
+fn cap_complete(p:PostRecord) -> bool {
+    if !p.state.finished || p.validation.len()!=4 || p.checks.len()!=4 ||
+        p.state.step==0 || p.validation[3].step!=p.state.step || p.checks[3].step!=p.state.step ||
+        p.caps.is_empty() || p.caps[0].split!="dev" || p.caps[0].by_family.len()!=CAP_DEV.len() {return false}
+    for i in 0..4u64 {
+        let q:view Probe=p.checks[i]
+        let v:view Validation=p.validation[i]
+        if !q.finished || q.ordinal!=i+1u64 || q.step!=v.step || q.slots!=v.slots ||
+            q.diagnostics.len()!=5 || v.bpb<=0.0 || !finite(v.bpb) || q.wiki.tokens==0 {return false}
+        if try {validate_scores(q.scores,false)?;false} catch {_=>true} {return false}
+    }
+    true
+}
+fn breadth(q:CapScore,c:CapScore) -> (u64,u64) {
+    let wins=0u64;let worst=0u64
+    if q.split!=c.split || q.by_family.len()!=12 || c.by_family.len()!=12 {return (0u64,64u64)}
+    for k in 0..CAP_DOMAINS.len() {
+        let a=0u64;let b=0u64
+        for j in k*2u64..k*2u64+2u64 {
+            let x=q.by_family[j].hit;let y=c.by_family[j].hit
+            if x<y {worst=maxn(worst,y-x)}
+            a+=x;b+=y
+        }
+        if a>b {wins+=1}
+    }
+    (wins,worst)
+}
+fn general_win(q:CapScore,c:CapScore) -> bool {
+    let (areas,drop)=breadth(q,c)
+    cap_hits(q)>cap_hits(c) && cap_pairs(q)>cap_pairs(c) && areas>=4 && drop<=6
+}
+fn eligible5(p:PostRecord,c:PostRecord) -> bool {
+    cap_complete(p) && cap_complete(c) && p.validation[3].bpb<=0.635 &&
+    dev_total(p.checks[3])>=dev_total(c.checks[3]) && general_win(p.caps[0],c.caps[0])
+}
+fn beats5(x:PostRecord,y:PostRecord) -> bool {
+    let n=cap_hits(x.caps[0]);let m=cap_hits(y.caps[0])
+    if n!=m {return n>m}
+    let a=cap_pairs(x.caps[0]);let b=cap_pairs(y.caps[0])
+    if a!=b {return a>b}
+    x.validation[3].bpb<y.validation[3].bpb
+}
+fn pick5(b:Book,supervised:bool) -> u64 fails {Problem} {
+    let base=tune_index(b,I_BASE)
+    let c=tune_index(b,V5_CONTROL)
+    check(base<b.post.len() && c<b.post.len() && cap_complete(b.post[c]) &&
+        release_origin(b,V5_CONTROL)==base,"Missing V5 control evidence")?
+    let best=c
+    for i in 0..b.post.len() {
+        let p:view PostRecord=b.post[i]
+        if !v5_fit(p) || repeat5(p) || (supervised && p.state.stage!="sft") || release_origin(b,p.state.id)!=base {continue}
+        if eligible5(p,b.post[c]) && beats5(p,b.post[best]) {best=i}
+    }
+    best
+}
+fn locked5(b:Book) -> (u64,u64,u64) fails {Problem} {
+    let c=tune_index(b,V5_CONTROL)
+    let winner=pick5(b,false)?
+    check(winner!=c,"No eligible V5 challenger")?
+    let trial:view TuneState=b.post[winner].state
+    let rep=NONE
+    for i in 0..b.post.len() {
+        let q:view PostRecord=b.post[i]
+        if !v5_fit(q) {continue}
+        check(cap_complete(q),"Unfinished V5 comparison")?
+        if q.state.recipe=="${trial.recipe}-repeat" && q.state.stage==trial.stage && q.state.parent==trial.parent {
+            check(rep==NONE,"Do not choose between repeated seeds")?
+            rep=i
+        }
+    }
+    check(rep!=NONE && eligible5(b.post[rep],b.post[c]),"V5 qualification did not replicate")?
+    (c,winner,rep)
+}
+fn v5_open(b:Book) -> bool {
+    for p in b.post {if p.caps.len()>1 {return false}}
+    true
+}
+// Block an unmeasured treatment, repeat shopping and fitting after the
+// first confirmation. Validate before allocating or restoring a model.
+fn approve_cap(b:Book,id:str,split:str) -> u64 fails {Problem} {
+    let i=tune_index(b,id)
+    if split=="dev" {
+        check(v5_open(b),"V5 confirmation already opened")?
+        return cap_owner(b,id,split)?
+    }
+    check(split=="confirm" && i<b.post.len() && b.post[i].caps.len()==1,"Unknown or repeated V5 confirmation")?
+    let (c,a,z)=locked5(b)?
+    check(i==a || i==c || i==z,"Confirmation is restricted to the locked trio")?
+    i
+}
+fn cap_interval(base:CapScore,arm:CapScore) -> (f64,f64) {
+    let values:Vec<u64> = []
+    for i in 0..10000u64 {
+        let g=768u64
+        for k in 0..12u64 {
+            let j=std.hash.mix64(8812307u64+i*12u64+k)%12u64
+            g+=arm.by_family[j].hit;g-=base.by_family[j].hit
+        }
+        values.push(g)
+    }
+    values.sort()
+    ((values[249].to_f64()-768.0)*100.0/768.0,(values[9749].to_f64()-768.0)*100.0/768.0)
+}
+fn confirmed5(b:Book) -> u64 fails {Problem} {
+    let (c,winner,rep)=locked5(b)?
+    for j in [c,winner,rep] {check(b.post[j].caps.len()==2,"Missing final V5 confirmation")?}
+    let checkset:view CapScore=b.post[c].caps[1]
+    for j in [winner,rep] {
+        let trial:view CapScore=b.post[j].caps[1]
+        let (lo,_)=cap_interval(checkset,trial)
+        if lo<=0.0 || !general_win(trial,checkset) {return c}
+    }
+    winner
+}
+fn report5(b:Book) needs {std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let c=tune_index(b,V5_CONTROL)
+    let best=pick5(b,false)?
+    let denom=dev_total(b.post[c].checks[3])
+    let ref=0.0
+    for v in b.post[c].checks[3].scores {ref+=12.5*primary_correct(v).to_f64()/v.n.to_f64()}
+    for p in b.post {
+        if !cap_complete(p) {continue}
+        for j in 0..p.caps.len() {
+            if j>=b.post[c].caps.len() {continue}
+            let q:view CapScore=p.caps[j]
+            let base:view CapScore=b.post[c].caps[j]
+            let (areas,drop)=breadth(q,base)
+            let (lo,hi)=cap_interval(base,q)
+            let macro_score=dev_total(p.checks[3]).to_f64()*ref/denom.to_f64()
+            log_line("${p.state.id} ${p.state.recipe} ${q.split} strict=${cap_hits(q)}/768 pair=${cap_pairs(q)}/384 areas=$areas/6 worst_drop=$drop bpb=${p.validation[3].bpb} retention=${fix(macro_score,4)}% delta95=[${fix(lo,2)},${fix(hi,2)}]pp")?
+        }
+    }
+    log_line("Private dev leader ${b.post[best].state.id} · confirmation closed to fitting=${!v5_open(b)}")?
+}

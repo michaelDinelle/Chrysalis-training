@@ -1,0 +1,104 @@
+namespace lab
+
+// Match complete held-out user text with and without initial whitespace.
+// Hashes select candidate offsets only. Verify the actual packed tokens.
+struct SpanIndex {
+    bucket:Vec<u64> = Vec.filled(524288u64,0u64)
+    offsets:Vec<u64> = [],refs:Vec<u64> = [],links:Vec<u64> = []
+    prompts:Vec<std.bytes.Bytes> = []
+}
+fn span_key(b:[u8],i:u64) -> u64 {
+    std.hash.mix64(std.bytes.load_u64_le(b,i)^std.hash.mix64(std.bytes.load_u64_le(b,i+8u64))) & 524287u64
+}
+fn remember_span(mut idx:SpanIndex,ids:[u16]) fails {Problem} {
+    check(ids.len()>=11 && ids.len()<=256,"Expected 11 to 256 transfer prompt tokens")?
+    let data=std.bytes.Bytes.new()
+    for v in ids {data.push_u16_le(v)}
+    let base=idx.prompts.len()
+    let mid=(ids.len()-11u64)/2u64
+    for off in mid..mid+4u64 {
+        let key=span_key(data.view_of(),off*2u64)
+        idx.links.push(idx.bucket[key]);idx.refs.push(base)
+        idx.offsets.push(off*2u64);idx.bucket[key]=idx.refs.len()
+    }
+    idx.prompts.push(move data)
+}
+fn contains_span(idx:SpanIndex,b:[u8]) -> bool {
+    let i=0u64
+    while i+16u64<=b.len() {
+        let k=idx.bucket[span_key(b,i)]
+        while k>0 {
+            let j=k-1u64
+            let off=idx.offsets[j]
+            if i>=off {
+                let start=i-off
+                let seq=idx.prompts[idx.refs[j]].view_of()
+                if start+seq.len()<=b.len() && std.bytes.eq(seq,b[start..start+seq.len()]) {return true}
+            }
+            k=idx.links[j]
+        }
+        i+=8
+    }
+    false
+}
+fn screen_spans(idx:SpanIndex,path:str) -> u64 needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let st=plain_file(path)?
+    let f=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close(move f) ?? ()}
+    let chunk=8388608u64
+    let block=std.bytes.Bytes.with_capacity(chunk+512u64)
+    let at=0u64
+    while at<st.len {
+        exactly(f,at,minn(st.len-at,chunk+512u64),mut block)?
+        check(!contains_span(idx,block.view_of()),"Exact held-out question in $path at block $at")?
+        at+=chunk
+    }
+    let after=plain_file(path)?
+    check(st.inode==after.inode && st.modified.ns==after.modified.ns && st.len==after.len,"Inputs changed during verification")?
+    st.len
+}
+fn screen_transfer(root:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let t=lexicon(root)?
+    let idx=SpanIndex {}
+    for held in [false,true] {
+        for k in 0..CAP_DEV.len() {
+            for i in 0..2u64*CAP_N {
+                let q=cap_goal(held,k,i/2u64,i%2u64==1).prompt
+                let body=q[6..q.len()-11u64]
+                check(chat_turn(body)==q,"Prompt wrapper changed")?
+                for word in [body.clone()," $body"] {
+                    let tok=encode_text(t,word)
+                    remember_span(mut idx,tok.slice(1,tok.len()))?
+                }
+            }
+        }
+    }
+    let visited=0u64;let bytes=0u64
+    for dir in ["data/v4",".cache/production/extra",".cache/post"] {
+        for name in listing("$root/$dir")? {
+            let path="$root/$dir/$name"
+            if dir==".cache/post" {
+                if std.text.ends_with(name,".pack") {bytes+=screen_spans(idx,path)?;visited+=1}
+            }else{
+                for file in listing(path)? {
+                    if std.text.ends_with(file,".bin") {bytes+=screen_spans(idx,"$path/$file")?;visited+=1}
+                }
+            }
+        }
+        log_line("Screened $dir · $visited cumulative files · $bytes bytes")?
+    }
+    check(visited>=147u64 && idx.prompts.len()==3072,"Incomplete protected transfer screen")?
+    log_line("No exact token match for 1536 request bodies in the inspected packs")?
+}
+test "complete request matching covers all aligned positions and ignores suffix differences" {
+    let idx=SpanIndex {}
+    let v:Vec<u16> = [35u16,11,14,20,44,66,88,22,58,12,103,105,33]
+    remember_span(mut idx,v.view_of())?
+    for offset in 0..10u64 {
+        let bytes=std.bytes.Bytes.new()
+        for _ in 0..offset {bytes.push_u16_le(0)}
+        for x in v {bytes.push_u16_le(x)}
+        assert contains_span(idx,bytes.view_of())
+        assert !contains_span(idx,bytes.view_range(0,bytes.view_of().len()-2u64))
+    }
+}

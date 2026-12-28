@@ -379,3 +379,14 @@ test "a live refresh and a full checkpoint are distinct even at the same update"
     p.rolling=.Some(v.clone())
     assert measurement_kind(p)=="Full checkpoint · update 2"
 }
+
+test "private transfer scores retain the selected owner, exact attempts and both partitions" {
+    let c=Capability {hit:4,pairs:1,meaning:5,any_hit:10,clipped:2,tokens:640}
+    let r=CapScore {split:"dev",elapsed:1.4,by_family:Vec.filled(12u64,c)}
+    let doc=std.json.Doc.parse("{\"caps\":[${std.json.encode<CapScore>(r)}]}")?
+    let line=capability_details(doc.root())
+    assert std.text.contains(line,"48/768") && std.text.contains(line,"12/384") && std.text.contains(line,"120/768")
+    assert std.text.contains(line,"Development") && !std.text.contains(line,"Confirmation")
+    let empty=std.json.Doc.parse(r#"{"caps":[]}"#)?
+    assert capability_details(empty.root())==""
+}

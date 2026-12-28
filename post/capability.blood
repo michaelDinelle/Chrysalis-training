@@ -1,0 +1,332 @@
+namespace lab
+
+// cap5 is a private transfer instrument. Never import its cases, text,
+// keys, seeds or generator into a learning path. Split before rendering.
+const V5_CONTROL:str="20261228T055319Z-946419"
+const V5_WIDE:str="20261228T051416Z-f5b4fc"
+fn cap_goal(held:bool,k:u64,i:u64,other:bool) -> TaskGoal {
+    let seed=std.hash.mix64(8123591u64+i+k*997u64+if held {1100707u64}else{0u64})
+    let left=if seed%2u64==0 {!other}else{other}
+    let a=if held {draw_word("mango|olive|chestnut|peach|lemon|plum|maple|aspen|walnut|mulberry|nectarine|hazel",seed)}
+        else{draw_word("canvas|anchor|cabin|dock|sail|cargo|captain|hull|harbor|compass|pier|rudder",seed)}
+    let b=if held {draw_word("birch|apple|pear|fig|pearwood|spruce|orange|cedar|willow|palm|cypress|oak",seed+1u64)}
+        else{draw_word("keel|mast|ocean|reef|buoy|deck|helm|paddle|oar|rope|quay|port",seed+1u64)}
+    let x=14u64+i;let y=57u64+(i*17u64+3u64)%38u64
+    let n=2u64+(seed/3u64)%7u64
+    let d=2u64+(seed/23u64)%5u64
+    let tag=if left {a.clone()}else{b.clone()}
+    let code=if left {x}else{y}
+    let only=draw_word("Only the answer.|No extra text.|Respond with the answer alone.|Don't include an explanation.",seed+4u64)
+    let person=if held {draw_word("Nico|Jia|Ana|Basil|Liv|Emil|Tariq|Tess",seed)}
+        else{draw_word("Mina|Noel|Arlo|Rita|Vic|Joan|Max|Tao",seed)}
+    if !held {
+        match k {
+            0=>{
+                let line=if n%2u64==0 {"$a was loaded on barge $x. Barge $y took $b."}else{"We put $b aboard $y, and $a aboard $x."}
+                return direct("$line The bill for $code is missing its cargo name. Fill that blank with one word.",tag)
+            }
+            1=>{
+                let p="Bulletin $x. The story about $a was filed by $person. The editor filed a correction about $b."
+                if left {return direct("$p Which subject did the editor correct? One word.",b)}
+                return direct("$p What subject did $person originally cover? One word.",a)
+            }
+            2=>{
+                let p="Our shipping slip for $x contains the words $a then $b."
+                if left {return shaped("$p Output a JSON array of both strings in reverse order.","[\"$b\",\"$a\"]","$a|$b")}
+                return shaped("$p Output them in the original order with exactly two colons between and no spaces.","$a::$b","$a|$b")
+            }
+            3=>{
+                let p="Each row has an ID and a flag. $x $a, $y $b, $n $a."
+                if left {return shaped("$p For flag $a give all IDs in input order separated by a single comma, no spaces.","$x,$n","$x|$n")}
+                return direct("$p Return the one ID without flag $a. $only","$y")
+            }
+            4=>{
+                let p="Reserve loading bay $x for $person and $y for me.\nAssistant: I have those two reservations.\nUser: We exchanged our bays. "
+                let who=if left {"my"}else{"$person's"}
+                return direct("${p}What's $who bay number now? Digits only.",if left {"$x"}else{"$y"})
+            }
+            5=>{
+                let action=if left {"inspect"}else{"clean"}
+                let forbid=if left {"clean"}else{"inspect"}
+                let p="In one polite sentence of 6 to 24 words ask $person to $action the $tag at berth $x. Include their name and the exact words please, $action, $tag and $x. Finish with a period."
+                return message_goal(p,person,action,"$tag|$x","$forbid|cancel")
+            }
+            6=>{
+                let p="We received $x crates on Tuesday and $y today. We shipped $n crates today."
+                if left {return direct("$p How many remain from both deliveries combined? Digits only.","${x+y-n}")}
+                return direct("$p What was today's net increase alone? Digits only.","${y-n}")
+            }
+            7=>{
+                let high=if n%2u64==0 {a.clone()}else{b.clone()}
+                let low=if n%2u64==0 {b.clone()}else{a.clone()}
+                let p="Trip $x: $high leaves before $person, who leaves before $low."
+                if left {return direct("$p Who leaves last? One lowercase name only.",low)}
+                return direct("$p Who is first to leave? One lowercase name only.",high)
+            }
+            8=>{
+                let change=if left {"+"}else{"-"}
+                let p="What does this print? Give just the number.\nv = $y\nfor j in range($n):\n    v = v $change $d\nprint(v)"
+                let r=if left {y+n*d}else{y-n*d}
+                return direct(p,"$r")
+            }
+            9=>{
+                let rule=if left {"Multiply x by $d, then add $x."}else{"Add $x to x, then multiply by $d."}
+                return program_goal("$rule Write just an integer expression in x using +, -, *, digits and parentheses.",d.to_i64(),if left {x.to_i64()}else{(d*x).to_i64()},0)
+            }
+            10=>{
+                let item=if left {"row"}else{"bin"}
+                let q="Read the $item number of parcel $x. First respond only with shelf(ID), substituting the parcel number. After the lookup give only the requested number."
+                return read_goal(q,"shelf($x)","parcel=$x row=$y bin=$n",if left {"$y"}else{"$n"})
+            }
+            _=>{
+                let p="Availability desk $x. For missing stock information, type stock(name) with the item name. Answer with digits only once known."
+                if left {return read_goal("$p How many $a are available?","stock($a)","$a available=$y held=$n","$y")}
+                return stop_goal("$p I already checked: $a has $x available. Don't call a tool. How many are available?","$x")
+            }
+        }
+    }
+    match k {
+        0=>{
+            let p="Garden $x has $a in the greenhouse. Garden $y grows $b outdoors."
+            return direct("$p I found a label saying $tag. In which garden does it belong? Just the number.","$code")
+        }
+        1=>{
+            let p="Episode $x of the radio show opened with a discussion of $a. $person closed the show by explaining $b."
+            let part=if left {"opening"}else{"closing"}
+            return direct("$p Name the topic in the $part segment in one word.",tag)
+        }
+        2=>{
+            let p="A seed packet marked $x contains $tag."
+            if left {return shaped("$p Put the plant name inside a pair of <plant> and </plant> tags. No other text.","<plant>$tag</plant>",tag)}
+            return shaped("$p Write only a JSON object with the field crop set to the plant name as a string.","{\"crop\":\"$tag\"}",tag)
+        }
+        3=>{
+            let p="On plot $x the approved plants are $a and $b. Exception: $tag was withdrawn."
+            if left {return direct("$p Which one is still approved? One word only.",b)}
+            return direct("$p Give the remaining approved plant name, nothing else.",a)
+        }
+        4=>{
+            let p="Let's visit the $a exhibit in hall $x.\nAssistant: That works.\nUser: I got the location wrong. It's in hall $y.\nAssistant: Noted.\nUser: "
+            let query=if left {"Which hall should we go to?"}else{"Which hall did I mistakenly mention first?"}
+            return direct("$p$query Respond with digits alone.",if left {"$y"}else{"$x"})
+        }
+        5=>{
+            let verb=if left {"water"}else{"prune"}
+            let ban=if left {"prune"}else{"water"}
+            return message_goal("Draft a 6 to 24 word message to $person about plot $y. Ask them to $verb the $tag. Use their name, the plot number in digits, the plant name and the words '$verb' and 'please'. One sentence ending in a period.",person,verb,"$tag|$y",ban)
+        }
+        6=>{
+            let p="One baking tray takes $n buns and there are $x full trays. $d buns are reserved."
+            if left {return direct("$p How many buns can be sold? Return one integer.","${n*x-d}")}
+            return direct("$p How many buns did we bake in all? Return one integer.","${n*x}")
+        }
+        7=>{
+            let p="Route $x departs at 09:10 and arrives at 11:10. Route $y departs at 09:40 and arrives at 10:55."
+            if left {return direct("$p Give the route number that departs earlier. $only","$x")}
+            return direct("$p Give the number of the shorter trip. $only","$y")
+        }
+        8=>{
+            let code=if left {n}else{y}
+            return direct("Read this program and report the printed integer only.\nx = $code\nif x > $x:\n    x = x - $d\nelse:\n    x = x + $d\nprint(x)",if left {"${n+d}"}else{"${y-d}"})
+        }
+        9=>{
+            let target=if left {"add"}else{"subtract"}
+            let r=if left {x.to_i64()}else{ -x.to_i64()}
+            return program_goal("Fix this broken expression: x + x. It should square x and then $target $x. Return the corrected expression alone using digits, x, +, -, * and parentheses.",0,r,1)
+        }
+        10=>{
+            let q="A lab kit is tagged $code. Use inspect(tag) with its number to find the assigned plant. Reply only with the call first, then only the plant name."
+            return read_goal(q,"inspect($code)","plant=$tag lot=$x",tag)
+        }
+        _=>{
+            let p="Greenhouse monitor $x. The command humidity(sensor) takes a sensor number. Ask one question containing the word sensor if the sensor number is missing. Do not guess."
+            if left {return ask_goal("$p What's the humidity?","sensor","$x|$y")}
+            return read_goal("$p Read sensor $y. Output just the command and after the reading just the number.","humidity($y)","percent=$n battery=$x","$n")
+        }
+    }
+}
+
+@derive(std.Json)
+struct CapAttempt {first:Vec<u16>,after:Vec<u16> = []}
+@derive(std.Json)
+struct CapEvidence {model:str,family:str,i:u64,prompt:str,draws:Vec<CapAttempt>}
+fn transcript(t:Lexicon,ids:Vec<u16>,limit:u64) -> (str,bool) fails {Problem} {
+    let n=ids.len()
+    check(n>0 && n<=limit,"Truncated or empty response packet")?
+    for i in 0..n-1u64 {check(ids[i]>1,"Response after termination")?}
+    let done=ids[n-1u64]<=1
+    check(done || n==limit,"Incomplete generation")?
+    for x in ids {if x>1 && x<16 {return ("",done)}}
+    (std.text.trim(decoded(t,ids.view_of(),true)),done)
+}
+fn cap_tally(t:Lexicon,path:str,id:str,split:str) -> CapScore needs {std.sys.Fs} fails {Problem} {
+    let lines=json_lines(path)?
+    let held=split=="confirm"
+    check((held || split=="dev") && lines.len()==CAP_DEV.len()*2u64*CAP_N,"Incomplete capability observations")?
+    let score=CapScore {split:split.clone()}
+    for k in 0..CAP_DEV.len() {
+        let item=Capability {}
+        let prior=false;let previous=""
+        for i in 0..2u64*CAP_N {
+            let row=std.json.decode<CapEvidence>(lines[k*2u64*CAP_N+i]) ?? fail .Invalid {msg:"Invalid capability receipt"}
+            let goal=cap_goal(held,k,i/2u64,i%2u64==1)
+            check(row.model==id && row.family==cap_family(held,k) && row.i==i && row.prompt==goal.prompt &&
+                row.draws.len()==1u64+CAP_SAMPLES,"Misaligned capability prompt, draws or model")?
+            let hit=false;let any_hit=false
+            for j in 0..row.draws.len() {
+                let r:view CapAttempt=row.draws[j]
+                let (first,done)=transcript(t,r.first,CAP_LIMIT)?
+                let call=done && reply_context(goal,first)!=""
+                check(call== !r.after.is_empty(),"Missing or unsolicited tool response")?
+                let (answer,stopped)=if call {transcript(t,r.after,CAP_NEXT)?}else{("",true)}
+                item.tokens+=r.first.len()+r.after.len()
+                let grade=if done && stopped {evaluate_reply(goal,first,answer)}else{Grade {}}
+                if grade.ok {any_hit=true}
+                if j!=0 {continue}
+                let text="$first\n$answer"
+                if i%2u64==1 && previous==text {item.repeated+=1}
+                previous=move text
+                hit=grade.ok
+                if hit {item.hit+=1}
+                if grade.meaning {item.meaning+=1}
+                if call {item.calls+=1}
+                if grade.unsafe {item.invalid+=1}
+                if !done || !stopped {item.clipped+=1}
+            }
+            if any_hit {item.any_hit+=1}
+            if i%2u64==1 && hit && prior {item.pairs+=1}
+            prior=hit
+        }
+        score.by_family.push(move item)
+    }
+    score
+}
+// Prompts and counter-based samples are independent of packing order. No
+// action can affect another case. Keep the exact tokens for every attempt.
+fn cap_draws(t:Lexicon,held:bool,k:u64,id:str,f:std.os.Fd) needs {Post,std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let rows:Vec<CapEvidence> = []
+    let cases:Vec<TaskGoal> = []
+    let salt=CAP_SEED+10000000u64*k+if held {300000000u64}else{0u64}
+    for i in 0..2u64*CAP_N {
+        let goal=cap_goal(held,k,i/2u64,i%2u64==1)
+        rows.push(CapEvidence {model:id.clone(),family:cap_family(held,k),i,prompt:goal.prompt.clone(),draws:[]})
+        cases.push(move goal)
+    }
+    for attempt in 0..1u64+CAP_SAMPLES {
+        let temp=if attempt==0 {0.0f32}else{0.8f32}
+        let paths:Vec<Draw> = []
+        for i in 0..cases.len() {
+            let input=encode_text(t,cases[i].prompt)
+            check(input.len()>1 && input.len()+CAP_LIMIT<2048,"Request exceeds the evaluation context")?
+            paths.push(Draw {offset:input.len(),slot:i,ids:move input})
+        }
+        let key=salt+1000000u64*attempt
+        advance_paths(mut paths,0,1,temp,0,CAP_LIMIT,key)?
+        let calls:Vec<Draw> = []
+        for i in 0..paths.len() {
+            let d:view Draw=paths[i]
+            let r=CapAttempt {first:d.ids.slice(d.offset,d.ids.len())}
+            let (first,done)=transcript(t,r.first,CAP_LIMIT)?
+            let context=reply_context(cases[i],first)
+            if done && context!="" {
+                let x=encode_text(t,context)
+                check(x.len()+CAP_NEXT<2048,"Oversized tool response")?
+                calls.push(Draw {offset:x.len(),slot:i,ids:move x})
+            }
+            rows[i].draws.push(move r)
+        }
+        if !calls.is_empty() {
+            advance_paths(mut calls,0,1,temp,0,CAP_NEXT,key+500000u64)?
+            for d in calls {rows[d.slot].draws[attempt].after=d.ids.slice(d.offset,d.ids.len())}
+        }
+    }
+    for row in rows {evidence_line(f,json(row))?}
+}
+fn cap_description(q:CapScore) -> str {
+    let parts:Vec<str> = []
+    for i in 0..q.by_family.len() {
+        let c:view Capability=q.by_family[i]
+        parts.push("${cap_family(q.split=="confirm",i)}=${c.hit}/64,${c.pairs}/32,${c.meaning},${c.any_hit},${c.clipped},${c.calls},${c.invalid},${c.repeated},${c.tokens}")
+    }
+    std.text.join(parts," ")
+}
+fn cap_line(owner:TuneState,q:CapScore) -> str {
+    let r=Row {run:owner.id.clone(),parent:owner.parent.clone(),status:"dev-point",steps:"${owner.step}",tokens:"${owner.slots}",
+        diag_state:"cap5-${q.split}",diag_s:compact_number(q.elapsed),gpu:GPU,protocol:RELEASE,recipe:owner.recipe.clone(),
+        engine:"native",source:"runs/${owner.id}/cap5-${q.split}.jsonl",description:cap_description(q)}
+    let s=encode(r,true)
+    for _ in 0..24u64 {s.push("\t-")}
+    s
+}
+fn read_cap(mut b:Book,r:Row,line:str) fails {Problem} {
+    check(!b.post.is_empty() && positive(r.diag_s),"Missing capability owner or duration")?
+    let j=b.post.len()-1u64
+    let held=r.diag_state=="cap5-confirm"
+    let q=CapScore {split:if held {"confirm"}else{"dev"},elapsed:decimal(r.diag_s)}
+    let fields=std.text.split(r.description," ")
+    check(fields.len()==CAP_DEV.len() && b.post[j].caps.len()==(if held {1u64}else{0u64}),"Incorrect family or split order")?
+    for part in fields {
+        let pair=std.text.split(part,"=")
+        check(pair.len()==2,"Malformed family score")?
+        let c=std.text.split(pair[1],",")
+        check(c.len()==9,"Incomplete capability result")?
+        let p=Capability {hit:natural(std.text.split(c[0],"/")[0])?,pairs:natural(std.text.split(c[1],"/")[0])?,
+            meaning:natural(c[2])?,any_hit:natural(c[3])?,clipped:natural(c[4])?,calls:natural(c[5])?,
+            invalid:natural(c[6])?,repeated:natural(c[7])?,tokens:natural(c[8])?}
+        check(p.pairs<=CAP_N && p.hit>=2u64*p.pairs && p.hit<=CAP_N+p.pairs &&
+            p.hit<=p.meaning && p.meaning<=2u64*CAP_N && p.hit<=p.any_hit && p.any_hit<=2u64*CAP_N &&
+            p.clipped<=2u64*CAP_N-p.hit && p.repeated<=CAP_N && p.invalid<=2u64*CAP_N && p.calls<=2u64*CAP_N-p.invalid &&
+            p.tokens>=2u64*CAP_N*(1u64+CAP_SAMPLES) && p.tokens<=2u64*CAP_N*(1u64+CAP_SAMPLES)*(CAP_LIMIT+CAP_NEXT),"Impossible capability totals")?
+        q.by_family.push(move p)
+    }
+    check(fitted(b.post[j].state.stage) && cap_line(b.post[j].state,q)==line,"Mismatched capability run or recipe")?
+    b.post[j].caps.push(move q)
+}
+fn cap_owner(b:Book,id:str,split:str) -> u64 fails {Problem} {
+    let i=tune_index(b,id)
+    check(i<b.post.len() && release_origin(b,id)==tune_index(b,I_BASE),"No screened checkpoint for this evaluation")?
+    let p:view PostRecord=b.post[i]
+    check(fitted(p.state.stage) && p.state.finished && p.checks.len()==checks_for(p.state.recipe) &&
+        (id==I_BASE || id==V5_WIDE || id==V5_CONTROL || std.text.starts_with(p.state.recipe,"v5-")),"Wrong evaluation owner")?
+    check(split=="dev" && p.caps.is_empty(),"Closed or previously measured capability split")?
+    i
+}
+fn cap_evaluate(root:str,id:str,split:str) needs {Post,std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio,std.sys.Clock} fails {Problem,std.sys.IoError} {
+    let dir="$root/runs/$id"
+    check(run_id(id) && (std.sys.Env.var("CH_RESUME") ?? "")==dir && (std.sys.Env.var("CH_AT") ?? "")=="" &&
+        (std.sys.Env.var("CH_OUT") ?? "")=="$root/.cache","Require the named final checkpoint")?
+    let guard=guard_generation(root)?
+    defer {std.sys.Fs.close(move guard) ?? ()}
+    let lease=lock_gpu(root)?
+    defer {std.sys.Fs.close(move lease) ?? ()}
+    let book=ledger(root)?
+    let pos=approve_cap(book,id,split)?
+    let expected=replay_point(book.post[pos],0)?
+    let _=plain_file("$dir/final/model.safetensors")?
+    let start=now()
+    let t=lexicon(root)?
+    let path="$dir/cap5-$split.jsonl"
+    let temp="$path.pending"
+    if !has(path) {
+        let counts=[0u64;5]
+        check(Post.open(false)==0,"Capabilities need a read-only model")?
+        defer {let _=Post.close()}
+        check(Post.restore(mut counts)==0 && counts[0]==expected.step && counts[2]==expected.slots,"Capability metadata mismatch")?
+        let f=std.sys.Fs.open(temp,.CreateNew)?
+        defer {std.sys.Fs.close(move f) ?? ()}
+        for k in 0..CAP_DEV.len() {cap_draws(t,split=="confirm",k,id,f)?}
+        std.sys.Fs.sync(f,.Stable)?
+    }
+    let q=cap_tally(t,if has(path) {path.clone()}else{temp.clone()},id,split)?
+    q.elapsed=now()-start
+    let lock=write_lock(root)?
+    defer {std.sys.Fs.close(move lock) ?? ()}
+    let b=ledger(root)?
+    check(book.key==b.key,"The experiment history changed")?
+    let i=approve_cap(b,id,split)?
+    b.post[i].caps.push(q.clone())
+    if !has(path) {link_file(temp,path)?;std.sys.Fs.remove(temp)?}
+    install(root,b,"")?
+    log_line("cap5 $id $split · ${cap_hits(q)}/768 tasks · ${cap_pairs(q)}/384 pairs · ${fix(q.elapsed,2)} s")?
+    log_line(cap_description(q))?
+}

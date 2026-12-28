@@ -423,6 +423,32 @@ fn reward_hist(p:std.json.DocNode,s:std.json.DocNode) -> str {
     details.push("Only prompts with both a success and a failure supply relative credit.")
     "<section class='panel'><div class='heading'><h3>$title</h3><span class='caption push'>${group(total)} draws · $caption</span></div><div class='rewardbins' style='grid-template-columns:repeat($columns,minmax(0,1fr))'>$bars</div><p class='foot'>$details</p></section>"
 }
+fn capability_details(p:std.json.DocNode) -> str {
+    let .Some(rows)=p.get("caps") else {return ""}
+    if rows.len()==0 {return ""}
+    let head:Vec<str> = []
+    let body=""
+    let entries=rows.elems()
+    while entries.next(rows) is .Some(row) {
+        let q=std.json.decode_bytes<CapScore>(row.raw_bytes()) ?? return ""
+        if q.by_family.len()!=CAP_DEV.len() {return ""}
+        let held=q.split=="confirm"
+        let label=if held {"Confirmation"}else{"Development"}
+        let score=percentage(cap_hits(q).to_f64(),768.0)
+        head.push("<span>$label · $score · ${cap_pairs(q)}/384 pairs</span>")
+        let clipped=0u64;let calls=0u64;let bad=0u64;let covered=0u64;let total=0u64
+        body.push("<div><h3>$label</h3><div class='scroll'><table><thead><tr><th>Family</th><th>First</th><th>Pairs</th><th>Any</th></tr></thead><tbody>")
+        for j in 0..q.by_family.len() {
+            let c:view Capability=q.by_family[j]
+            if j%2u64==0 {body.push("<tr><td colspan='4'><strong>${CAP_DOMAINS[j/2u64]}</strong></td></tr>")}
+            body.push("<tr><td>${cap_family(held,j)}</td><td>${c.hit}/64</td><td>${c.pairs}/32</td><td>${c.any_hit}/64</td></tr>")
+            covered+=c.any_hit;clipped+=c.clipped;calls+=c.calls;bad+=c.invalid;total+=c.tokens
+        }
+        body.push("<tr><td>Overall</td><td>${cap_hits(q)}/768</td><td>${cap_pairs(q)}/384</td><td>$covered/768</td></tr></tbody></table></div>")
+        body.push("<p class='foot'>$calls authorized reads · $bad invalid calls · $clipped clipped first attempts<br>${group(total.to_f64())} generated tokens · ${fixed(q.elapsed,2)} s</p></div>")
+    }
+    "<details class='panel portalplan checktable instructions'><summary>V5 transfer · ${std.text.join(head," ")}</summary><p>Private final checkpoint · First counts strict greedy successes. Pairs require both requests. Any includes two extra samples. Code covers bounded expressions and tools use simulated records.</p><div class='grid watchlog'>$body</div></details>"
+}
 fn instruction_details(p:std.json.DocNode) -> str {
     let .Some(records)=p.get("follow") else {return ""}
     if records.len()==0 {return ""}
@@ -521,6 +547,7 @@ fn stage_metrics(mut page:Page,state:std.json.DocNode,p:std.json.DocNode,s:std.j
     page.body.push("</div>")
     page.body.push(stage_stats(p,s,num(p,"rate"),flag(p,"paused")))
     dev_charts(mut page,state,s,rows,opt)
+    page.body.push(capability_details(p))
     page.body.push(instruction_details(p))
     let more=if rl {"Rollout & optimizer metrics"}else{"Training metrics"}
     let toggle=if rl {button("stage-more",if opt.expand_rl {"Fewer metrics"}else{"All rollout metrics"},opt.expand_rl)}else{""}

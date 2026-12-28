@@ -1,0 +1,171 @@
+namespace lab
+
+// V5 keeps on-policy rollouts and the same optimizer. Extend the shared
+// verifier to program behavior and scoped training-only read transactions.
+fn is_policy5(s:str) -> bool {
+    let name=std.text.strip_suffix(s,"-repeat") ?? s.clone()
+    name=="v5-uniform" || name=="v5-adaptive" || name=="v5-length"
+}
+fn adaptive(s:str) -> bool {
+    s=="v41-adaptive" || std.text.starts_with(s,"v5-adaptive")
+}
+fn request_limit(q:ProblemSet) -> u64 {if !q.call.is_empty() {32u64}else{64u64}}
+fn draw_cost(q:ProblemSet,limit:u64) -> u64 {
+    q.prompt.len()+limit+if q.call!="" {q.continuation.len()+CAP_NEXT}else{0u64}
+}
+fn v5_requests(t:Lexicon,dir:str,math:Vec<ProblemSet>,recipe:str) -> Vec<ProblemSet> needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let d=Collection {}
+    v5_examples(dir,true,false,mut d)?
+    let skills:Vec<ProblemSet> = []
+    for s in d.order {
+        let k=s.pool
+        let key=std.text.trim(decoded(t,d.words.slice(s.start+s.response,s.start+s.n-1u64),true))
+        // Exact imitation of one possible prose response is not a reward.
+        if k==6 || k==7 || k==21 || k==25 || ((k==8 || k==11) && (std.num.parse_u64(key) ?? NONE)==NONE) {continue}
+        let task=if k==12 || k==13 {"program"}else if s.domain==4 {"tool"}else if s.domain==3 {"trace"}else{"skill"}
+        let q=ProblemSet {task,family:32u64+k,prompt:d.words.slice(s.start,s.start+s.response),key:key.clone()}
+        if k==18 || k==19 {
+            let full=decoded(t,q.prompt.view_of(),true)
+            let parts=std.text.split(full,"\nAssistant: ")
+            check(parts.len()==2,"Missing action in a tool demonstration")?
+            let turn=std.text.split(parts[1],"\nTool: ")
+            check(turn.len()==2 && turn[0]!="" && std.text.ends_with(turn[1],"\nAssistant:"),"Invalid observation")?
+            q.call=turn[0].clone()
+            q.continuation=q.prompt.clone()
+            q.prompt=encode_text(t,"${parts[0]}\nAssistant:")
+            check(q.continuation.len()+CAP_NEXT<=2048,"Tool episode exceeds context")?
+        }
+        check(key!="" && k<26 && q.prompt.len()+64u64<=2048,"Broken policy prompt")?
+        skills.push(move q)
+    }
+    // Shuffle without inspecting the reward. Use a fixed sample of longer
+    // worked problems for both arms. Do not spend most of the budget on
+    // the all-miss strata observed in the previous campaign.
+    let indices:Vec<u64> = []
+    for i in 0..math.len() {indices.push(i)}
+    shuffle_tuning(mut indices,170053)
+    let seed=if std.text.ends_with(recipe,"-repeat") {50731u64}else{64027u64}
+    shuffle_tuning(mut skills,seed)
+    let out:Vec<ProblemSet> = []
+    let x=0u64;let y=0u64
+    while x<skills.len() || y<512 {
+        let a=minn(skills.len(),x+30u64)
+        while x<a {out.push(skills[x].clone());x+=1}
+        let b=minn(512u64,y+5u64)
+        while y<b {out.push(math[indices[y]].clone());y+=1}
+    }
+    out
+}
+fn policy_reply(t:Lexicon,q:ProblemSet,ids:[u16]) -> bool {
+    if ids.len()<2 || ids[ids.len()-1u64]!=0 {return false}
+    for i in 0..ids.len()-1u64 {if ids[i]<16 {return false}}
+    let text=std.text.trim(decoded(t,ids,true))
+    if !clean_end(text) {return false}
+    if q.task!="program" {return follows(text,q.key)}
+    for i in 0..65u64 {
+        let x=i.to_i64()-32i64
+        let .Some(y)=interpret(q.key,x) else {return false}
+        if interpret(text,x)!=.Some(y) {return false}
+    }
+    true
+}
+fn group_credit(recipe:str,adv:f32,n:u64) -> f32 {
+    // A separate arm bounds the contribution of a long response. The
+    // reference and difficulty controls retain the original token rule.
+    if std.text.starts_with(recipe,"v5-length") {adv*(16.0/maxn(4,n).to_f64()).to_f32()}else{adv}
+}
+struct ReadBatch {
+    next:Vec<Draw> = [], index:Vec<u64> = [], reference:Vec<f32> = []
+}
+const READ_SALT:u64=2000000000
+fn follow_reads(t:Lexicon,q:Vec<ProblemSet>,paths:Vec<Draw>,salt:u64) -> ReadBatch needs {Post} fails {Problem} {
+    let a=ReadBatch {index:Vec.filled(paths.len(),NONE)}
+    for j in 0..paths.len() {
+        let p:view Draw=paths[j]
+        let item:view ProblemSet=q[p.slot/8u64]
+        if item.call=="" || !request_earned(t,p.ids.slice(p.offset,p.ids.len()),item.call) {continue}
+        a.index[j]=a.next.len()
+        a.next.push(Draw {ids:item.continuation.clone(),offset:item.continuation.len(),slot:p.slot})
+    }
+    if !a.next.is_empty() {advance_paths(mut a.next,0,8,1.0f32,0,CAP_NEXT,READ_SALT+salt)?}
+    a
+}
+@derive(std.Json)
+struct ReadReply {seed:u64,input:Vec<u16>,tokens:Vec<u16>,stop:str,logp:Vec<f32>,ref_nll:Vec<f32>,entropy:f64}
+fn audit_tokens(ids:[u16],behavior:[f32],reference:[f32],entropy:f64,limit:u64,stop:str) fails {Problem} {
+    let n=ids.len()
+    check(n>0 && n<=limit && n==behavior.len() && n==reference.len() && finite(entropy) && entropy>=0.0,"Incomplete action evidence")?
+    for j in 0..n {
+        check(behavior[j].is_finite() && behavior[j]<=0.0001f32 && reference[j].is_finite() && reference[j]>= -0.0001f32 &&
+            ids[j]!=1 && (ids[j]!=0 || j+1u64==n),"Invalid sampled token or log probability")?
+    }
+    let done=ids[n-1u64]==0
+    check((done && stop=="eos") || (!done && n==limit && stop=="limit"),"Missing stop evidence")?
+}
+fn audit_policy5(t:Lexicon,q:ProblemSet,p:Attempt,limit:u64,wins:u64,seed:u64,count:u64,recipe:str) -> bool fails {Problem} {
+    check(p.seed==seed && wins<=count && (count==2 || count==4 || count==8),"Bad V5 rollout identity")?
+    audit_tokens(p.tokens.view_of(),p.logp.view_of(),p.ref_nll.view_of(),p.entropy,limit,p.stop)?
+    let read=q.call!="" && request_earned(t,p.tokens.view_of(),q.call)
+    check(read==p.after.is_some(),"Unrequested or missing second turn")?
+    let length=p.tokens.len()
+    let ok=false
+    if p.after is .Some(a) {
+        check(a.seed==READ_SALT+seed && a.input==q.continuation,"Action or observation changed")?
+        audit_tokens(a.tokens.view_of(),a.logp.view_of(),a.ref_nll.view_of(),a.entropy,CAP_NEXT,a.stop)?
+        ok=policy_reply(t,q,a.tokens.view_of());length+=a.tokens.len()
+    }else if !instruction_task(q) {
+        let v=reward_answer(decoded(t,p.tokens.view_of(),true),p.stop=="eos")
+        ok=v!="" && v==q.key
+    }else if q.call=="" {ok=policy_reply(t,q,p.tokens.view_of())}
+    let advantage=draw_credit(ok,wins,count,true)
+    check(p.reward==ok && p.advantage==advantage && p.coefficient==group_credit(recipe,advantage,length),
+        "Inconsistent V5 reward or gradient")?
+    ok
+}
+fn cost_score(h:Allocation,q:ProblemSet,recipe:str) -> f64 {
+    let v=uncertainty(h,q)
+    if !is_policy5(recipe) {return v}
+    let k=band(q)
+    let avg=h.micros[k].to_f64()/maxn(h.trials[k],1).to_f64()
+    v/(1.0+avg/1000.0).sqrt()
+}
+fn record_credit(mut st:TuneState,p:Draw,ref:[f32]) fails {Problem} {
+    let n=p.ids.len()-p.offset
+    check(n==ref.len() && p.behavior.len()==n,"Incomplete on-policy rollouts")?
+    for x in 0..n {
+        check(ref[x].is_finite() && ref[x]>= -0.0001f32,"Reference score outside support")?
+        st.signal.drift+=p.behavior[x].to_f64()+ref[x].to_f64()
+    }
+    st.signal.traced+=n
+}
+
+// Aggregate the exact receipt stream after revalidating its actor, prompt
+// schedule, seeds, model versions, tool calls, rewards and update boundaries.
+fn report_policy(root:str,id:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let b=ledger(root)?
+    let i=tune_index(b,id)
+    check(i!=NONE && is_policy5(b.post[i].state.recipe),"Expected a completed V5 policy")?
+    let s:view TuneState=b.post[i].state
+    let receipts=training_outcomes(root,s)?
+    let q=policy_examples(lexicon(root)?,"$root/.cache/post",s.recipe)?
+    let names=["reasoning","instructions","programming","tools"]
+    let n=[0u64;4];let mixed=[0u64;4];let all=[0u64;4];let cost=[0u64;4]
+    let draws=[0u64;4];let hits=[0u64;4]
+    let us=0u64
+    for r in receipts {
+        let task:view ProblemSet=q[r.prompt]
+        let k=if !instruction_task(task) {0u64}else if task.task=="tool" {3u64}else if task.task=="skill" {1u64}else{2u64}
+        n[k]+=1;cost[k]+=r.micros;draws[k]+=r.n;hits[k]+=r.wins
+        if r.wins>0 && r.wins<r.n {mixed[k]+=1}
+        if r.wins==r.n {all[k]+=1}
+        us+=r.micros
+    }
+    let .Some(live)=stage_tail("$root/runs/$id") else {fail .Invalid {msg:"Missing rollout trace"}}
+    check(live.id==id && live.samples==s.samples && live.signal.gen==live.signal.traced &&
+        std.f64.abs(us.to_f64()-live.signal.gen_s*1e6)<=s.seen.to_f64()+1.0,"Unaccounted policy time or tokens")?
+    log_line("$id ${s.recipe} updates=${s.step} mixed=${s.groups} prompts=${s.seen} draws=${s.samples} generated=${live.signal.gen} tokens/s=${fix(live.signal.gen.to_f64()/live.signal.gen_s,1)}")?
+    for j in 0..4u64 {
+        let seconds=cost[j].to_f64()/1e6
+        log_line("${names[j]} reward=${hits[j]}/${draws[j]} zero=${n[j]-mixed[j]-all[j]} mixed=${mixed[j]} perfect=${all[j]} estimated_s=${fix(seconds,3)} useful/s=${fix(ratio(mixed[j].to_f64(),seconds),3)}")?
+    }
+}

@@ -30,7 +30,7 @@ pub service Post {
 }
 
 const TUNE_BATCH:u64=16384
-struct TuneSample { change:u64=0,other:u16=0,reserve:u64=0,domain:u64=NONE, source:u64, start:u64, response:u64, n:u64 }
+struct TuneSample { pool:u64=NONE, change:u64=0,other:u16=0,reserve:u64=0,domain:u64=NONE, source:u64, start:u64, response:u64, n:u64 }
 struct Collection { full:u64=0,clock:Vec<u64> = [],repairs:u64=0, words:Vec<u16> = [], order:Vec<TuneSample> = [],alternatives:Vec<Alternative> = [] }
 fn read_pack(mut d:Collection,path:str,source:u64,repeats:u64) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     if repeats==0 {return}
@@ -52,12 +52,21 @@ fn read_pack(mut d:Collection,path:str,source:u64,repeats:u64) needs {std.sys.Fs
 // The first four counts refer to the original solutions, variants, general
 // QA and long explanations. Supplemental sets retain their original order.
 struct SftRecipe {
+    v5:bool=false,pairwise:bool=false,retain:bool=false,seed:u64=580031,workspace:u64=0
     calibrate:bool=false,emphasis:bool=false,paired:bool=false,contrast:bool=false,repair:bool=false,cover:bool=false,stop:u64=0,copies:[u64;4],peak:f64,steps:bool=false,transfer:bool=false,balanced:bool=false,
     dialogue:bool=false,continuations:bool=false,rank:bool=false
 }
 fn sft_recipe(name:str) -> SftRecipe fails {Problem} {
     let main=[4u64,1u64,1u64,0u64]
     let fine=[1u64,0u64,1u64,0u64]
+    if std.text.starts_with(name,"v5-") {
+        let rerun=std.text.ends_with(name,"-repeat")
+        let arm=std.text.strip_suffix(name,"-repeat") ?? name.clone()
+        let profile=workspace_kind(arm)
+        check(profile>0 || arm=="v5-acquire" || arm=="v5-pref" || arm=="v5-retain" || arm=="v5-transfer","Unknown V5 experiment")?
+        return SftRecipe {v5:true,workspace:profile,pairwise:arm=="v5-pref",retain:arm=="v5-retain",seed:if rerun {932157u64}else{580031u64},
+            balanced:true,copies:main,peak:if profile>0 {0.0012}else if arm=="v5-transfer" {0.000012}else{0.000034},continuations:true,cover:true,stop:1503}
+    }
     if std.text.starts_with(name,"v41-") {
         let wide=name=="v41-wide-u1503" || name=="v41-ground-u1503"
         let calibrate=name=="v41-calibrate-u1503"
@@ -357,6 +366,7 @@ fn score_preferences(mut b:TuneBatch,w:PreferenceBatch) needs {Post} fails {Prob
 fn training_stream(root:str,parent:str,name:str,t:Lexicon) -> Collection needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     let dir="$root/.cache/post"
     let plan=sft_recipe(name)?
+    if plan.v5 {return v5_stream(root,plan,t)?}
     let d=training_data(dir,name)?
     if plan.rank || plan.continuations {
         if plan.rank {training_options(t,dir,mut d)?}
@@ -401,6 +411,7 @@ fn inspect_sft(root:str,id:str,name:str) needs {std.sys.Fs,std.sys.Stdio} fails 
     check(i!=NONE && b.post[i].state.recipe==V1_TEXT && p.stop>0 && p.continuations,"Need a frozen base and a V4 prefix")?
     let d=training_stream(root,id,name,lexicon(root)?)?
     let limit=sft_limit(d.order,p.stop)?
+    if p.v5 {inspect5(d,p,limit)?;return}
     if p.repair {log_line("Unique follow-ups replacing repeated or malformed chat rows=${d.repairs}")?}
     let at=0u64;let slots=0u64;let targets=0u64
     let by_source=Vec.filled(20u64,0u64)
@@ -463,22 +474,28 @@ fn supervised(root:str,out:str,mut st:TuneState,mode:u64,t:Lexicon,validation:[u
     tune_log(out,mut st)?
     while st.seen<st.total {
         let b=TuneBatch {}
+        let groups:Vec<u64> = []
         let preferences=PreferenceBatch {}
         let contrast=Contrast {}
         let end=pack_end(d.order,st.seen)?
         check(end<=st.total,"Split optimizer update")?
         while st.seen<end {
             let r:view TuneSample=d.order[st.seen]
-            if (plan.rank || plan.calibrate) && r.response==0 {pair_batch(mut b,mut preferences,d.alternatives[r.start])?}
+            if plan.v5 {
+                groups.push(r.domain)
+                if r.response==0 {groups.push(r.domain)}
+            }
+            if (plan.rank || plan.calibrate || plan.pairwise) && r.response==0 {pair_batch(mut b,mut preferences,d.alternatives[r.start])?}
             else {train_doc(mut b,d.words.slice(r.start,r.start+r.n),r.response,supervised_weight(plan,r))?}
             if plan.contrast && r.reserve>0 {contrast_prefix(mut contrast,mut b,r,d.words.slice(r.start,r.start+r.n))?}
             st.signal.sources[r.source]+=1
             st.seen+=1
         }
-        let lr=sft_lr(peak,if plan.repair {d.clock[st.step]}else{st.seen},d.full)
+        let lr=if plan.v5 {sft_lr(peak,st.step,plan.stop)}else{sft_lr(peak,if plan.repair {d.clock[st.step]}else{st.seen},d.full)}
         let started=now()
         if !contrast.indices.is_empty() {contrast_update(mut b,contrast)?}
         if !preferences.rows.is_empty() {score_preferences(mut b,preferences)?}
+        if plan.v5 {normalize5(mut b,groups,plan)?}
         learn(b,mut st,lr)?
         st.signal.train_s+=now()-started
         if mode>0 {monitor_update(mut panels,t,mut st,mode)?}
@@ -523,6 +540,7 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     if args.len()==1 && args[0]=="reserve" {estimate_reserve(root_dir()?)?;return}
     if args.len()==1 && args[0]=="dry-run" {rehearse_base(root_dir()?)?;return}
     check(Post.terminal(),"An interactive rental terminal is required")?
+    if args.len()==3 && args[0]=="cap5" {cap_evaluate(root_dir()?,args[1],args[2])?;return}
     if args.len()==2 && args[0]=="replay" {replay_evaluation(root_dir()?,args[1])?;return}
     if args.len()==3 && (args[0]=="validate" || args[0]=="measure") {
         inspect_snapshot(root_dir()?,args[1],natural(args[2])?,args[0]=="measure")?

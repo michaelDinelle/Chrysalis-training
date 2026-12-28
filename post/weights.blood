@@ -4,6 +4,7 @@ fn checkpoint_path(root:str,r:Row) -> str needs {std.sys.Fs} fails {Problem} {
     if r.protocol==RELEASE && run_id(r.run) && r.checkpoint=="runs/${r.run}/final" {
         let dir="$root/${r.checkpoint}"
         let path="$dir/model.safetensors"
+        if workspace_kind(r.recipe)>0 {workspace_files(root,r.run,workspace_kind(r.recipe))?}
         if !has(path) && has("$path.delta") {
             for name in ["meta.json","model.safetensors.basis","model.safetensors.delta"] {
                 let _=plain_file("$dir/$name")?
@@ -83,6 +84,7 @@ fn post_archive(root:str,id:str,basis:str) needs {std.sys.Fs,HostAbi} fails {Pro
     let i=tune_index(b,id)
     check(i<b.post.len(),"Unknown checkpoint")?
     let p:view PostRecord=b.post[i]
+    check(workspace_kind(p.state.recipe)==0,"Compact residual checkpoints are already standalone adapter tensors")?
     let dir="$root/runs/$id/final"
     let file="$dir/model.safetensors"
     check((p.state.stage=="sft" || p.state.stage=="rl") && p.state.finished && p.checks.len()==4,"Only complete SFT/RL branches")?
