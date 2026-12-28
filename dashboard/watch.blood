@@ -449,6 +449,13 @@ fn capability_details(p:std.json.DocNode) -> str {
         body.push("<tr><td>Overall</td><td>${cap_hits(q)}/768</td><td>${cap_pairs(q)}/384</td><td>$covered/768</td></tr></tbody></table></div>")
         body.push("<p class='foot'>$content/768 passed the content check · $same/384 pairs gave identical replies<br>$calls authorized reads · $bad invalid call attempts · $clipped reached the token limit<br>${group(total.to_f64())} generated tokens · ${fixed(q.elapsed,2)} s</p></div>")
     }
+    if p.get("dialogue") is .Some(extra) {
+        let it=extra.elems()
+        while it.next(extra) is .Some(x) {
+            let split=if field(x,"split")=="audit" {"External audit"}else if field(x,"split")=="confirm" {"Confirmation"}else{"Development"}
+            body.push("<div><h3>Open replies · $split</h3><p>${fixed(num(x,"n"),0)} prompts · 256 tokens · greedy</p><p class='foot'>${fixed(num(x,"loops"),0)} repeated passages · ${fixed(num(x,"clipped"),0)} at limit · ${fixed(num(x,"brief"),0)} with ≤3 words · ${fixed(num(x,"role"),0)} empty or malformed</p><p class='foot'>Counts may overlap. Human judgments pending.</p></div>")
+        }
+    }
     "<details class='panel portalplan checktable instructions'><summary>V5 transfer · ${std.text.join(head," ")}</summary><p>Private final checkpoint · First counts strict greedy successes. Pairs require both requests. Any includes two extra samples. The content check allows partial matches on format and writing tasks. Code covers bounded expressions and tools use simulated records.</p><div class='grid watchlog'>$body</div></details>"
 }
 fn instruction_details(p:std.json.DocNode) -> str {

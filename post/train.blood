@@ -21,6 +21,7 @@ pub service Post {
     fn resume_post() -> i32
     fn restored() -> i32
     fn restore(mut state:[u64]) -> i32
+    fn constrained(ids:[i32],cu:[i32],w:[f32],keep:[f32],tick:i32,rate:f32,mut info:[f64]) -> i32
     fn step(ids:[i32],cu:[i32],w:[f32],tick:i32,rate:f32,mut info:[f64]) -> i32
     fn sample(ids:[i32],cu:[i32],seeds:[i32],temp:f32,mut out:[i32]) -> i32
     fn score(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32
@@ -31,7 +32,7 @@ pub service Post {
 
 const TUNE_BATCH:u64=16384
 struct TuneSample { pool:u64=NONE, change:u64=0,other:u16=0,reserve:u64=0,domain:u64=NONE, source:u64, start:u64, response:u64, n:u64 }
-struct Collection { full:u64=0,clock:Vec<u64> = [],repairs:u64=0, words:Vec<u16> = [], order:Vec<TuneSample> = [],alternatives:Vec<Alternative> = [] }
+struct Collection { original_end:u64=0,full:u64=0,clock:Vec<u64> = [],repairs:u64=0, words:Vec<u16> = [], order:Vec<TuneSample> = [],alternatives:Vec<Alternative> = [] }
 fn read_pack(mut d:Collection,path:str,source:u64,repeats:u64) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     if repeats==0 {return}
     let ids=words_le(std.sys.Fs.read(path)?.view_of())?
@@ -52,7 +53,7 @@ fn read_pack(mut d:Collection,path:str,source:u64,repeats:u64) needs {std.sys.Fs
 // The first four counts refer to the original solutions, variants, general
 // QA and long explanations. Supplemental sets retain their original order.
 struct SftRecipe {
-    binding:bool=false, joint:bool=false, v5:bool=false,pairwise:bool=false,retain:bool=false,seed:u64=580031,workspace:u64=0
+    projection:bool=false,positives:bool=false,writing:bool=false,originals:bool=false,applied:bool=false,forks:bool=false,grounding:bool=false,sustain:bool=false,binding:bool=false, joint:bool=false, v5:bool=false,pairwise:bool=false,retain:bool=false,seed:u64=580031,workspace:u64=0
     calibrate:bool=false,emphasis:bool=false,paired:bool=false,contrast:bool=false,repair:bool=false,cover:bool=false,stop:u64=0,copies:[u64;4],peak:f64,steps:bool=false,transfer:bool=false,balanced:bool=false,
     dialogue:bool=false,continuations:bool=false,rank:bool=false
 }
@@ -63,6 +64,21 @@ fn sft_recipe(name:str) -> SftRecipe fails {Problem} {
         let rerun=std.text.ends_with(name,"-repeat")
         let arm=std.text.strip_suffix(name,"-repeat") ?? name.clone()
         let profile=workspace_kind(name)
+        if std.text.starts_with(arm,"v5-correct-") {
+            check(profile>=12 && !correction_policy(name),"Unknown corrective supervised treatment")?
+            let originals=arm=="v5-correct-choice" || arm=="v5-correct-rank"
+            let projection=arm=="v5-correct-project"
+            let location=profile==12 || profile>=14
+            let positives=location || projection || arm=="v5-correct-open" || arm=="v5-correct-open-fast"
+            let writing=positives || arm=="v5-correct-human" || arm=="v5-correct-contrast"
+            let applied=originals || writing || arm=="v5-correct-applied"
+            let initial=arm=="v5-correct-anchor" || arm=="v5-correct-sustain"
+            let forks=arm=="v5-correct-recover" || arm=="v5-correct-matched"
+            return SftRecipe {v5:true,workspace:profile,balanced:true,copies:main,
+                seed:if rerun {932157u64}else{580031u64},peak:if initial {0.000003}else if location || projection || arm=="v5-correct-open-fast" {0.0000015}else{0.00000075},
+                continuations:true,cover:true,sustain:arm=="v5-correct-sustain",
+                projection,positives,writing,pairwise:arm=="v5-correct-contrast",originals,applied,rank:arm=="v5-correct-rank",grounding:applied || forks || arm=="v5-correct-ground",forks,contrast:arm=="v5-correct-recover",stop:1503}
+        }
         let fusion=arm=="v5-fusion" || arm=="v5-fusion-memory" || profile>=12
         let bind=arm=="v5-assign" || arm=="v5-pair" || fusion
         check(bind || profile>0 || arm=="v5-acquire" || arm=="v5-pref" || arm=="v5-retain" || arm=="v5-transfer","Unknown V5 experiment")?
@@ -482,6 +498,7 @@ fn supervised(root:str,out:str,mut st:TuneState,mode:u64,t:Lexicon,validation:[u
     while st.seen<st.total {
         let b=TuneBatch {}
         let groups:Vec<u64> = []
+        let retained:Vec<bool> = []
         let preferences=PreferenceBatch {}
         let contrast=Contrast {}
         let end=pack_end(d.order,st.seen)?
@@ -490,20 +507,29 @@ fn supervised(root:str,out:str,mut st:TuneState,mode:u64,t:Lexicon,validation:[u
             let r:view TuneSample=d.order[st.seen]
             if plan.v5 {
                 groups.push(r.domain)
+                if plan.projection {retained.push(r.source==3 || r.start<d.original_end)}
                 if r.response==0 {for _ in 1..d.alternatives[r.start].options.len() {groups.push(r.domain)}}
             }
-            if (plan.rank || plan.calibrate || plan.pairwise) && r.response==0 {pair_batch(mut b,mut preferences,d.alternatives[r.start])?}
+            if plan.originals && !plan.rank && r.response==0 {original_answer(mut b,d.alternatives[r.start])?}
+            else if (plan.rank || plan.calibrate || plan.pairwise) && r.response==0 {pair_batch(mut b,mut preferences,d.alternatives[r.start])?}
             else {train_doc(mut b,d.words.slice(r.start,r.start+r.n),r.response,supervised_weight(plan,r))?}
-            if plan.contrast && r.reserve>0 {contrast_prefix(mut contrast,mut b,r,d.words.slice(r.start,r.start+r.n))?}
+            if (plan.contrast || plan.forks) && r.reserve>0 {
+                contrast_prefix(mut contrast,mut b,r,d.words.slice(r.start,r.start+r.n))?
+                if plan.v5 {groups.push(r.domain)}
+            }
             st.signal.sources[r.source]+=1
             st.seen+=1
         }
         let lr=if plan.v5 {sft_lr(peak,st.step,plan.stop)}else{sft_lr(peak,if plan.repair {d.clock[st.step]}else{st.seen},d.full)}
         let started=now()
-        if !contrast.indices.is_empty() {contrast_update(mut b,contrast)?}
+        if plan.contrast && !contrast.indices.is_empty() {contrast_update(mut b,contrast)?}
         if !preferences.rows.is_empty() {score_preferences(mut b,preferences)?}
-        if plan.v5 {normalize5(mut b,groups,plan)?}
-        learn(b,mut st,lr)?
+        if plan.v5 {
+            normalize5(mut b,groups,plan)?
+            if plan.sustain {b=bounded_dose(b,groups)?}
+        }
+        if plan.projection {learn_projected(b,retained,mut st,lr)?}
+        else {learn(b,mut st,lr)?}
         st.signal.train_s+=now()-started
         if mode>0 {monitor_update(mut panels,t,mut st,mode)?}
         tune_log(out,mut st)?
@@ -550,6 +576,7 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     if args.len()==2 && (args[0]=="blind5" || args[0]=="contrast5") {
         review_responses(root_dir()?,args[1],args[0]=="contrast5")?;return
     }
+    if args.len()==3 && args[0]=="dialogue5" {dialogue_measure(root_dir()?,args[1],args[2])?;return}
     if args.len()==3 && args[0]=="cap5" {cap_evaluate(root_dir()?,args[1],args[2])?;return}
     if args.len()==2 && args[0]=="replay" {replay_evaluation(root_dir()?,args[1])?;return}
     if args.len()==3 && (args[0]=="validate" || args[0]=="measure") {
@@ -653,4 +680,37 @@ fn interleave_options(t:Lexicon,dir:str,mut d:Collection) needs {std.sys.Fs} fai
     }
     d.order=move mixed
     d.alternatives=move opts.alternatives
+}
+
+// Use real old training labels and replay text in this batch. A second
+// backward pass measures how the proposed Adam displacement would affect
+// that loss to first order. It provides no teacher distribution.
+fn retention_mask(b:TuneBatch,keep:Vec<bool>) -> (Vec<f32>,u64) fails {Problem} {
+    check(b.cu.len()==keep.len()+1u64 && !keep.is_empty() && b.cu[0]==0 && b.cu[keep.len()].to_u64()==b.w.len() &&
+        b.x.len()==b.w.len(),"Misaligned retention packet")?
+    let w=Vec.filled(b.w.len(),0.0f32);let n=0u64
+    for i in 0..keep.len() {
+        if !keep[i] {continue}
+        for j in b.cu[i].to_u64()..b.cu[i+1u64].to_u64() {
+            check(b.w[j]>=0.0f32 && b.w[j].is_finite(),"Invalid retention label")?
+            w[j]=b.w[j]
+            if w[j]>0.0f32 {n+=1}
+        }
+    }
+    check(n>0 && n<b.targets,"Require both existing and new training targets")?
+    (move w,n)
+}
+fn learn_projected(b:TuneBatch,retain:Vec<bool>,mut st:TuneState,rate:f64) needs {Post} fails {Problem} {
+    let (mask,n)=retention_mask(b,retain)?
+    let m=[0.0f64;4]
+    let ok=Post.constrained(b.x.view_of(),b.cu.view_of(),b.w.view_of(),mask.view_of(),(st.step+1u64).to_i32(),rate.to_f32(),mut m)
+    check(ok==0 && rate>0.0 && rate<=1.0 && finite(m[0]) && finite(m[1]) && finite(m[2]) && finite(m[3]),"Constrained update failed")?
+    st.step+=1
+    st.slots+=b.x.len();st.targets+=b.targets
+    st.loss=m[0];st.grad=m[1];st.lr=rate
+    st.signal.replay_slots+=b.x.len();st.signal.replay_targets+=n
+    if m[2]>0.0 {
+        st.signal.conflicts+=1
+        st.signal.opposing+=m[2];st.signal.residual+=maxf(0.0,m[3])
+    }
 }

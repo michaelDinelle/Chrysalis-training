@@ -9,6 +9,7 @@ priv extern service CUDA {
     fn average(last:i32) -> i32 = "ch_v1_average"
     fn init(mode:i32) -> i32 = "ch_init"
     fn restore(mut state:[u64]) -> i32 = "ch_restore"
+    fn project(@ptr ids:[i32],n:i32,@ptr cu:[i32],k:i32,@ptr w:[f32],@ptr keep:[f32],tick:i32,rate:f32,@ptr mut info:[f64]) -> i32 = "ch_project"
     fn update(@ptr ids:[i32],n:i32,@ptr cu:[i32],k:i32,@ptr w:[f32],tick:i32,rate:f32,@ptr mut info:[f64]) -> i32 = "ch_update"
     fn sample(@ptr ids:[i32],n:i32,@ptr cu:[i32],k:i32,@ptr seeds:[i32],temp:f32,@ptr mut out:[i32]) -> i32 = "ch_sample"
     fn score(@ptr ids:[u16],n:i32,@ptr cu:[i32],k:i32,@ptr rows:[i32],@ptr labels:[u16],nr:i32,@ptr mut loss:[f32]) -> i32 = "ch_score"
@@ -38,6 +39,10 @@ priv layer Device:lab.Post needs {CUDA} {
     fn resume_post() -> i32 {CUDA.init(6)}
     fn restored() -> i32 {CUDA.restored()}
     fn restore(mut state:[u64]) -> i32 {CUDA.restore(mut state)}
+    fn constrained(ids:[i32],cu:[i32],w:[f32],keep:[f32],tick:i32,rate:f32,mut info:[f64]) -> i32 {
+        if cu.len()<2 || ids.len()!=w.len() || w.len()!=keep.len() || info.len()!=4 {return -1}
+        CUDA.project(ids,ids.len().to_i32(),cu,cu.len().to_i32()-1,w,keep,tick,rate,mut info)
+    }
     fn step(ids:[i32],cu:[i32],w:[f32],tick:i32,rate:f32,mut info:[f64]) -> i32 {
         if cu.len()<2 || ids.len()!=w.len() || info.len()!=2 {return -1}
         CUDA.update(ids,ids.len().to_i32(),cu,cu.len().to_i32()-1,w,tick,rate,mut info)

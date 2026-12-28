@@ -39,7 +39,7 @@ fn general_win(q:CapScore,c:CapScore) -> bool {
     cap_hits(q)>cap_hits(c) && cap_pairs(q)>cap_pairs(c) && areas>=4 && drop<=6
 }
 fn eligible5(p:PostRecord,c:PostRecord) -> bool {
-    cap_complete(p) && cap_complete(c) && p.validation[3].bpb<=0.635 &&
+    cap_complete(p) && cap_complete(c) && stable_output(p,c,0) && p.validation[3].bpb<=0.635 &&
     dev_total(p.checks[3])>=dev_total(c.checks[3]) && general_win(p.caps[0],c.caps[0])
 }
 fn beats5(x:PostRecord,y:PostRecord) -> bool {
@@ -62,6 +62,31 @@ fn pick5(b:Book,supervised:bool) -> u64 fails {Problem} {
     }
     best
 }
+// An experimental starting point cannot substitute for a promoted model.
+// Preserve the declared paired-answer fallback and chronological tie break.
+fn correction_origin(b:Book) -> u64 fails {Problem} {
+    let c=tune_index(b,V5_CONTROL);let base=tune_index(b,I_BASE)
+    check(base<b.post.len() && c<b.post.len() && cap_complete(b.post[c]) &&
+        release_origin(b,V5_CONTROL)==base,"Missing fixed control or 20B origin")?
+    let best=NONE
+    for i in 0..b.post.len() {
+        let p:view PostRecord=b.post[i]
+        if !correction(p.state.recipe) || p.state.stage!="sft" || p.state.parent!=V5_WIDE || repeat5(p) ||
+            workspace_kind(p.state.recipe)!=13 || !cap_complete(p) || release_origin(b,p.state.id)!=base ||
+            p.dialogue.is_empty() || !dialogue_ok(p.dialogue[0]) || p.validation[3].bpb>0.645 {continue}
+        if best==NONE {best=i;continue}
+        let old:view PostRecord=b.post[best]
+        let a=eligible5(p,b.post[c]);let z=eligible5(old,b.post[c])
+        if a!=z {if a {best=i};continue}
+        if a {if beats5(p,old) {best=i};continue}
+        let first=p.validation[3].bpb<=0.635
+        if first!=(old.validation[3].bpb<=0.635) {if first {best=i};continue}
+        let x=cap_pairs(p.caps[0]);let y=cap_pairs(old.caps[0])
+        if x>y || (x==y && dev_total(p.checks[3])>dev_total(old.checks[3])) {best=i}
+    }
+    check(best!=NONE,"No measured corrective supervised research parent")?
+    best
+}
 fn locked5(b:Book) -> (u64,u64,u64) fails {Problem} {
     let c=tune_index(b,V5_CONTROL)
     let winner=pick5(b,false)?
@@ -71,7 +96,7 @@ fn locked5(b:Book) -> (u64,u64,u64) fails {Problem} {
     for i in 0..b.post.len() {
         let q:view PostRecord=b.post[i]
         if !v5_fit(q) {continue}
-        check(cap_complete(q),"Unfinished V5 comparison")?
+        check(cap_complete(q) && (!correction(q.state.recipe) || !q.dialogue.is_empty()),"Unfinished comparison")?
         if q.state.recipe=="${trial.recipe}-repeat" && q.state.stage==trial.stage && q.state.parent==trial.parent {
             check(rep==NONE,"Do not choose between repeated seeds")?
             rep=i
@@ -117,6 +142,10 @@ fn confirmed5(b:Book) -> u64 fails {Problem} {
     for j in [winner,rep] {
         let trial:view CapScore=b.post[j].caps[1]
         let (lo,_)=cap_interval(checkset,trial)
+        if correction(b.post[j].state.recipe) {
+            check(b.post[j].dialogue.len()>=2 && b.post[c].dialogue.len()>=2,"Missing independent free responses")?
+            if !stable_output(b.post[j],b.post[c],1) {return c}
+        }
         if lo<=0.0 || !general_win(trial,checkset) {return c}
     }
     winner
@@ -136,6 +165,9 @@ fn report5(b:Book) needs {std.sys.Stdio} fails {Problem,std.sys.IoError} {
             for v in p.checks[3].scores {macro_score+=12.5*primary_correct(v).to_f64()/v.n.to_f64()}
             log_line("${p.state.id} ${p.state.recipe} ${q.split} strict=${cap_hits(q)}/768 pair=${cap_pairs(q)}/384 areas=$areas/6 worst_drop=$drop bpb=${p.validation[3].bpb} retention=${fix(macro_score,4)}% delta95=[${fix(lo,2)},${fix(hi,2)}]pp")?
         }
+    }
+    for p in b.post {
+        for q in p.dialogue {log_line("${p.state.id} ${p.state.recipe} dialogue ${q.split} ${dialogue_description(q)}")?}
     }
     let state=if best==c {"incumbent retained"}else{"development candidate"}
     let hold=if v5_open(b) {"confirmation unopened"}else{"confirmation opened, fitting locked"}

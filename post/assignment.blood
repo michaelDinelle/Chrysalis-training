@@ -196,3 +196,31 @@ fn assignment_gradient(loss:[f64],joint:bool) -> Vec<f64> fails {Problem} {
     let right=1.0/(1.0+(-v).exp())
     [0.25+left,-left,0.25+right,-right]
 }
+
+// Both sides of each intervention are independently useful supervised rows.
+// Keep only the label paired with its own evidence. Do not collapse unequal
+// prompt lengths or reuse the same reply for reversed requests.
+fn append_matching(mut d:Collection,q:Alternative,domain:u64,source:u64) fails {Problem} {
+    check(domain<6 && source<3 && q.options.len()==4 && q.answer>=NONE-1u64 &&
+        q.cut>1 && q.other_cut>1,"Expected two labeled requests")?
+    for k in [0u64,2u64] {
+        let cut=if k==0 {q.cut}else{q.other_cut}
+        let seq:view Vec<u16> =q.options[k]
+        let n=seq.len()
+        let start=d.words.len()
+        check(n<=2048 && n>cut+1u64 && seq[0]==0 && seq[n-1u64]==0 &&
+            q.options[k+1u64].len()>cut && q.options[k+1u64].slice(0,cut)==seq.slice(0,cut) && q.options[k+1u64]!=seq,
+            "Broken counterfactual training pair")?
+        for token in seq.view_of() {d.words.push(token)}
+        d.order.push(TuneSample {source,domain,start,response:cut,n})
+    }
+}
+fn paired_positives(dir:str,mut d:Collection) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let prior=Collection {}
+    bind_options(dir,mut prior,false)?
+    let count=d.order.len()
+    for r in prior.order {
+        append_matching(mut d,prior.alternatives[r.start],r.domain,r.source)?
+    }
+    check(d.order.len()-count==2u64*BINDING_COUNT*BINDING_KINDS,"Missing training pairs")?
+}

@@ -5,6 +5,21 @@ cd "$(dirname "$0")"/..
 mkdir -p .cache/post/raw
 cd .cache/post
 [[ -x ./duckdb ]]
+if [[ ${1:-} == writing ]];then
+    # Databricks Dolly 15k. Human-submitted instructions, licensed CC BY-SA 3.0.
+    # The optional build requires both private review screens. It never fits a model.
+    dolly_url="https://huggingface.co/datasets/databricks/databricks-dolly-15k/resolve/bdd27f4d94b9c1f951818a7da7fd7aeea5dbff1a"
+    if [[ ! -s raw/databricks-dolly-15k.jsonl ]];then
+        curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 120 --retry 3 \
+            -o raw/dolly.part "$dolly_url/databricks-dolly-15k.jsonl"
+        [[ $(awk 'END{print NR}' raw/dolly.part) == 15011 ]]
+        mv raw/dolly.part raw/databricks-dolly-15k.jsonl
+    fi
+    cd ../..
+    ./lab prepare-writing
+    for scope in transfer review dialogue;do ./lab "screen-$scope";done
+    exit
+fi
 if [[ ! -s raw/oasst1.parquet ]];then
     curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 180 --retry 3 \
       -o raw/oasst1.part 'https://huggingface.co/datasets/OpenAssistant/oasst1/resolve/fdf72ae0827c1cda404aff25b6603abec9e3399b/data/train-00000-of-00001-b42a775f407cee45.parquet'

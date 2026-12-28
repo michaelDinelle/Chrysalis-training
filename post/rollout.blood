@@ -1,6 +1,6 @@
 namespace lab
 
-struct ProblemSet { call:str="", continuation:Vec<u16> = [], family:u64=NONE,task:str, prompt:Vec<u16>, key:str }
+struct ProblemSet { lesson:Vec<u16> = [],follow_lesson:Vec<u16> = [],call:str="", continuation:Vec<u16> = [], family:u64=NONE,task:str, prompt:Vec<u16>, key:str }
 fn problems(t:Lexicon,file:str,exam:bool) -> Vec<ProblemSet> needs {std.sys.Fs} fails {Problem} {
     let data:Vec<ProblemSet> = []
     for line in json_lines(file)? {
@@ -134,7 +134,7 @@ fn credit(success:bool,wins:u64,k:u64) -> f32 {
 fn policy_salt(recipe:str) -> u64 {
     if is_policy5(recipe) {if std.text.ends_with(recipe,"-repeat") {78130127u64}else{78198271u64}}else if four_draws(recipe) {90173991u64}else if recipe=="loo8" {22175037u64}else if recipe=="long8" {67733693u64}else{90117343u64}
 }
-fn policy_limit(recipe:str) -> u64 {if recipe=="loo8" || is_policy5(recipe) {256u64}else{512u64}}
+fn policy_limit(recipe:str) -> u64 {if recipe=="loo8" || (is_policy5(recipe) && !all_problems(recipe)) {256u64}else{512u64}}
 fn reward_answer(text:str,finished:bool) -> str {
     if !finished {return ""}
     let answer=canonical(final_text(text))
@@ -194,6 +194,7 @@ fn known_policy(recipe:str) -> bool {
 fn instruction_task(q:ProblemSet) -> bool {q.family!=NONE}
 fn policy_examples(t:Lexicon,dir:str,recipe:str) -> Vec<ProblemSet> needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     let math=problems(t,"$dir/rl.clean",false)?
+    if policy_study(recipe).math {attach_solutions(t,"$dir/rl.clean",mut math)?}
     if is_policy5(recipe) {return v5_requests(t,dir,math,recipe)?}
     if !four_draws(recipe) {return math}
     let d=lessons(dir,true)?
@@ -328,6 +329,7 @@ fn training_outcomes(root:str,s:TuneState) -> Vec<Outcome> needs {std.sys.Fs} fa
     }
     let all:Vec<Outcome> = []
     let head=0u64;let room=0u64
+    let slots=0u64;let targets=0u64
     let correct=0u64;let mixed=0u64;let updates=0u64;let draws=0u64
     let used=std.Set.new<u64>()
     let h=Allocation {}
@@ -360,6 +362,11 @@ fn training_outcomes(root:str,s:TuneState) -> Vec<Outcome> needs {std.sys.Fs} fa
                 let earned=if is_policy5(s.recipe) {
                     audit_policy5(t,data[q.prompt],q.attempts[j],limit,q.wins,initial,q.n,s.recipe)?
                 }else{audit_attempt(t,data[q.prompt].key,q.attempts[j],limit,q.wins,initial,q.n,instruction_task(data[q.prompt]),variable)?}
+                if is_policy5(s.recipe) && q.attempts[j].coefficient!=0.0f32 {
+                    let a:view Attempt=q.attempts[j]
+                    targets+=a.tokens.len();slots+=q.input.len()+a.tokens.len()
+                    if a.after is .Some(turn) {targets+=turn.tokens.len();slots+=turn.input.len()+turn.tokens.len()}
+                }
                 if earned {count+=1}
             }
             check(count==q.wins,"Cannot reproduce training reward")?
@@ -372,14 +379,23 @@ fn training_outcomes(root:str,s:TuneState) -> Vec<Outcome> needs {std.sys.Fs} fa
             }
         }
         if !all.is_empty() {check(q.update>=all[all.len()-1u64].update,"RL update moved backwards")?}
-        if q.wins>0 && q.wins<q.n {
-            mixed+=1
-            if q.update==updates {updates+=1}
-        }
+        let graded=q.wins>0 && q.wins<q.n
+        let demo=reteach(s.recipe) && !policy_study(s.recipe).mixed_only && teaches(data[q.prompt],q.wins)
+        if graded {mixed+=1}
+        if (graded || demo) && q.update==updates {updates+=1}
         draws+=q.n;correct+=q.wins
         all.push(Outcome {prompt:q.prompt,wins:q.wins,n:q.n,update:q.update,micros:q.micros})
     }
     if modern && s.recipe!="focused8" && (!variable || s.total==s.seen) {check(all.len()==data.len(),"Incomplete exploration coverage")?}
+    if is_policy5(s.recipe) {
+        let used=credited_lessons(data,all,s.recipe)?
+        for j in 0..used.len() {
+            if !used[j] {continue}
+            let (length,credit)=lesson_size(data[j])?
+            slots+=length;targets+=credit
+        }
+        check(s.slots==slots && s.targets==targets,"Credited policy tokens differ from the replayed trajectory")?
+    }
     check(s.stage=="rl" && s.finished && all.len()==s.seen && s.samples==draws &&
         draws==s.seen*(if variable {4u64}else{8u64}) && s.groups==mixed &&
         updates==s.step && s.correct==correct,"RL evidence differs from the recorded stage")?
@@ -464,6 +480,8 @@ fn reinforce(root:str,dir:str,out:str,mut st:TuneState,mode:u64,t:Lexicon,valida
         st.signal.ref_s+=now()-ref_start
         let cursor=0u64;let start=0u64
         let batch=TuneBatch {}
+        let pending:Vec<u64> = []
+        let limited=policy_study(st.recipe).mixed_only
         for i in begin..wave.end {
             let k=wave.takes[i-begin]
             let request=instruction_task(q[i])
@@ -531,6 +549,8 @@ fn reinforce(root:str,dir:str,out:str,mut st:TuneState,mode:u64,t:Lexicon,valida
                 receipt.attempts.push(move a)
                 cursor+=length
             }
+            if limited {pending.push(wins)}
+            else if reteach(st.recipe) {teach_missing(mut batch,q[i],wins,k)?}
             start+=k
             evidence_line(f,json(receipt))?
             if variable {
@@ -544,6 +564,7 @@ fn reinforce(root:str,dir:str,out:str,mut st:TuneState,mode:u64,t:Lexicon,valida
         }
         check(cursor==reference.len() && second==reads.reference.len() && start==paths.len() &&
             st.samples==st.seen*(if variable {4u64}else{8u64}),"Inconsistent policy group")?
+        if limited {append_repairs(mut batch,q,begin,wave,pending,limited)?}
         if batch.targets>0 {
             let p=st.seen.to_f64()/st.total.to_f64()
             let before=now()

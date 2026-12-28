@@ -338,6 +338,8 @@ fn v5_stream(root:str,p:SftRecipe,t:Lexicon) -> Collection needs {std.sys.Fs} fa
     let d=Collection {}
     read_pack(mut d,"$dir/source.pack",0,1)?
     read_pack(mut d,"$dir/language5.pack",2,1)?
+    d.original_end=d.words.len()
+    if p.writing {read_pack(mut d,"$dir/writing5.pack",2,1)?}
     for i in 0..d.order.len() {
         d.order[i].domain=if d.order[i].source==0 {2u64}else{0u64}
     }
@@ -348,7 +350,14 @@ fn v5_stream(root:str,p:SftRecipe,t:Lexicon) -> Collection needs {std.sys.Fs} fa
         }
         bind_options(dir,mut d,p.joint)?
     }
-    v5_examples(dir,false,p.pairwise,mut d)?
+    if p.positives {paired_positives(dir,mut d)?}
+    else {v5_examples(dir,false,p.pairwise,mut d)?}
+    if p.applied {read_applied(words_le(std.sys.Fs.read("$dir/applied5.pack")?.view_of())?,mut d)?}
+    if p.originals {
+        let start=d.order.len()
+        training_options(t,dir,mut d)?
+        for j in start..d.order.len() {d.order[j].source=2;d.order[j].domain=0}
+    }
     let before=d.order.len()
     add_continuations(root,I_BASE,t,mut d,true)?
     let counts=[0u64;20]
@@ -378,11 +387,12 @@ fn v5_stream(root:str,p:SftRecipe,t:Lexicon) -> Collection needs {std.sys.Fs} fa
         d.order.push(queues[j][cursor[j]].clone())
         cursor[j]+=1
     }
+    if p.forks {find_recovery_points(mut d)?}
     d.full=n
     d
 }
 fn v5_weight(p:SftRecipe,j:u64) -> u64 {
-    if p.retain {[25u64,13,19,12,8,8,15][j]}else{V5_MASS[j]}
+    if p.grounding {[25u64,10,30,10,8,7,10][j]}else if p.retain {[25u64,13,19,12,8,8,15][j]}else{V5_MASS[j]}
 }
 fn normalize5(mut b:TuneBatch,groups:Vec<u64>,p:SftRecipe) fails {Problem} {
     check(groups.len()+1u64==b.cu.len() && !groups.is_empty(),"Missing supervision domains")?
@@ -401,24 +411,34 @@ fn normalize5(mut b:TuneBatch,groups:Vec<u64>,p:SftRecipe) fails {Problem} {
 }
 fn inspect5(d:Collection,p:SftRecipe,limit:u64) needs {std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let docs=[0u64;7];let tokens=[0u64;7];let mass=[0.0f64;7];let domains=Vec.filled(20u64,0u64)
-    let at=0u64;let slots=0u64;let neg=0u64;let eos=0u64
+    let at=0u64;let slots=0u64;let neg=0u64;let eos=0u64;let forks=0u64;let overhead=0u64
     for _ in 0..p.stop {
         let end=pack_end(d.order,at)?
         let seen=[false;7]
-        let weight=0u64
+        let weight=0u64;let retained=0u64
         for i in at..end {
             let r:view TuneSample=d.order[i]
             if !seen[r.domain] {weight+=v5_weight(p,r.domain);seen[r.domain]=true}
             docs[r.domain]+=1;slots+=r.n
+            if p.projection && (r.source==3 || r.start<d.original_end) {retained+=1}
+            if p.forks && r.reserve>0 {forks+=1;overhead+=r.reserve}
             if r.response==0 {
                 let pair:view Alternative=d.alternatives[r.start]
-                for x in pair.options {tokens[r.domain]+=x.len()-pair.cut;eos+=1}
-                neg+=1
+                if p.originals {
+                    for j in 0..pair.options.len() {
+                        if p.rank || j==pair.answer {tokens[r.domain]+=pair.options[j].len()-pair.cut}
+                    }
+                    if p.rank {neg+=1}
+                }else{
+                    for x in pair.options {tokens[r.domain]+=x.len()-pair.cut;eos+=1}
+                    neg+=1
+                }
             }else{
                 tokens[r.domain]+=r.n-r.response;eos+=1
             }
             if r.domain==6 {domains[r.pool]+=1}
         }
+        if p.projection {check(retained>0 && retained<end-at,"Missing old or new labels in projection plan")?}
         for j in 0..7u64 {if seen[j] {mass[j]+=100.0*v5_weight(p,j).to_f64()/weight.to_f64()/p.stop.to_f64()}}
         at=end
     }
@@ -429,11 +449,46 @@ fn inspect5(d:Collection,p:SftRecipe,limit:u64) needs {std.sys.Stdio} fails {Pro
         log_line("${V5_CHANNELS[j]} n=${docs[j]} supervised=${tokens[j]} absolute_weight=${fix(mass[j],2)}%")?
     }
     log_line("replay=${json(domains)}")?
+    if p.forks {
+        check(forks>0 && overhead>0,"No valid recovery points")?
+        log_line("Training-only recurrence forks=$forks slots=$overhead active=${p.contrast}")?
+    }
 }
 
 // A through F use identical packed supervision. A is the full fine-tune
 // named v5-transfer. B-F train only a separately identified residual.
+
+fn practice_inputs(recipe:str) -> Vec<str> fails {Problem} {
+    let inputs:Vec<str> = ["skills5.pack"]
+    if correction_policy(recipe) {inputs.push("rl.clean");return inputs}
+    inputs.push("language5.pack")
+    if !is_policy5(recipe) {
+        let spec=sft_recipe(recipe)?
+        check(spec.v5,"Expected a V5 treatment")?
+        if spec.positives {inputs[0]="association5.pack"}
+        if spec.binding {inputs.push("association5.pack")}
+        if spec.applied {inputs.push("applied5.pack")}
+        if spec.originals {inputs.push("alternatives.clean")}
+        if spec.writing {inputs.push("writing5.pack")}
+    }
+    inputs
+}
+fn audit_correction(root:str,st:TuneState) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let dir="$root/runs/${st.id}/source"
+    let manifest=plain_text("$dir/stage")?
+    check(manifest=="${st.stage} ${st.parent} ${st.recipe}" && (st.stage=="rl")==correction_policy(st.recipe) &&
+        run_id(st.parent),"Corrective parent, stage or recipe changed")?
+    for name in practice_inputs(st.recipe)? {
+        let a="$dir/$name"
+        let b="$root/.cache/production/inputs/$name"
+        let src=plain_file(a)?;let witness=plain_file(b)?
+        check(src.len>0 && src.len==witness.len && (src.inode!=witness.inode || src.dev!=witness.dev) &&
+            std.bytes.eq(std.sys.Fs.read(a)?.view_of(),std.sys.Fs.read(b)?.view_of()),"Training evidence changed: $name")?
+    }
+}
+
 fn workspace_kind(recipe:str) -> u64 {
+    if correction_policy(recipe) {return 13u64}
     let arm=std.text.strip_suffix(recipe,"-repeat") ?? recipe.clone()
     match arm {
         "v5-linear"|"v5-linear-slow"=>1u64
@@ -448,15 +503,24 @@ fn workspace_kind(recipe:str) -> u64 {
         "v5-balance"=>10u64
         "v5-balance-cap"|"v5-fusion"=>11u64
         "v5-fusion-memory"=>8u64
-        "v5-upper"=>12u64
-        "v5-shared"=>13u64
+        "v5-correct-readout"=>14u64
+        "v5-correct-routed"=>15u64
+        "v5-correct-tail"=>16u64
+        "v5-upper"|"v5-correct-top"=>12u64
+        "v5-shared"|"v5-correct-anchor"|"v5-correct-sustain"|"v5-correct-low"|"v5-correct-ground"|"v5-correct-matched"|"v5-correct-recover"|"v5-correct-applied"|"v5-correct-choice"|"v5-correct-rank"|"v5-correct-human"|"v5-correct-contrast"|"v5-correct-open"|"v5-correct-open-fast"|"v5-correct-project"=>13u64
         _=>0u64
     }
 }
-fn workspace_count(kind:u64) -> u64 {[0u64,16384,16416,17440,17440,17473,18530,16384,16416,18530,18530,18530,1961488,8255320][kind]}
+fn workspace_count(kind:u64) -> u64 {[0u64,16384,16416,17440,17440,17473,18530,16384,16416,18530,18530,18530,1961488,8255320,16844161,15855616,32699777][kind]}
 fn workspace_source(recipe:str,stage:str,marker:str) -> u64 fails {Problem} {
     let kind=workspace_kind(recipe)
-    check(kind>0 && kind<=13 && marker=="$kind","Wrong compact checkpoint profile")?
+    check(kind>0 && kind<=16 && marker=="$kind","Wrong compact checkpoint profile")?
+    if correction_policy(recipe) {
+        let a=std.text.split(stage," ")
+        check(a.len()==3 && a[0]=="rl" && run_id(a[1]) && a[2]==recipe &&
+            direct_policy(recipe)==(a[1]==V5_WIDE),"Invalid policy lineage")?
+        return kind
+    }
     let parent=v5_parent(recipe)?
     check(stage=="sft $parent $recipe","Wrong training branch or frozen parent")?
     kind
@@ -483,4 +547,82 @@ fn v5_parent(recipe:str) -> str fails {Problem} {
 fn v5_config(recipe:str) -> str fails {Problem} {
     let p=sft_recipe(recipe)?
     "${p.workspace} ${v5_parent(recipe)?} ${if p.binding {1u64}else{0u64}}"
+}
+
+
+// Offline candidate. Protect the current packed batch's per-domain
+// token and document ceilings. Water-fill equal per-token credit on the
+// same positives. Never use evaluation or generation observations.
+fn bounded_dose(refs:TuneBatch,groups:Vec<u64>) -> TuneBatch fails {Problem} {
+    let b=refs.clone()
+    check(groups.len()+1u64==refs.cu.len() && !groups.is_empty(),"Unaligned examples")?
+    let size=Vec.filled(groups.len(),0u64)
+    let total=[0.0f64;7];let cap=[0.0f64;7];let high=[0.0f64;7]
+    for i in 0..groups.len() {
+        let k=groups[i];check(k<7,"Unexpected domain")?
+        let m=0.0
+        for j in refs.cu[i].to_u64()..refs.cu[i+1u64].to_u64() {
+            let w=refs.w[j].to_f64()
+            check(w>=0.0 && finite(w),"Requires positive supervised targets")?
+            if w>0.0 {size[i]+=1;high[k]=maxf(high[k],w);m+=w}
+        }
+        check(size[i]>0,"Empty response")?
+        cap[k]=maxf(cap[k],m);total[k]+=m
+    }
+    let lo=[0.0f64;7];let hi=high
+    for _ in 0..44u64 {
+        let sum=[0.0f64;7]
+        for i in 0..groups.len() {
+            let k=groups[i];if k==6 {continue}
+            sum[k]+=minf(cap[k],0.5*(lo[k]+hi[k])*size[i].to_f64())
+        }
+        for k in 0..6u64 {
+            let mid=0.5*(lo[k]+hi[k])
+            if sum[k]<total[k] {lo[k]=mid}else{hi[k]=mid}
+        }
+    }
+    let after=[0.0f64;7]
+    for i in 0..groups.len() {
+        let k=groups[i]
+        let rate=minf(hi[k],cap[k]/size[i].to_f64()).to_f32()
+        let m=0.0
+        for j in b.cu[i].to_u64()..b.cu[i+1u64].to_u64() {
+            if k!=6 && b.w[j]>0.0f32 {b.w[j]=rate}
+            let w=b.w[j].to_f64()
+            check(w<=high[k]+1e-7 && (w>0.0)==(refs.w[j]>0.0f32),"Token ceiling or mask changed")?
+            m+=w
+        }
+        check(m<=cap[k]+1e-6,"Document ceiling exceeded")?
+        after[k]+=m
+    }
+    for k in 0..7u64 {check(std.f64.abs(after[k]-total[k])<0.00001,"Lost domain mass")?}
+    b
+}
+
+// A natural fork exists when an answer repeats part of an earlier sequence
+// and then continues differently. Teach the genuine next token against the
+// token that would have continued the older sequence. Never use a model,
+// evaluation text or a decoder rule to manufacture the positive target.
+fn recovery_point(ids:[u16],cut:u64) -> (u64,u16) {
+    if cut<1 || cut+12u64>=ids.len() {return (0u64,0u16)}
+    let best=0u64;let pos=0u64;let other=0u16
+    for i in cut+6u64..ids.len() {
+        let room=minn(96,i-cut)
+        for j in 4..room+1u64 {
+            if ids[i]==ids[i-j] || ids[i-j]<16 || ids[i-1u64]!=ids[i-j-1u64] {continue}
+            let k=1u64
+            while k<j && k+j<i-cut && ids[i-k-1u64]==ids[i-j-k-1u64] {k+=1}
+            if k>=3 && k>best {best=k;pos=i;other=ids[i-j]}
+        }
+    }
+    (pos,other)
+}
+fn find_recovery_points(mut d:Collection) fails {Problem} {
+    for i in 0..d.order.len() {
+        let r=d.order[i].clone()
+        if r.source==3 || r.source==1 || r.response==0 || r.n<32 || r.n>1024 {continue}
+        check(r.reserve==0 && r.change==0,"Existing contrast cannot be overwritten")?
+        let (j,foil)=recovery_point(d.words.slice(r.start,r.start+r.n),r.response)
+        if j>0 {d.order[i].reserve=j+1u64;d.order[i].change=j;d.order[i].other=foil}
+    }
 }

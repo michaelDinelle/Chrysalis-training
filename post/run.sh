@@ -2,7 +2,7 @@
 # Explicit operations only. No stage submits a successor or a public score.
 set -euo pipefail
 cd "$(dirname "$0")"/..
-usage() { echo 'usage: bash post/run.sh base scratch v1 20000000000 | resume ID | replay ID | cap5 ID dev|confirm | blind5|contrast5 ID | validate|measure ID 100m|...|final | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
+usage() { echo 'usage: bash post/run.sh base scratch v1 20000000000 | resume ID | replay ID | cap5 ID dev|confirm | dialogue5 ID dev|confirm|audit | blind5|contrast5 ID | validate|measure ID 100m|...|final | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
 [[ -t 0 && -t 1 && $# -ge 2 ]] || usage
 stage=$1 parent=$2 recipe=${3:-}
 token_recipe() { sed 's/^CH_SECONDS=3600$/CH_TARGETS=20000000000/' post/base.env; }
@@ -16,6 +16,7 @@ verify_worker(){
 engine="$PWD/lib/v1"
 profile=0
 binding=0
+practice=()
 # Always load a saved adapter through its own captured runtime. The
 # baseline loader rejects adapter-only weights if a marker is missing.
 read_engine(){
@@ -25,8 +26,15 @@ read_engine(){
         local kind ancestor name extra
         read -r kind ancestor name extra < "$src/stage"
         local expected owner withpairs
-        read -r expected owner withpairs < <(./lab v5-config "$name")
-        [[ $kind == sft && -z $extra && $ancestor == "$owner" && $expected != 0 && $(cat "$src/workspace") == "$expected" ]]
+        if [[ $kind == rl ]];then
+            read -r expected owner < <(./lab v5-policy-config "$name")
+            [[ $expected == 13 && $ancestor =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ ]]
+            [[ $owner == shared || $ancestor == "$owner" ]]
+        else
+            read -r expected owner withpairs < <(./lab v5-config "$name")
+            [[ $kind == sft && $ancestor == "$owner" ]]
+        fi
+        [[ -z $extra && $expected != 0 && $(cat "$src/workspace") == "$expected" ]]
         engine="$src/lib"
     fi
 }
@@ -34,8 +42,8 @@ if [[ $stage != base ]];then [[ $parent =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ ]] |
 restore_parent() {
     if [[ -s runs/$1/final/model.safetensors.delta && ! -f runs/$1/final/model.safetensors ]];then ./lab restore-post "$1";fi
 }
-if [[ $stage == replay || $stage == cap5 || $stage == blind5 || $stage == contrast5 ]];then
-    if [[ $stage != cap5 ]];then [[ $# == 2 ]] || usage;else [[ $# == 3 && ($recipe == dev || $recipe == confirm) ]] || usage;fi
+if [[ $stage == replay || $stage == cap5 || $stage == dialogue5 || $stage == blind5 || $stage == contrast5 ]];then
+    if [[ $stage != cap5 && $stage != dialogue5 ]];then [[ $# == 2 ]] || usage;else [[ $# == 3 && ($recipe == dev || $recipe == confirm || ($stage == dialogue5 && $recipe == audit)) ]] || usage;fi
     [[ -s runs/$parent/final/model.safetensors && ! -L runs/$parent &&
        ! -L runs/$parent/final && ! -L runs/$parent/final/model.safetensors ]]
     verify_worker
@@ -79,7 +87,7 @@ fi
 case "$stage/$recipe" in
     validate/*|measure/*) [[ $recipe == final || $recipe =~ ^[1-9][0-9]{1,4}m?$ ]] || usage ;;
     rl/v41-adaptive|rl/v41-fixed|sft/v41-clean-u1503|sft/v41-pairs-u1503|sft/v41-contrast-u1503|sft/v41-retain-u1503|sft/v41-combine-u1503|sft/v41-wide-u1503|sft/v41-ground-u1503|sft/v41-calibrate-u1503|sft/v41-emphasis-u1503) ;;
-    rl/v5-*) [[ $recipe =~ ^v5-(uniform|adaptive|length)(-repeat)?$ ]] || usage ;;
+    rl/v5-*) read -r profile policy_source < <(./lab v5-policy-config "$recipe") || usage ;;
     sft/v5-*) [[ $recipe =~ ^v5-[a-z0-9-]+$ ]] || usage ;;
     sft/v4-*) [[ $recipe =~ ^v4-(mixed|cover|half|coverhalf|quarter)-u[1-9][0-9]*$ ]] || usage ;;
     base/v1|base/v1-text|sft/broad|sft/concise|sft/practice|sft/balanced|sft/mixed|sft/transfer|sft/joint|sft/rank|rl/loo8|rl/long8|rl/focused8|dev/greedy|bench/frozen|check/parity|check/transfer|check/dev|check/confirm) ;;
@@ -127,9 +135,22 @@ else
             if [[ $stage == sft ]];then
                 read -r profile expected binding < <(./lab v5-config "$recipe")
                 [[ $parent == "$expected" ]] || { echo 'Wrong V5 parent' >&2;exit 1; }
+            elif [[ $profile != 0 ]];then
+                if [[ $policy_source != shared ]];then
+                    [[ $profile == 13 && $parent == "$policy_source" && ! -e $base/source/workspace ]]
+                    read -r origin prior trained extra < "$base/source/stage"
+                    [[ $origin == sft && $trained == v41-wide-u1503 && -z $extra ]]
+                else
+                    [[ $profile == 13 && $(cat "$base/source/workspace") == 13 ]]
+                    read -r origin prior trained extra < "$base/source/stage"
+                    read -r kind owner _ < <(./lab v5-config "$trained")
+                    [[ $origin == sft && $trained == v5-correct-* && $prior == "$owner" && $kind == 13 && -z $extra ]]
+                    [[ -f "$base/source/foundation.safetensors" && ! -L "$base/source/foundation.safetensors" ]]
+                    cmp "$base/source/foundation.safetensors" "runs/$owner/final/model.safetensors"
+                fi
             fi
             if [[ $profile != 0 ]];then
-                [[ $stage == sft && $profile =~ ^[1-9][0-9]*$ ]]
+                [[ $profile =~ ^[1-9][0-9]*$ ]]
                 work="$PWD/.cache/workspace-${SM:-120}"
                 cmp "$work/libchcuda.so" "$work/verified"
                 for input in workspace.cuh workspace.patch gradient_test.cu workspace_test.cc;do
@@ -137,13 +158,12 @@ else
                 done
                 if [[ $recover == 0 ]];then engine="$work";else cmp "$engine/libchcuda.so" "$work/verified";fi
             fi
-            if [[ $binding == 1 ]];then
-                cmp .cache/post/association5.pack .cache/production/inputs/association5.pack
-                if [[ $recover == 1 ]];then cmp .cache/post/association5.pack "$out/source/association5.pack";fi
-            fi
-            for name in skills5 language5;do
-                cmp ".cache/post/$name.pack" ".cache/production/inputs/$name.pack"
-                if [[ $recover == 1 ]];then cmp ".cache/post/$name.pack" "$out/source/$name.pack";fi
+            read -r -a practice < <(./lab v5-inputs "$recipe")
+            [[ ${#practice[@]} -gt 0 ]]
+            for name in "${practice[@]}";do
+                [[ $name =~ ^[a-z0-9]+\.(pack|clean)$ ]]
+                cmp ".cache/post/$name" ".cache/production/inputs/$name"
+                if [[ $recover == 1 ]];then cmp ".cache/post/$name" "$out/source/$name";fi
             done
             for component in capability environment points;do cmp "post/$component.blood" ".cache/v5/protected/$component.blood";done
         fi
@@ -165,7 +185,10 @@ else
         need=$((recover ? 2900000000 : 7900000000))
         # Compact arms store the trained tensors and their two moments.
         # Keep room for three generations, captured inputs and 2 GB spare.
-        if (( profile >= 12 ));then need=2550000000;elif (( profile != 0 ));then need=2200000000;fi
+        if (( profile == 16 ));then need=3400000000
+        elif (( profile >= 14 ));then need=2900000000
+        elif (( profile >= 12 ));then need=2550000000
+        elif (( profile != 0 ));then need=2200000000;fi
         (( free >= need )) || { echo 'Insufficient space for durable post-training recovery' >&2;exit 1; }
     else
         read_engine
@@ -184,13 +207,16 @@ else
     cp -p "$engine/libchcuda.so" "$out/source/lib/"
     if [[ $profile != 0 ]];then
         printf '%s\n' "$profile" >"$out/source/workspace"
-        ln "$checkpoint/model.safetensors" "$out/source/foundation.safetensors"
+        if [[ $stage == rl && -e $base/source/workspace ]];then
+            ln "$base/source/foundation.safetensors" "$out/source/foundation.safetensors"
+        else
+            ln "$checkpoint/model.safetensors" "$out/source/foundation.safetensors"
+        fi
     fi
     cp .cache/app/tune "$out/source/"
     if [[ $recipe == v41-* && $recipe != v41-clean-* ]];then cp .cache/post/requests.pack "$out/source/";fi
     if [[ $recipe == v5-* ]];then
-        if [[ $binding == 1 ]];then cp -p .cache/post/association5.pack "$out/source/";fi
-        for name in skills5 language5;do cp -p ".cache/post/$name.pack" "$out/source/$name.pack";done
+        for name in "${practice[@]}";do cp -p ".cache/post/$name" "$out/source/$name";done
     fi
     printf '%s %s %s\n' "$stage" "$parent" "$recipe" >"$out/source/stage"
     if [[ $stage == base ]];then

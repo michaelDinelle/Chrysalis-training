@@ -105,33 +105,40 @@ fn private_pair(testing:bool,k:u64,i:u64) -> RequestPair {
     }
 }
 
-// Exact text up to surrounding whitespace. For machine-readable tasks use
-// the actual JSON tree, enforcing arity, field names, values and their types.
-fn follows(text:str,goal:str) -> bool {
-    let s=std.text.trim(text)
-    if s==goal {return true}
-    if !std.text.starts_with(goal,"[") && !std.text.starts_with(goal,"{") {return false}
-    let d=std.json.Doc.parse(s) ?? return false
-    let g=std.json.Doc.parse(goal) ?? return false
-    let a=d.root();let b=g.root()
-    if a.len()!=b.len() {return false}
-    if b.is_array() {
-        if !a.is_array() {return false}
-        for i in 0..b.len() {
-            let v=a.at(i) ?? return false
-            let w=b.at(i) ?? return false
-            if (v.as_str() ?? "")!=(w.as_str() ?? "") {return false}
+// Compare typed values. Missing fields, duplicate keys and different
+// numbers must never become equal through a failed string conversion.
+fn same_answer(value:std.json.DocNode,goal:std.json.DocNode,depth:u64) -> bool {
+    if depth>16 {return false}
+    if goal.is_array() {
+        if !value.is_array() || value.len()!=goal.len() {return false}
+        for i in 0..goal.len() {
+            let a=value.at(i) ?? return false
+            let b=goal.at(i) ?? return false
+            if !same_answer(a,b,depth+1u64) {return false}
         }
         return true
     }
-    if !a.is_object() {return false}
-    let fields=b.fields()
-    while fields.next(b) is .Some(f) {
-        let key=f.key_str()
-        let s=field(b,key)
-        if s=="" || field(a,key)!=s {return false}
+    if goal.is_object() {
+        if !value.is_object() || value.len()!=goal.len() {return false}
+        let seen=std.Set.new<str>()
+        let fields=goal.fields()
+        while fields.next(goal) is .Some(f) {
+            let name=f.key_str()
+            if !seen.insert(name.clone()) {return false}
+            let child=value.get(name) ?? return false
+            if !same_answer(child,f.value,depth+1u64) {return false}
+        }
+        return true
     }
-    true
+    if goal.is_str() {return value.is_str() && value.as_str()==goal.as_str()}
+    std.bytes.eq(value.raw_bytes(),goal.raw_bytes())
+}
+fn follows(text:str,goal:str) -> bool {
+    let s=std.text.trim(text)
+    if !std.text.starts_with(goal,"[") && !std.text.starts_with(goal,"{") {return s==goal}
+    let d=std.json.Doc.parse(s) ?? return false
+    let g=std.json.Doc.parse(goal) ?? return false
+    same_answer(d.root(),g.root(),0)
 }
 
 @derive(std.Json)

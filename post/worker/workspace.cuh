@@ -199,12 +199,18 @@ inline void mm(Network& m,bool at,bool bt,int rows,int cols,int common,const flo
     CUDA1(cublasSgemm(m.blas,at?CUBLAS_OP_T:CUBLAS_OP_N,bt?CUBLAS_OP_T:CUBLAS_OP_N,
         rows,cols,common,&one,a,at?common:rows,b,bt?cols:common,&zero,c,rows));
 }
-// Isolate the placement of learning. The upper and shared variants
-// update existing V1 tensors. They add no inference layers and leave
-// embeddings, lookup tables, routed experts, routers and readouts frozen.
+// Isolate the placement of learning. The selective profiles
+// update existing V1 tensors and add no inference layers. The earlier
+// shared profiles continue to exclude experts, routers and readouts.
 inline bool selected(const Param& p,int profile){
     const auto& n=p.name;
-    if(p.rule==Fixed||n.rfind("blocks.",0)!=0||n.find(".mome.")!=string::npos)return false;
+    if(p.rule==Fixed)return false;
+    if(profile>=14){
+        const bool output=n=="norm.w"||n=="final_dar"||n=="head.weight"||n.rfind("pointer.",0)==0;
+        const bool experts=n.rfind("blocks.7.mlp.w_",0)==0||n.rfind("blocks.7.mlp.mult_",0)==0;
+        return (profile!=15 && output)||(profile!=14 && experts);
+    }
+    if(n.rfind("blocks.",0)!=0||n.find(".mome.")!=string::npos)return false;
     if(profile==12&&n.rfind("blocks.6.",0)!=0&&n.rfind("blocks.7.",0)!=0)return false;
     return n.find(".mlp.router.")==string::npos&&n.find(".mlp.w_")==string::npos&&
            n.find(".mlp.mult_")==string::npos;
@@ -212,7 +218,61 @@ inline bool selected(const Param& p,int profile){
 __global__ void occupied(unsigned long long* totals,int used,int all){
     totals[0]+=used;totals[6]+=all-used;totals[7]+=all-used;
 }
+// Compare the actual post-Adam proposal against a fresh retention gradient.
+// The selective profile uses current, first and second only for serialization
+// at step boundaries. During the update they can stage w0, g and delta.
+__global__ void displaced(float* x,const float* baseline,int n){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<n)x[i]-=baseline[i];
+}
+__global__ void remove_conflict(float* weights,const float* g,float scale,int n){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    if(i<n)weights[i]=fmaf(-scale,g[i],weights[i]);
+}
 struct Workspace {
+    bool capturing=false,project=false;
+    double before=0,after=0;
+    void snapshot_gradient(Network& m){
+        require(profile==13&&capturing,"invalid projection source");
+        trained.swap(m.p.ordered);pull_back(m);trained.swap(m.p.ordered);
+        transfer(m,true,false);
+        int offset=0;
+        for(auto* a:trained){
+            require(a->g&&!a->narrow,"missing protection gradient");
+            CUDA1(cudaMemcpyAsync(first+offset,a->g,sizeof(float)*a->n,cudaMemcpyDeviceToDevice,m.s));offset+=a->n;
+        }
+        require(offset==count,"incomplete retention gradient");
+        for(auto* a:m.p.ordered)if(a->rule!=Fixed){
+            if(a->narrow)clear(a->bg,a->n,m.s);else clear(a->g,a->n,m.s);
+        }
+    }
+    float dot(Network& m,const float* x){
+        float v=0;
+        CUDA1(cublasSdot(m.blas,count,first,1,x,1,&v));
+        require(std::isfinite(v),"nonfinite protection metric");
+        return v;
+    }
+    float directional(Network& m){
+        int offset=0;
+        for(auto* a:trained){
+            CUDA1(cudaMemcpyAsync(second+offset,a->w,sizeof(float)*a->n,cudaMemcpyDeviceToDevice,m.s));offset+=a->n;
+        }
+        displaced<<<divup(count),256,0,m.s>>>(second,current,count);
+        return dot(m,second);
+    }
+    void constrain(Network& m){
+        before=directional(m);after=before;
+        if(before<=0.0)return;
+        const float norm=dot(m,first);
+        require(norm>0&&std::isfinite(float(before/norm)),"invalid retention norm");
+        int offset=0;
+        for(auto* a:trained){
+            remove_conflict<<<divup(a->n),256,0,m.s>>>(a->w,first+offset,float(before/norm),a->n);
+            offset+=a->n;
+        }
+        CUDA1(cudaPeekAtLastError());m.p.sync(m.s);
+        after=directional(m);
+    }
     Batch b{};
     float *storage=nullptr,*current=nullptr,*snapshot=nullptr,*first=nullptr,*second=nullptr;
     int count=0,profile=0;
@@ -244,16 +304,20 @@ struct Workspace {
         profile=kind;b.balance=kind==10 || kind==11;
         if(selective()){
             for(auto* a:m.p.ordered)if(selected(*a,profile)){
-                require(a->w&&!a->narrow&&a->rule!=::first::Memory&&a->groups==1,"invalid block tensor");
+                require(a->w&&!a->narrow&&a->rule!=::first::Memory&&(a->groups==1||(profile>=15&&a->groups==E)),"invalid block tensor");
                 if(a->row)require(selected(*a->row,profile)&&selected(*a->col,profile),"missing paired scale");
                 trained.push_back(a);count+=a->n;
             }
-            require((kind==12&&count==1961488)||(kind==13&&count==8255320),"unexpected V1 schema");
-            size_t floats=3*count+16;
+            require((kind==12&&count==1961488)||(kind==13&&count==8255320)||
+                (kind==14&&count==16844161)||(kind==15&&count==15855616)||(kind==16&&count==32699777),"unexpected V1 schema");
+            // Output and joint selections have odd lengths. Align the device
+            // scratch and its 64-bit counters independently of the disk format.
+            const size_t stride=(size_t(count)+3)&~size_t(3);
+            size_t floats=3*stride+16;
             CUDA1(cudaMalloc(&storage,floats*sizeof(float)));
             clear(storage,floats,m.s);
-            current=storage;first=current+count;second=first+count;
-            b.counters=reinterpret_cast<unsigned long long*>(second+count);
+            current=storage;first=current+stride;second=first+stride;
+            b.counters=reinterpret_cast<unsigned long long*>(second+stride);
             return;
         }
         if(kind>6)kind=profile==7?Linear:profile==8?Memory:Sparse;
@@ -304,11 +368,13 @@ struct Workspace {
         require(b.fitting&&b.n==n&&(selective()||b.w==current),"attempted workspace update on observation weights");
         if(selective()){
             m.backward(grad);m.tmp.at=0;
+            if(capturing){snapshot_gradient(m);return;}
             // Only the selected gradients participate in clipping and Adam.
             trained.swap(m.p.ordered);
             try{optimize(m,Rates{tick,1,0,lr,.5f,true},stats);}
             catch(...){trained.swap(m.p.ordered);throw;}
             trained.swap(m.p.ordered);
+            if(project)constrain(m);
             occupied<<<1,1,0,m.s>>>(b.counters,b.real,n);
             CUDA1(cudaPeekAtLastError());return;
         }
@@ -348,7 +414,7 @@ struct Workspace {
         for(int i=0;i<4;i++)d<<(i?",":"")<<counters[i];
         d<<"],\"expert_passes\":["<<counters[4]<<","<<counters[5]<<"],\"padding\":"<<counters[6]<<",\"padding_passes\":"<<counters[7]<<"}\n";d.close();
     }
-    void load(Network& m,const string& path){
+    vector<float> read_weights(const string& path){
         auto text=header();
         auto bytes=read<char>(path+"/model.safetensors");
         uint64_t n=0;
@@ -357,7 +423,38 @@ struct Workspace {
         require(n==text.size()&&!memcmp(bytes.data()+8,text.data(),n),"adapter type or geometry mismatch");
         vector<float> w(count);memcpy(w.data(),bytes.data()+8+n,4*count);
         for(float x:w)require(std::isfinite(x),"invalid workspace tensor");
+        return w;
+    }
+    void load(Network& m,const string& path){
+        auto w=read_weights(path);
         upload(current,w.data(),count,m.s);transfer(m,false,false);CUDA1(cudaStreamSynchronize(m.s));
+    }
+    // RL has two distinct networks. Restore the sampled policy and the
+    // immutable reference from the same foundation and exact compact tensors.
+    void policy(Network& m,Params& ref,const string& path){
+        const auto dir=fs::path(path);
+        const auto source=dir.parent_path()/"source";
+        require(profile==13 && dir.filename()=="final" && !fs::is_symlink(dir) &&
+            !fs::is_symlink(dir/"model.safetensors"),"invalid policy origin");
+        if(fs::equivalent(dir/"model.safetensors",basis)){
+            require(!fs::exists(source/"workspace"),"compact input cannot be the full reference");
+            ref.load(basis,m.s);ref.sync(m.s);CUDA1(cudaStreamSynchronize(m.s));
+            return;
+        }
+        require(!fs::is_symlink(source/"foundation.safetensors") &&
+            fs::equivalent(source/"foundation.safetensors",basis),"invalid compact policy origin");
+        require(read<char>((source/"workspace").string())==vector<char>{'1','3','\n'},"wrong policy profile");
+        auto w=read_weights(path);
+        ref.load(basis,m.s);
+        int off=0,j=0;
+        for(auto* a:ref.ordered)if(selected(*a,profile)){
+            require(j<int(trained.size()) && a->name==trained[j]->name && a->n==trained[j]->n &&
+                a->w && a->w!=trained[j]->w && off+a->n<=count,"policy mapping mismatch");
+            upload(a->w,w.data()+off,a->n,m.s);
+            off+=a->n;++j;
+        }
+        require(off==count && j==int(trained.size()),"incomplete reference");
+        ref.sync(m.s);CUDA1(cudaStreamSynchronize(m.s));
     }
     void moments(Network& m,const fs::path& dir,bool saving){
         const int bytes=2*count*4+8*8;
@@ -386,11 +483,15 @@ inline void initialize(Network& m,const string& root){
     auto cfg=read<char>(root+"/source/workspace");
     int kind=0;
     if(cfg.size()==2&&cfg[0]>='1'&&cfg[0]<='9'&&cfg[1]=='\n')kind=cfg[0]-'0';
-    if(cfg.size()==3&&cfg[0]=='1'&&(cfg[1]>='0'&&cfg[1]<='3')&&cfg[2]=='\n')kind=10+cfg[1]-'0';
+    if(cfg.size()==3&&cfg[0]=='1'&&(cfg[1]>='0'&&cfg[1]<='6')&&cfg[2]=='\n')kind=10+cfg[1]-'0';
     require(kind>0,"missing or invalid adapter identity");
     adapter=std::make_unique<Workspace>();adapter->init(m,kind,root);
 }
 inline Counters restore(Network& m,const string& path,bool from_base){
+    if(from_base && !getenv1("CH_POLICY_REF").empty()){
+        require(adapter->profile==13 && path==getenv1("CH_POLICY_REF"),"policy origin mismatch");
+        from_base=fs::equivalent(path+"/model.safetensors",adapter->basis);
+    }
     if(from_base)require(fs::equivalent(path+"/model.safetensors",adapter->basis),"wrong frozen parent");
     m.p.load(adapter->basis,m.s);m.p.sync(m.s);
     if(!from_base)adapter->load(m,path);

@@ -82,21 +82,25 @@ fn dispatch(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.s
     if (a=="seal-stock" || a=="verify-stock") && n==1 {verify_stock(home,a=="seal-stock")?;return}
     if a=="peer-questions" && n==1 {peer_questions(home)?;return}
     if (a=="stock" || a=="audit-stock") && n==1 {stock_release(home,a=="audit-stock")?;return}
+    if a=="v5-inputs" && n==2 {log_line(std.text.join(practice_inputs(args[1])?," "))?;return}
+    if a=="v5-policy-config" && n==2 {log_line(policy_profile(args[1])?)?;return}
     if a=="v5-config" && n==2 {log_line(v5_config(args[1])?)?;return}
     if a=="workspace-kind" && n==2 {log_line("${workspace_kind(args[1])}")?;return}
     if a=="v5-policy" && n==2 {report_policy(home,args[1])?;return}
     if a=="v5-report" && n==1 {report5(ledger(home)?)?;return}
-    if a=="candidate" && n==3 && (args[2]=="v5" || args[2]=="v5-confirmed" || args[2]=="v5-sft") {
+    if a=="candidate" && n==3 && (args[2]=="v5" || args[2]=="v5-confirmed" || args[2]=="v5-origin" || args[2]=="v5-sft") {
         check(args[1]==I_BASE,"Expected the 20B comparison cohort")?
         let b=ledger(home)?
-        let best=if args[2]=="v5-confirmed" {confirmed5(b)?}else{pick5(b,args[2]=="v5-sft")?}
+        let best=if args[2]=="v5-confirmed" {confirmed5(b)?}else if args[2]=="v5-origin" {correction_origin(b)?}else{pick5(b,args[2]=="v5-sft")?}
         check_post_files(home,b.post[best])?
         log_line(b.post[best].state.id)?;return
     }
     if a=="paired-report" && n==2 {compare_instructions(home,args[1])?;return}
-    if a=="screen-review" && n==1 {screen_review(home)?;return}
+    if a=="response-audit" && n==2 {response_audit(home,args[1])?;return}
+    if (a=="screen-review" || a=="screen-dialogue" || a=="screen-external") && n==1 {screen_review(home,a)?;return}
     if a=="blind-pairs" && n==3 {blind_pairs(home,args[1],natural(args[2])?)?;return}
     if a=="screen-transfer" && n==1 {screen_transfer(home)?;return}
+    if (a=="prepare-lessons" || a=="prepare-writing") && n==1 {prepare_lessons(home,a=="prepare-writing")?;return}
     if a=="prepare-bindings" && n==1 {prepare_bindings(home)?;return}
     if a=="prepare-v5" && n==1 {prepare5(home)?;prepare_human5(home)?;return}
     if a=="prepare-dialogue" && n==1 {prepare_human5(home)?;return}

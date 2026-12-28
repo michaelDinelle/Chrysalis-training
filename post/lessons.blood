@@ -1,0 +1,362 @@
+namespace lab
+
+// Teacher-free corrective practice. The task generator takes an index,
+// never a model, evaluation sample or sampled answer. Each numeric story
+// has a separate inverse or conservation equation that checks its answer.
+struct Worked {question:str,work:str,answer:u64}
+fn solved(q:str,work:str,answer:u64,checked:bool) -> Worked fails {Problem} {
+    check(checked && answer>0 && q!="" && work!="","Inconsistent training solution")?
+    Worked {question:q.clone(),work:work.clone(),answer}
+}
+fn arithmetic_case(op:u64,i:u64) -> Worked fails {Problem} {
+    let x=std.hash.mix64(4015973u64+op*17381u64+i)
+    let y=std.hash.mix64(x);let z=std.hash.mix64(y)
+    let a=3u64+x%38u64;let b=2u64+y%12u64;let c=2u64+z%8u64
+    let d=2u64+(x/59u64)%11u64
+    let person=draw_word("Tony|Gwen|Keiko|Bernie|Julian|Martha|Luis|Patrick|Usha|Amir|Tina|Mason|Agnes|Jamila|Oscar|Connie|Salma|Yara|Enzo|Lee|Abel|Grace|Iris|Nat",x/47u64)
+    let obj=draw_word("photos|seeds|beads|stamps|posters|pencils|postcards|plants|maps|tickets|buns|journals|statues|tokens|socks|badges|cards|banners|trays|stools|comics",y/17u64)
+    let event=draw_word("concert|flea market|exhibit|open house|fair|show|auction|reception|workshop|festival|fundraiser|celebration",z/41u64)
+    match op {
+        0=>{
+            let count=a*b;let left=count+20u64-c;let out=left*d
+            return solved("$person put $b $obj into each of $a crates for the local $event. Another 20 were added and $c were damaged. If the rest each sell for $d dollars, what is the total revenue in dollars?",
+                "The crates contained $a × $b = $count $obj. Adding 20 and removing the $c damaged ones leaves $count + 20 - $c = $left. The revenue from the remaining $obj is $left × $d = $out dollars.",out,out/d+c==count+20u64 && out%d==0)?
+        }
+        1=>{
+            let sum=(b+1u64)*a;let extra=sum+c
+            return solved("$person and a friend collected $extra $obj. They set aside $c and divided the remainder so the friend received $b times as many as $person. How many did $person receive?",
+                "There were $extra - $c = $sum available. For each one that $person received the friend got $b, making ${b+1u64} equal parts in total. One part is $sum / ${b+1u64} = $a. The friend took ${a*b}, which leaves $a for $person.",a,a+a*b+c==extra)?
+        }
+        2=>{
+            let minutes=3u64*d;let speed=b*20u64;let length=d*b
+            return solved("$person drives a test car at a constant speed of $speed kilometers per hour. How many minutes does it take to travel $length kilometers?",
+                "Time is distance divided by speed, or $length / $speed hours. There are 60 minutes in an hour. The travel time in minutes is ($length × 60) / $speed = ${length*60u64} / $speed = $minutes.",minutes,minutes*speed==60u64*length)?
+        }
+        3=>{
+            let full=a*20u64;let percent=c*5u64;let saved=a*c;let cost=full-saved
+            if y%2u64==0 {
+                return solved("The $event charges $full dollars for a package. A volunteer receives a $percent percent reduction. What is the amount in dollars that the volunteer pays?",
+                    "The reduction is $full × $percent / 100 = $saved dollars. That amount is taken off the list price. The volunteer pays $full - $saved = $cost dollars.",cost,100u64*cost==full*(100u64-percent))?
+            }
+            return solved("A regular pass to the $event costs $full dollars. A member pays $cost dollars. What is the percentage decrease from the regular price?",
+                "Subtracting the two prices gives a difference of $full - $cost = $saved dollars. Dividing by the regular price and multiplying by 100 gives $saved × 100 / $full = $percent percent.",percent,100u64*(full-cost)==full*percent)?
+        }
+        4=>{
+            let first=a+c;let second=a+b;let total=first*b+second*c;let sum=b+c
+            return solved("At the $event there are $b groups with $first $obj in each, and $c more groups with $second in each. How many $obj are there altogether?",
+                "The first $b groups contain $b × $first = ${b*first} $obj. The remaining $c contain $c × $second = ${c*second}. Counting all $sum groups gives ${b*first} + ${c*second} = $total.",total,total==sum*a+2u64*b*c)?
+        }
+        5=>{
+            let sum=(a+b)*2u64
+            let area=a*b
+            return solved("The perimeter of a rectangular banner at the $event is $sum centimeters. Its width is $b centimeters. Find the area in square centimeters.",
+                "Half the perimeter is $sum / 2 = ${sum/2u64}. This is the length plus the width. Subtract the width to get a length of ${sum/2u64} - $b = $a centimeters. The area is $a × $b = $area square centimeters.",area,area*2u64+b*b*2u64==sum*b)?
+        }
+        6=>{
+            let sum=a*b+c;let full=sum*d
+            return solved("$person needs $d kits of $sum $obj. A box holds $a $obj and only full boxes can be bought. How many boxes must be bought to make all the kits?",
+                "The kits require $sum × $d = $full $obj. The quotient of $full divided by $a is ${full/a} with remainder ${full%a}. ${if full%a==0 {"The boxes divide evenly."}else{"The remaining items require one more box."}} So the total is ${(full+a-1u64)/a} boxes.",(full+a-1u64)/a,((full+a-1u64)/a-1u64)*a<full && ((full+a-1u64)/a)*a>=full)?
+        }
+        7=>{
+            let n=b+c;let avg=a+b+c;let u=a+b;let v=avg+b
+            return solved("The mean score on $b quizzes is $u. The mean on $c other quizzes is $v. Each quiz counts equally. What is the average score across all $n quizzes?",
+                "The first quizzes contribute $b × $u = ${b*u} points and the others contribute $c × $v = ${c*v}. Together they give ${b*u+c*v} points. Dividing by all $n quizzes gives ${b*u+c*v} / $n = $avg.",avg,n*avg==b*u+c*v)?
+        }
+        8=>{
+            let start=a+b;let per=c+1u64;let last=start+d*per
+            return solved("$person reads $start pages on the first day. Each day after that, the number of pages read increases by $per. How many pages does $person read on day ${d+1u64}?",
+                "Day one is the starting value. There are ${d+1u64} - 1 = $d increases by the requested day. These add $d × $per = ${d*per} pages, so the count on day ${d+1u64} is $start + ${d*per} = $last.",last,(last-start)/per==d && (last-start)%per==0)?
+        }
+        9=>{
+            let used=a*b;let before=used*c;let final=before-used
+            return solved("The organizers of the $event divided the available $obj equally into $c shares and gave out exactly one share on Monday. They gave out $used that day. How many remained after Monday?",
+                "The $used given out represent one of $c equal shares. Originally there were $c × $used = $before. Removing the Monday share leaves $before - $used = $final.",final,final==(c-1u64)*used)?
+        }
+        _=>fail .Invalid {msg:"Unknown training operation"}
+    }
+}
+
+// Vary facts, requested fields and rendering independently. A missing value
+// requires clarification. Simulated actions here cannot affect a real service.
+fn application_case(op:u64,i:u64) -> Lesson fails {Problem} {
+    let h=std.hash.mix64(8088128u64+i+op*193861u64)
+    let j=std.hash.mix64(h);let s=std.hash.mix64(j);let k=std.hash.mix64(s)
+    let terms=std.text.split("waltz|sonata|minuet|polka|jazz|drum|ballad|folk|opera|tango|rhythm|melody|mural|jacket|tunic|jeans|apron|treat|salad|soup|pickle|noodle|cookie|sandwich|muffin|omelet|potato|pastry|cake|tart|pudding|ginger|cardamom|pickleball|gingham|denim|silk|basket|coaster|bowl|rug|suit|beans|roast|waffle|truffle|pearl|flannel|sleeve|ring|bead|pottery|scarf|bronze|prism|purse|pocket|lace|silhouette|scent|stamp|platter|pumpkin|pineapple|coconut|plantain|oat|brownie|jelly|date|cotton|almond|donut|almonds|tofu|cashew|cream|tray|sweater|tie|chili|dill|pen|raisin|coffee","|")
+    let left=terms[h%terms.len()].clone()
+    let right=terms[j%terms.len()].clone()
+    let third=terms[s%terms.len()].clone()
+    if left==right || left==third || right==third {return teach(0,"","","")}
+    let a=10u64+h/107u64%82u64;let b=100u64+j/109u64%570u64;let c=680u64+s/113u64%310u64
+    let person=draw_word("Alba|Fran|Roy|Beth|Ben|Rui|Mike|Bert|Ken|Alexis|Julia|Rae|Dana|Mary|Ajay|Reece|Noor|Aiko|Alicia|Alex|Malik|Tom|Abby|Tracy",s/379u64)
+    let action=draw_word("prepare|return|pack|display|bring|order|clean|check|photograph|lend|inspect|locate|move|store|collect|label|adjust|replace|review|list|purchase|wrap|offer|sell",k/67u64)
+    let venue=draw_word("auditorium|market|cafeteria|art studio|front desk|photo lab|grocery store|boutique|music shop|theater|gallery|mall|parking lot|recital|factory|campus|courtyard|workshop|party|food stand",s/177u64)
+    let topic=draw_word("poster|slide|exhibit|photo|sample|demonstration|display|project|package|sketch|prize|packet|design|contest entry|label|file",k/105u64)
+    let intro=draw_word("Please use these notes.|From the staff book:|For today's $venue shift:|My list for $person:|Log entry $b.|Here are the details.",s/37u64)
+    let tail=draw_word("Keep it brief.|Just the result.|Leave out your explanation.|No other text.|Don't repeat the question.|Nothing else, please.|Omit the preamble.|Only that output.|Give the result on its own.",k/101u64)
+    let reverse=k%2u64>0
+    let subject=if reverse {left.clone()}else{right.clone()}
+    let other=if reverse {right.clone()}else{left.clone()}
+    if op==10 {
+        let old=draw_word("archive|discard|reschedule|cancel|delay",h)
+        let q="$intro $person previously planned to $old the $left $topic. Our new decision is to $action the $right $topic instead."
+        let p=draw_word("Write a friendly note to $person confirming the change and identifying the old and new tasks.|Tell $person what changed and what to do now in two short sentences.|Write a short message addressing $person by name and contrasting the two decisions.",s)
+        return teach(0,"$q $p","Hi $person, the plan to $old the $left $topic has changed. Please $action the $right $topic instead.","")
+    }
+    if op==11 {
+        let q=draw_word("Could you ask $person to $action the $subject $topic in section $a, using a courteous tone?|I need a polite request for $person about the $subject $topic. The job is to $action it in section $a.|Draft a short reminder for $person to $action the $subject $topic for section $a. Be polite.",j/61u64)
+        let text=draw_word("$person, please $action the $subject $topic in section $a.|Please $action the $subject $topic in section $a, $person.|Hi $person, please remember to $action the $subject $topic in section $a.",h/411u64)
+        return teach(0,"$q Keep it to one sentence.",text,"")
+    }
+    if op==12 || op==13 {
+        let q=draw_word("$intro A is $left, B is $right and C is $third.|$intro C=$third; B=$right; A=$left.|In this $topic index, the labels for A, B and C are $left, $right and $third.|$intro $right belongs to B. C is $third. A is $left.",s/433u64)
+        let first=if reverse {"A"}else{"B"}
+        let last=if reverse {"B"}else{"A"}
+        let pair=if h%2u64==0 {"$first and C"}else{"$first and $last"}
+        let second=if h%2u64==0 {third.clone()}else{other.clone()}
+        if op==12 {
+            let sep=draw_word(" / |,|<>| & | + |..|=| => |__|—|#|;| @ |, | // | + | vs |; | or |×| - ",k/15u64)
+            let format=draw_word("Place the exact string [$sep] between the two labels and remove the brackets.|Use '$sep' between the labels without including the quotes.|Use this template, replacing the capitalized placeholders: FIRST${sep}SECOND.",j)
+            return teach(1,"$q I want the labels for $pair, in that order. $format $tail","$subject$sep$second","")
+        }
+        let task=draw_word("Return the values for $pair in a compact JSON list of strings, in that order.|Give the labels for $pair as a two-element JSON array.|As JSON, list $pair in the order I just asked for. Use a list of strings.",s/283u64)
+        return teach(1,"$q $task $tail","[\"$subject\",\"$second\"]","")
+    }
+    if op==14 {
+        let format=draw_word("Use the field|Give the result under the key|Name the only field|Use this property name:",s)
+        let key=draw_word("title|task|product|idea|class|code|unit|brand|section|artist|label|category|ingredient|symbol|subject|thing|work|selected|match",h/29u64)
+        let wanted=if reverse {a}else{b}
+        let q="On the $topic list $left is item $a, $third is item $c, and $right is item $b. Find the name for item $wanted."
+        return teach(1,"$q Reply with a JSON object. $format '$key'. $tail","{\"$key\":\"$subject\"}","")
+    }
+    if op==15 {
+        let attribute=draw_word("matte|bright|tiny|large|blue|recycled|red|small|local|home|opaque|thin|solid|fresh|soft|metal|early|new|simple",s)
+        let rest=draw_word("dull|green|copper|black|open|rough|old|heavy|wooden|hard|used|late|thick|imported|square|glass",j)
+        let q="I have $a $attribute $left samples, $b $rest $right samples and $c $attribute $third samples."
+        if reverse {return teach(1,"$q List the counts for $attribute samples. Use the order given, with a slash separating the numbers. $tail","$a/$c","")}
+        return teach(1,"$q Give the total number of $attribute samples as a single number. $tail","${a+c}","")
+    }
+    if op==16 {
+        let first=if h%2u64==0 {left.clone()}else{third.clone()}
+        let last=if h%2u64==0 {third.clone()}else{left.clone()}
+        let q=draw_word("The $first $topic is earlier than the $right $topic. The $last $topic follows the $right $topic.|At the $venue, $right follows $first and is followed by $last.|Start with $first. After that comes $right and at the end comes $last.|Timeline for $person: $first, then $right, then $last.|$last comes later than $right. $first comes earlier than $right.",j/13u64)
+        let which=if reverse {draw_word("the beginning|the start|the earliest slot|the front",s/331u64)}else{draw_word("the end|the latest slot|the very back|the final position",s/331u64)}
+        return teach(1,"$q Which name belongs at $which? Use one lowercase word. $tail",if reverse {first}else{last},"")
+    }
+    if op==17 {
+        let key=if reverse {a}else{b}
+        let p=draw_word("$intro $left is paired with $a. $b belongs with $right. Ignore $third.|$intro Numbers $a and $b stand for $left and $right, respectively.|$intro $right is identified by $b, while $left has identifier $a.",s)
+        return teach(1,"$p Which name corresponds to $key? $tail",subject,"")
+    }
+    if op==18 || op==19 {
+        let stride=2u64+k/3u64%12u64;let loops=2u64+s%16u64;let base=b+stride*loops
+        let sign=if reverse {"-"}else{"+"}
+        let answer=if reverse {b}else{base+stride*loops}
+        let observed=base
+        for _ in 0..loops {if reverse {observed-=stride}else{observed+=stride}}
+        check(answer==observed,"Program trace failed")?
+        let code=draw_word("total = $base\nfor _ in range($loops):\n    total $sign= $stride\nprint(total)|value = $base\nrepeat $loops times:\n    value = value $sign $stride\nemit(value)",h)
+        if op==18 {return teach(3,"Trace this $topic program by hand.\n$code\nReply with its numeric output. $tail","$answer","")}
+        return teach(3,"$code\nExplain how the result is computed.","The loop runs $loops times. Each pass ${if reverse {"subtracts"}else{"adds"}} $stride, so the total change is $loops × $stride = ${loops*stride}. Applying that change to $base gives $base $sign ${loops*stride} = $answer.","")
+    }
+    if op==20 {
+        let m=2u64+s%11u64;let n=a+2u64
+        let specification=if reverse {"Reduce x by $n and then multiply the result by $m"}else{"Multiply x by $m and then subtract $n"}
+        let program=if reverse {"(x - $n) * $m"}else{"x * $m - $n"}
+        check(passes_code(program,m.to_i64(),if reverse {-(n*m).to_i64()}else{ -n.to_i64()},0),"Invalid generated function")?
+        return teach(3,"For $topic $b, write one arithmetic expression using x as the input. $specification. $tail",program,"")
+    }
+    if op==21 || op==22 {
+        let tool=draw_word("count|amount|desk|area|temperature|version|priority|rating|attendees|width|height|tally|score|level|index|population|page|length|total|volume|capacity|distance|age|quota|quantity|size|copies|price|balance|rank|sample",h)
+        let kind=draw_word("batch|order|entry|team|schedule|post|event|show|project|recipe|record",j)
+        let address=if s%2u64==0 {subject.clone()}else{"$b"}
+        let call="$tool($address)"
+        if op==22 && reverse {
+            return teach(4,"The official $tool for $kind $address is $a. When a value is missing, you can query $tool(key). What is the known value? $tail","$a","")
+        }
+        let q=draw_word("I need the $tool of $kind $address. Use the available query $tool(key).|Use $tool(identifier) to get the $tool of $kind $address.|Obtain the $tool for $kind $address by calling $tool(id).",k)
+        let req="$q Issue the call by itself and report the number alone when it returns."
+        if op==21 {return teach(4,req,call,"")}
+        return Lesson {text:"${chat_turn(req)} $call\nTool: $kind $address, $tool: $a, revision: $c\nAssistant:",channel:4,reply:"$a"}
+    }
+    if op==23 {
+        return teach(5,"I ordered the $left $topic for $a and the $right $topic for $b.\nAssistant: All set.\nUser: Actually, change the fee of the $subject $topic to $c.\nAssistant: Updated.\nUser: What is the price now for the $other $topic? $tail",if reverse {"$b"}else{"$a"},"")
+    }
+    if op==24 {
+        let first=if reverse {person.clone()}else{"me"}
+        let second=if reverse {"me"}else{person.clone()}
+        let q="Assign seat $a to $first and seat $b to $second.\nAssistant: Done.\nUser: $person and I have switched seats.\nAssistant: Understood.\nUser: "
+        let ask=h%2u64==0
+        return teach(5,"$q${if ask {"Which seat is mine?"}else{"Which seat is assigned to $person?"}} Only the new seat number.",if ask==reverse {"$a"}else{"$b"},"")
+    }
+    fail .Invalid {msg:"Unknown application lesson"}
+}
+
+const LESSON_TYPES:u64=25
+fn lesson_count(op:u64) -> u64 {if op<10 {1536u64}else{2048u64}}
+fn worked_lesson(op:u64,i:u64) -> Lesson fails {Problem} {
+    if op>=10 {return application_case(op,i)?}
+    let w=arithmetic_case(op,i)?
+    let seed=std.hash.mix64(11933831u64+93257u64*op+i)
+    if seed%5u64==0 {
+        let brief=draw_word("Please show the calculation.|Can you walk me through it?|Explain the solution.|How did you get the result?|Show your work.",seed/5u64)
+        return teach(2,"${w.question} $brief",w.work,"")
+    }
+    let r="${w.work}\n#### ${w.answer}"
+    check(reward_answer(r,true)=="${w.answer}","Invalid generated answer")?
+    Lesson {text:math_prompt(w.question),channel:2,reply:move r}
+}
+fn applied_data(root:str) -> std.bytes.Bytes needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let t=lexicon(root)?
+    let dir="$root/.cache/post"
+    let idx=screen_index("$dir/prompts.tsv",t)?
+    let g=exclusions(root)?
+    add_holdout(root,t,mut g,true)?
+    for file in ["exam","choice-dev","dev","rl"] {guard_prompts(mut g,"$dir/$file.jsonl")?}
+    for file in ["prompts","reserve"] {guard_prompts(mut g,"$root/.cache/v5/review/$file.jsonl")?}
+    let seen=std.Set.new<str>()
+    protect_capabilities(mut g,mut seen)?
+    let data=std.bytes.Bytes.new()
+    for op in 0..LESSON_TYPES {
+        let n=0u64;let i=0u64;let tokens=0u64
+        while n<lesson_count(op) {
+            i+=1
+            check(i<=40u64*lesson_count(op),"Too few clean lessons for group $op after $n")?
+            let r=worked_lesson(op,i)?
+            if r.reply=="" {continue}
+            let key=std.text.lower(std.text.join(pieces(r.text)," "))
+            if seen.contains(key) || seen.contains(std.text.lower(r.text)) ||
+                !clean_lesson(t,idx,mut g,r.text,r.reply)? {continue}
+            let a=encode_text(t,r.text)
+            let y=encode_text(t," ${r.reply}")
+            if a.len()+y.len()>256 {continue}
+            check(a.len()>2 && a[0]==0 && y.len()>1 && y[0]==0 && r.channel<6 && r.foil=="","Invalid new lesson")?
+            data.push_u16_le(r.channel.to_u16())
+            data.push_u16_le(a.len().to_u16())
+            data.push_u16_le(y.len().to_u16())
+            for id in a {data.push_u16_le(id)}
+            for j in 1..y.len() {
+                check(y[j]>=16,"Reserved token in target")?
+                data.push_u16_le(y[j])
+            }
+            data.push_u16_le(0)
+            let _=seen.insert(key);n+=1;tokens+=y.len()
+        }
+        log_line("Verified group=$op accepted=$n rejected=${i-n} response_tokens=$tokens")?
+    }
+    data
+}
+
+// Databricks Dolly 15k, employee-written instructions (CC BY-SA 3.0).
+// Keep the whole response or skip it. A truncated answer must never teach EOS.
+fn admissible_request(s:str) -> bool {
+    let text=std.text.lower(s)
+    for marker in ["assistant:","user:","system:","tool:","<|","@","https://","http://","as an ai language model","as an ai assistant","chatgpt"] {
+        if std.text.contains(text,marker) {return false}
+    }
+    true
+}
+fn people_data(root:str) -> std.bytes.Bytes needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let t=lexicon(root)?
+    let dir="$root/.cache/post"
+    let idx=screen_index("$dir/prompts.tsv",t)?
+    let g=exclusions(root)?
+    add_holdout(root,t,mut g,true)?
+    for file in ["exam","choice-dev","dev","rl","human5"] {guard_prompts(mut g,"$dir/$file.jsonl")?}
+    for file in ["prompts","reserve"] {guard_prompts(mut g,"$root/.cache/v5/review/$file.jsonl")?}
+    let seen=std.Set.new<str>();let replies=std.Set.new<str>()
+    protect_capabilities(mut g,mut seen)?
+    let data=std.bytes.Bytes.new()
+    let rows=json_lines("$dir/raw/databricks-dolly-15k.jsonl")?
+    check(rows.len()==15011,"Incomplete human instruction source")?
+    let types=["brainstorming","classification","closed_qa","creative_writing","general_qa","information_extraction","open_qa","summarization"]
+    let count=[0u64;8];let tokens=0u64;let kept=0u64
+    for line in rows {
+        let msg=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Unreadable human instruction"}
+        let ask=std.text.trim(field(msg.root(),"instruction"))
+        let reply=std.text.trim(field(msg.root(),"response"))
+        let context=std.text.trim(field(msg.root(),"context"))
+        let kind=field(msg.root(),"category")
+        let tag=0u64
+        while tag<types.len() && types[tag]!=kind {tag+=1}
+        check(tag<types.len(),"Unknown instruction family")?
+        let raw=if context=="" {ask.clone()}else{"$ask\n\n$context"}
+        let q=chat_turn(raw)
+        let nk=std.text.lower(std.text.join(pieces(q)," "))
+        let ak=std.text.lower(std.text.join(pieces(reply)," "))
+        if ask.len()<8 || reply=="" || !clean_end(reply) || !admissible_request("$raw $reply") ||
+            seen.contains(nk) || seen.contains(std.text.lower(q)) || (ak.len()>16 && replies.contains(ak)) {continue}
+        if reply_shape(reply).loop_at>0 || text_match(mut g,"$q $reply",0)? {continue}
+        let x=encode_text(t,q)
+        let y=encode_text(t," $reply")
+        let n=x.len()+y.len()
+        if n>1024 || y.len()<2 || y.len()>512 || x.len()<3 {continue}
+        let all=x.clone()
+        for j in 1..y.len() {all.push(y[j])}
+        let valid=true
+        for j in 1..all.len() {if all[j]<16 {valid=false;break}}
+        if !valid || token_match(mut g,all.view_of(),false)? || prompt_overlap(t,idx,all.view_of()) {continue}
+        data.push_u16_le(x.len().to_u16());data.push_u16_le(n.to_u16())
+        for token in all {data.push_u16_le(token)}
+        data.push_u16_le(0)
+        let _=seen.insert(nk);let _=replies.insert(ak);tokens+=y.len();kept+=1;count[tag]+=1
+    }
+    for j in 0..types.len() {
+        check(count[j]>0,"Lost an entire human instruction category")?
+        log_line("${types[j]} n=${count[j]}")?
+    }
+    log_line("Human instructions accepted=$kept rejected=${rows.len()-kept} target_tokens=$tokens")?
+    data
+}
+
+fn prepare_lessons(root:str,human:bool) needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let name=if human {"writing5.pack"}else{"applied5.pack"}
+    let path="$root/.cache/post/$name"
+    let seal="$root/.cache/production/inputs/$name"
+    let a=if human {people_data(root)?}else{applied_data(root)?}
+    let b=if human {people_data(root)?}else{applied_data(root)?}
+    check(std.bytes.eq(a.view_of(),b.view_of()),"Non-deterministic lessons")?
+    if !has(path) {std.sys.Fs.write_atomic(path,a.view_of())?}
+    if !has(seal) {std.sys.Fs.write_atomic(seal,b.view_of())?}
+    check(plain_file(path)?.inode!=plain_file(seal)?.inode && equal_file(path,seal)? &&
+        std.bytes.eq(a.view_of(),std.sys.Fs.read(path)?.view_of()),"Invalid applied practice")?
+    log_line("Verified independent practice builds · ${a.view_of().len()} bytes")?
+}
+fn read_applied(a:Vec<u16>,mut d:Collection) fails {Problem} {
+    let pos=0u64
+    for op in 0..LESSON_TYPES {
+        let domain=if op<10 {2u64}else if op<12 {0u64}else if op<18 {1u64}else if op<21 {3u64}else if op<23 {4u64}else{5u64}
+        for _ in 0..lesson_count(op) {
+            check(pos+3u64<=a.len(),"Missing applied lesson")?
+            let cut=a[pos+1u64].to_u64()
+            let n=cut+a[pos+2u64].to_u64()
+            check(a[pos].to_u64()==domain && cut>2 && n>cut+1u64 && n<=256,"Bad lesson metadata")?
+            pos+=3
+            check(pos+n<=a.len() && a[pos]==0 && a[pos+n-1u64]==0,"Broken lesson framing")?
+            let start=d.words.len()
+            d.words.push(0)
+            for j in pos+1u64..pos+n-1u64 {
+                check(a[j]>=16,"Control token inside a lesson")?
+                d.words.push(a[j])
+            }
+            d.words.push(0)
+            let source=if domain==2 {0u64}else if domain==0 {2u64}else{1u64}
+            d.order.push(TuneSample {source,domain,start,response:cut,n})
+            pos+=n
+        }
+    }
+    check(pos==a.len(),"Extra training data after verified lessons")?
+}
+
+// Reserve exactly the same options and cu boundaries as the ranking arm.
+// These short continuation labels have no EOS in the sealed choice source.
+fn original_answer(mut b:TuneBatch,q:Alternative) fails {Problem} {
+    check(q.answer<q.options.len() && q.other_cut==0,"Bad direct choice")?
+    for j in 0..q.options.len() {
+        let ids:view Vec<u16> =q.options[j]
+        check(ids.len()>q.cut,"Missing choice response")?
+        let weight=if j==q.answer {8.0f32/(ids.len()-q.cut).to_f32()}else{0.0f32}
+        let before=b.targets
+        train_doc(mut b,ids.view_of(),q.cut,weight)?
+        if j!=q.answer {b.targets=before}
+    }
+}

@@ -7,7 +7,7 @@ const POST_COLS:str="targets\texamples\trollouts\trewarded\tmixed_groups\tgsm8k_
 const POST_FIELDS:u64=22
 @derive(std.Json)
 struct PostRecord {
-    caps:Vec<CapScore> = []
+    caps:Vec<CapScore> = [],dialogue:Vec<DialoguePoint> = []
     follow:Vec<InstructionScore> = []
     state:TuneState,rate:f64,scores:Vec<Result> = [],peer:Vec<Result> = []
     checks:Vec<Probe> = [],validation:Vec<Validation> = [],wiki:Language=Language {},frozen:Vec<str> = []
@@ -268,16 +268,26 @@ fn training_mix(s:TuneState) -> TrainingMix {
         if is_policy5(s.recipe) {mix.names=["GSM8K training","MATH training","Skills & code","Simulated tools"]}
         if adaptive(s.recipe) {mix.variable=true}
         else {mix.fixed=if four_draws(s.recipe) {4u64}else{8u64}}
-        mix.objective="Signed policy objective · mixed-reward groups"
+        let p=policy_study(s.recipe)
+        mix.objective=if p.mixed_only {"Policy + skill corrections within mixed updates"}else if p.math && p.skills {"Policy + math and skill corrections"}else if p.math {"Policy + math corrections"}
+            else if p.skills {"Policy + skill corrections"}else{"Signed policy objective · mixed-reward groups"}
+        if correction_policy(s.recipe) {mix.objective.push(" · 8255320 shared weights")}
         return mix
     }
     if s.stage!="sft" {return TrainingMix {}}
     let spec=sft_recipe(s.recipe) ?? return TrainingMix {}
     if spec.v5 {
-        let label=if spec.joint {"SFT + joint assignment"}else if spec.pairwise {"SFT + preferences"}else{"Domain-weighted SFT"}
+        let label=if spec.projection {"SFT + retention projection"}else if spec.originals && spec.rank {"SFT + ranked choices"}else if spec.originals {"SFT + direct choices"}else if spec.forks && spec.contrast {"SFT + repetition contrast"}else if spec.joint {"SFT + joint assignment"}else if spec.pairwise {"SFT + preferences"}else{"Domain-weighted SFT"}
         if spec.workspace>0 {
             let weights=workspace_count(spec.workspace)
-            label.push(if spec.workspace>=12 {" · $weights shared weights"}else{" · $weights adapter weights"})
+            let place=match spec.workspace {
+                14=>"readout"
+                15=>"final experts"
+                16=>"readout and final experts"
+                12|13=>"shared"
+                _=>"adapter"
+            }
+            label.push(" · $weights $place weights")
         }
         return TrainingMix {names:["Reasoning","Skills, code & tools","Language & QA","Fresh continuations"],objective:move label}
     }
@@ -292,7 +302,7 @@ fn training_mix(s:TuneState) -> TrainingMix {
 }
 @derive(std.Json)
 struct PostView {
-    caps:Vec<CapScore> = []
+    caps:Vec<CapScore> = [],dialogue:Vec<DialoguePoint> = []
     follow:Vec<InstructionScore> = [],mix:TrainingMix=TrainingMix {}
     planned:Vec<u64> = [],paused:bool=false,
     config:std.json.Value = .Null,schedule:Schedule=Schedule {},cuts:Vec<u64> = []
@@ -400,7 +410,7 @@ fn post_view(root:str,b:Book,view:str) -> Vec<PostView> needs {std.sys.Fs} {
         let key=identity("$root/runs/$id")
         let paired:Vec<f64> = []
         for r in p.peer {paired.push(observed(r))}
-        list.push(PostView {state:p.state.clone(),caps:p.caps.clone(),follow:p.follow.clone(),scores:p.scores.clone(),paired:move paired,checks:p.checks.clone(),validation:p.validation.clone(),wiki:p.wiki.clone(),frozen:p.frozen.clone(),name:id.clone(),title:"Chrysalis · ${p.state.stage}",
+        list.push(PostView {state:p.state.clone(),caps:p.caps.clone(),dialogue:p.dialogue.clone(),follow:p.follow.clone(),scores:p.scores.clone(),paired:move paired,checks:p.checks.clone(),validation:p.validation.clone(),wiki:p.wiki.clone(),frozen:p.frozen.clone(),name:id.clone(),title:"Chrysalis · ${p.state.stage}",
             rate:p.rate,deletionKey:if key!="" {key.clone()}else{b.key.clone()}})
     }
     for i in 0..list.len() {
@@ -461,8 +471,40 @@ fn post_parent(root:str,st:TuneState) needs {std.sys.Fs,std.sys.Env} fails {Prob
             }
         }
         if st.stage=="rl" && is_policy5(st.recipe) {
-            check(b.post[k].state.stage=="sft" && v5_fit(b.post[k]) && workspace_kind(b.post[k].state.recipe)==0 && cap_complete(b.post[k]) &&
-                !repeat5(b.post[k]),"Require the measured V5 supervised branch")?
+            let supervised:view PostRecord=b.post[k]
+            let kind=workspace_kind(supervised.state.recipe)
+            let direct=direct_policy(st.recipe)
+            check(supervised.state.stage=="sft" && (direct || v5_fit(supervised)) && cap_complete(supervised) &&
+                !repeat5(supervised),"Require the measured supervised branch")?
+            if direct {
+                check(kind==0 && st.parent==V5_WIDE && supervised.state.recipe=="v41-wide-u1503" &&
+                    supervised.state.step==1503 && supervised.state.parent==I_BASE,"Require the frozen V4.1 supervised checkpoint")?
+                if reteach(st.recipe) {
+                    let ready=false
+                    let reference=if policy_study(st.recipe).mixed_only {"v5-correct-direct-skills"}else{"v5-correct-direct-broad"}
+                    for prior in b.post {
+                        if prior.state.parent==V5_WIDE && prior.state.recipe==reference &&
+                            cap_complete(prior) && !prior.dialogue.is_empty() {ready=true}
+                    }
+                    check(ready,"First measure the matched direct control")?
+                }
+            }else if correction_policy(st.recipe) {
+                check(kind==13 && correction(supervised.state.recipe) && supervised.state.parent==V5_WIDE &&
+                    !supervised.dialogue.is_empty(),"Require the audited corrective SFT branch")?
+                if !std.text.ends_with(st.recipe,"-repeat") {
+                    check(k==correction_origin(b)?,"Use the declared corrective research parent")?
+                    if reteach(st.recipe) {
+                        let matched=false
+                        let previous=if practice_repair(st.recipe) {"v5-correct-ordered-math"}else{"v5-correct-broad"}
+                        for prior in b.post {
+                            if prior.state.parent==st.parent && prior.state.recipe==previous &&
+                                cap_complete(prior) && !prior.dialogue.is_empty() {matched=true}
+                        }
+                        check(matched,"Complete the matched preceding policy before extending supervision")?
+                    }
+                }
+                workspace_files(root,st.parent,supervised.state.recipe)?
+            }else {check(kind==0,"Require a full supervised checkpoint")?}
         }else if st.stage=="rl" && four_draws(st.recipe) {
             check(k==choose_private(b,true)? && b.post[k].state.stage=="sft" && instruction_branch(b,k) && !b.post[k].follow.is_empty() &&
                 b.post[k].checks.len()==4 && b.post[k].validation.len()==4 && release_origin(b,st.parent)==tune_index(b,I_BASE),
@@ -516,6 +558,7 @@ fn check_post_files(root:str,p:PostRecord) needs {std.sys.Fs} fails {Problem,std
     let _=plain_file("$dir/source/tune")?
     let _=plain_file("$dir/source/lib/libchcuda.so")?
     if workspace_kind(st.recipe)>0 {workspace_files(root,st.id,st.recipe)?}
+    if correction(st.recipe) {audit_correction(root,st)?}
     if fitted(st.stage) {
         let _=checkpoint_path(root,Row {run:id.clone(),engine:"native",protocol:RELEASE,checkpoint:"runs/$id/final"})?
         if st.stage=="rl" {let _=training_outcomes(root,st)?}
@@ -533,6 +576,12 @@ fn audit_post(root:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     for p in b.post {
         check_post_files(root,p)?
         let .Some(last)=stage_tail("$root/runs/${p.state.id}") else { fail .Invalid {msg:"Missing stage trace"} }
+        if last.stage=="sft" && correction(last.recipe) && sft_recipe(last.recipe)?.projection {
+            let x:view Signals=last.signal
+            check(x.replay_slots==last.slots && x.replay_targets>0 && x.replay_targets<last.targets &&
+                x.conflicts<=last.step && x.opposing>=0.0 && x.residual>=0.0 && finite(x.opposing) && finite(x.residual),
+                "Incomplete projection evidence")?
+        }
         if !p.checks.is_empty() || p.wiki.tokens>0 || !p.validation.is_empty() {
             // Replay the terminal schedule from the actual trainer evidence.
             let check_copy=PostRecord {state:last.clone(),rate:p.rate,scores:p.scores.clone()}
@@ -546,6 +595,11 @@ fn audit_post(root:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
                 let graded=cap_tally(lexicon(root)?,"$root/runs/${p.state.id}/cap5-${cap.split}.jsonl",p.state.id,cap.split)?
                 check(cap_description(graded)==cap_description(cap),"Capability evidence differs from the table")?
                 check_copy.caps.push(cap.clone())
+            }
+            for q in p.dialogue {
+                let v=dialogue_tally(root,lexicon(root)?,p.state,q.split,"$root/runs/${p.state.id}/dialogue-${q.split}.jsonl")?
+                check(dialogue_description(v)==dialogue_description(q),"Dialogue evidence differs from ledger")?
+                check_copy.dialogue.push(q.clone())
             }
             check(post_lines(check_copy,true)==post_lines(p,true),"Changed post-training checkpoint evidence")?
         }
@@ -595,6 +649,7 @@ fn post_lines(p:PostRecord,observe:bool) -> str {
     for q in p.checks {s.push(report_line(p.state,q));s.push("\n")}
     for q in p.follow {s.push(instruction_line(p.state,q));s.push("\n")}
     for q in p.caps {s.push(cap_line(p.state,q));s.push("\n")}
+    for q in p.dialogue {s.push(dialogue_line(p.state,q));s.push("\n")}
     if !p.peer.is_empty() {s.push(peer_line(p.state,p.peer));s.push("\n")}
     s
 }
@@ -624,6 +679,7 @@ fn validate_point(p:PostRecord,q:Probe) fails {Problem} {
     }
 }
 fn read_point(mut b:Book,r:Row,v:Vec<str>) fails {Problem} {
+    if std.text.starts_with(r.diag_state,"dialogue-") {read_dialogue(mut b,r,std.text.join(v,"\t"))?;return}
     if std.text.starts_with(r.diag_state,"cap5-") {read_cap(mut b,r,std.text.join(v,"\t"))?;return}
     if r.diag_state=="follow-dev" || r.diag_state=="follow-confirm" {
         read_instructions(mut b,r,std.text.join(v,"\t"))?
@@ -771,6 +827,10 @@ fn retire_post(root:str,id:str) needs {std.sys.Fs} fails {Problem,std.sys.IoErro
     let .Some(last)=stage_tail(path) else {fail .Invalid {msg:"Missing stage evidence"}}
     check(last.finished && last.id==id && last.step==s.step && last.targets==s.targets,"Incomplete stage")?
     check_post_files(root,p)?
+    if correction(s.recipe) {
+        check(cap_complete(p) && !p.dialogue.is_empty() && p.dialogue[0].split=="dev" &&
+            dialogue_ok(p.dialogue[0]),"Keep recovery until transfer and free responses are verified")?
+    }
     check(has("$path/resume/commit") && has("$path/resume.prev/commit"),"Not a rolling post-training pair")?
     release_buffers(path)?
     let _=checkpoint_path(root,Row{run:id.clone(),protocol:RELEASE,checkpoint:"runs/$id/final"})?

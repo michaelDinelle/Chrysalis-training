@@ -4,6 +4,7 @@ namespace lab
 // The selected recipe's TrainingMix identifies the source buckets.
 @derive(std.Json)
 struct Signals {
+    replay_slots:u64=0,replay_targets:u64=0,conflicts:u64=0,opposing:f64=0.0,residual:f64=0.0
     draws_by_size:Vec<u64> = []
     sources:Vec<u64> = [0u64,0u64,0u64,0u64],wins:Vec<u64> = [0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64],by_task:Vec<u64> = [0u64,0u64],passed:Vec<u64> = [0u64,0u64]
     ref_s:f64=0.0,drift:f64=0.0,traced:u64=0,grouped:u64=0,gen:u64=0,context:u64=0,cut:u64=0,parsed:u64=0,entropy:f64=0.0

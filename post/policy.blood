@@ -2,9 +2,40 @@ namespace lab
 
 // V5 keeps on-policy rollouts and the same optimizer. Extend the shared
 // verifier to program behavior and scoped training-only read transactions.
+// Hold the SFT starting point fixed to isolate whether a second
+// supervised phase is worth its training time and retention cost.
+// A single recipe controls source identity, coverage and which missed
+// groups receive training-only demonstrations. Sampling is independent.
+struct PolicyStudy {compact:bool=false,wide:bool=false,extended:bool=false,math:bool=false,skills:bool=false,mixed_only:bool=false}
+fn policy_study(s:str) -> PolicyStudy {
+    let name=std.text.strip_suffix(s,"-repeat") ?? s.clone()
+    match name {
+        "v5-correct-policy"=>PolicyStudy {compact:true}
+        "v5-correct-broad"=>PolicyStudy {compact:true,extended:true}
+        "v5-correct-reteach"|"v5-correct-ordered-math"=>PolicyStudy {compact:true,extended:true,math:true}
+        "v5-correct-repair-all"=>PolicyStudy {compact:true,extended:true,math:true,skills:true}
+        "v5-correct-direct-broad"=>PolicyStudy {compact:true,wide:true,extended:true}
+        "v5-correct-direct-math"=>PolicyStudy {compact:true,wide:true,extended:true,math:true}
+        "v5-correct-direct-skills"=>PolicyStudy {compact:true,wide:true,extended:true,skills:true}
+        "v5-correct-direct-coupled"=>PolicyStudy {compact:true,wide:true,extended:true,skills:true,mixed_only:true}
+        "v5-correct-direct"=>PolicyStudy {compact:true,wide:true,extended:true,math:true,skills:true}
+        _=>PolicyStudy {}
+    }
+}
+fn direct_policy(s:str) -> bool {policy_study(s).wide}
+fn practice_repair(s:str) -> bool {policy_study(s).skills}
+fn reteach(s:str) -> bool {let p=policy_study(s);p.math || p.skills}
+fn correction_policy(s:str) -> bool {policy_study(s).compact}
+fn all_problems(s:str) -> bool {policy_study(s).extended}
+fn policy_profile(recipe:str) -> str fails {Problem} {
+    check(is_policy5(recipe),"Unknown V5 policy treatment")?
+    let p=policy_study(recipe)
+    let source=if p.wide {V5_WIDE}else if p.compact {"shared"}else{"full"}
+    "${workspace_kind(recipe)} $source"
+}
 fn is_policy5(s:str) -> bool {
     let name=std.text.strip_suffix(s,"-repeat") ?? s.clone()
-    name=="v5-uniform" || name=="v5-adaptive" || name=="v5-length"
+    correction_policy(s) || name=="v5-uniform" || name=="v5-adaptive" || name=="v5-length"
 }
 fn adaptive(s:str) -> bool {
     s=="v41-adaptive" || std.text.starts_with(s,"v5-adaptive")
@@ -36,6 +67,7 @@ fn v5_requests(t:Lexicon,dir:str,math:Vec<ProblemSet>,recipe:str) -> Vec<Problem
             check(q.continuation.len()+CAP_NEXT<=2048,"Tool episode exceeds context")?
         }
         check(key!="" && k<26 && q.prompt.len()+64u64<=2048,"Broken policy prompt")?
+        if practice_repair(recipe) {attach_skill_lesson(t,mut q)?}
         skills.push(move q)
     }
     // Shuffle without inspecting the reward. Use a fixed sample of longer
@@ -48,10 +80,13 @@ fn v5_requests(t:Lexicon,dir:str,math:Vec<ProblemSet>,recipe:str) -> Vec<Problem
     shuffle_tuning(mut skills,seed)
     let out:Vec<ProblemSet> = []
     let x=0u64;let y=0u64
-    while x<skills.len() || y<512 {
+    let total=if all_problems(recipe) {math.len()}else{512u64}
+    let packet=if all_problems(recipe) {16u64}else{5u64}
+    check(math.len()>=total && total>=512,"Missing training problems")?
+    while x<skills.len() || y<total {
         let a=minn(skills.len(),x+30u64)
         while x<a {out.push(skills[x].clone());x+=1}
-        let b=minn(512u64,y+5u64)
+        let b=minn(total,y+packet)
         while y<b {out.push(math[indices[y]].clone());y+=1}
     }
     out
@@ -141,6 +176,24 @@ fn record_credit(mut st:TuneState,p:Draw,ref:[f32]) fails {Problem} {
 
 // Aggregate the exact receipt stream after revalidating its actor, prompt
 // schedule, seeds, model versions, tool calls, rewards and update boundaries.
+// Several request groups can share a single step. A packet that produces
+// no gradient has no step of its own, even when its update index recurs.
+fn update_sources(rows:Vec<Outcome>,lessons:Vec<bool>,count:u64) -> (u64,u64,u64) fails {Problem} {
+    check(rows.len()==lessons.len() && count<=rows.len(),"Invalid training evidence size")?
+    let mask=Vec.filled(count,0u64)
+    for r in rows {
+        check(r.prompt<lessons.len() && r.wins<=r.n,"Unrecognized rollout group")?
+        let actor=r.wins>0 && r.wins<r.n
+        let taught=lessons[r.prompt]
+        if !actor && !taught {continue}
+        check(r.update<count && (!taught || r.wins==0),"Invalid credited group")?
+        mask[r.update]|=if actor {1u64}else{2u64}
+    }
+    let kinds=[0u64;4]
+    for x in mask {kinds[x]+=1}
+    check(kinds[0]==0,"Optimizer step missing training evidence")?
+    (kinds[1],kinds[2],kinds[3])
+}
 fn report_policy(root:str,id:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let b=ledger(root)?
     let i=tune_index(b,id)
@@ -148,13 +201,19 @@ fn report_policy(root:str,id:str) needs {std.sys.Fs,std.sys.Stdio} fails {Proble
     let s:view TuneState=b.post[i].state
     let receipts=training_outcomes(root,s)?
     let q=policy_examples(lexicon(root)?,"$root/.cache/post",s.recipe)?
+    let supervised=credited_lessons(q,receipts,s.recipe)?
     let names=["reasoning","instructions","programming","tools"]
     let n=[0u64;4];let mixed=[0u64;4];let all=[0u64;4];let cost=[0u64;4]
     let draws=[0u64;4];let hits=[0u64;4]
+    let lessons=0u64;let labeled=0u64;let corrected=[0u64;4]
     let us=0u64
     for r in receipts {
         let task:view ProblemSet=q[r.prompt]
         let k=if !instruction_task(task) {0u64}else if task.task=="tool" {3u64}else if task.task=="skill" {1u64}else{2u64}
+        if supervised[r.prompt] {
+            let (_,credit)=lesson_size(task)?
+            lessons+=1;labeled+=credit;corrected[k]+=1
+        }
         n[k]+=1;cost[k]+=r.micros;draws[k]+=r.n;hits[k]+=r.wins
         if r.wins>0 && r.wins<r.n {mixed[k]+=1}
         if r.wins==r.n {all[k]+=1}
@@ -164,8 +223,125 @@ fn report_policy(root:str,id:str) needs {std.sys.Fs,std.sys.Stdio} fails {Proble
     check(live.id==id && live.samples==s.samples && live.signal.gen==live.signal.traced &&
         std.f64.abs(us.to_f64()-live.signal.gen_s*1e6)<=s.seen.to_f64()+1.0,"Unaccounted policy time or tokens")?
     log_line("$id ${s.recipe} updates=${s.step} mixed=${s.groups} prompts=${s.seen} draws=${s.samples} generated=${live.signal.gen} tokens/s=${fix(live.signal.gen.to_f64()/live.signal.gen_s,1)}")?
+    let (actor,only,joint)=update_sources(receipts,supervised,s.step)?
+    log_line("Update sources policy_only=$actor demonstration_only=$only both=$joint")?
+    if reteach(s.recipe) {log_line("Supervised repairs=$lessons additional_targets=$labeled math=${corrected[0]} instruction=${corrected[1]} program=${corrected[2]} tool=${corrected[3]}")?}
     for j in 0..4u64 {
         let seconds=cost[j].to_f64()/1e6
         log_line("${names[j]} reward=${hits[j]}/${draws[j]} zero=${n[j]-mixed[j]-all[j]} mixed=${mixed[j]} perfect=${all[j]} estimated_s=${fix(seconds,3)} useful/s=${fix(ratio(mixed[j].to_f64(),seconds),3)}")?
+    }
+}
+
+// A training-only solution may supply a supervised example after every
+// sampled answer missed. No example, target or hint enters generation.
+// Preserve the ordinary on-policy rewards and probabilities verbatim.
+fn teaches(q:ProblemSet,wins:u64) -> bool {
+    wins==0 && !q.lesson.is_empty() && (!instruction_task(q) || q.task=="program" || q.task=="trace" || q.task=="tool" || q.task=="skill")
+}
+fn attach_solutions(t:Lexicon,path:str,mut math:Vec<ProblemSet>) needs {std.sys.Fs} fails {Problem} {
+    let rows=json_lines(path)?
+    check(rows.len()==math.len() && std.text.ends_with(path,"/rl.clean"),"Wrong recovery source")?
+    let used=0u64
+    for i in 0..rows.len() {
+        let doc=std.json.Doc.parse(rows[i]) ?? fail .Invalid {msg:"Unreadable training solution"}
+        let row=doc.root()
+        let name=field(row,"kind")
+        let (prompt,answer)=instruction(row)
+        check((name=="math" || name=="gsm") && math[i].lesson.is_empty() && !instruction_task(math[i]),"Expected original math training data")?
+        if prompt=="" || answer=="" {continue}
+        let seq=encode_text(t,prompt)
+        check(seq==math[i].prompt,"Training request changed by attaching a solution")?
+        let y=encode_text(t,answer)
+        if y.len()<2 || y.len()>512 || seq.len()+y.len()>2048 {continue}
+        let safe=true
+        for j in 1..y.len() {if y[j]<16 {safe=false;break};seq.push(y[j])}
+        if !safe {continue}
+        let decoded_answer=decoded(t,seq.slice(math[i].prompt.len(),seq.len()),true)
+        if reward_answer(decoded_answer,true)!=math[i].key || reply_shape(decoded_answer).loop_at!=0 {continue}
+        seq.push(0)
+        math[i].lesson=move seq;used+=1
+    }
+    check(used>0,"No verified supervised recovery examples")?
+}
+fn teach_missing(mut b:TuneBatch,q:ProblemSet,wins:u64,k:u64) fails {Problem} {
+    if !teaches(q,wins) {return}
+    check(k==4,"Corrections require a fixed four-draw comparison")?
+    let _=lesson_size(q)?
+    train_doc(mut b,q.lesson.view_of(),q.prompt.len(),1.0f32/k.to_f32())?
+    if !q.follow_lesson.is_empty() {
+        train_doc(mut b,q.follow_lesson.view_of(),q.continuation.len(),1.0f32/k.to_f32())?
+    }
+}
+
+// Every repair fits inside the four unused training trajectories. For
+// two-turn reads the observation itself remains completely masked.
+fn lesson_size(q:ProblemSet) -> (u64,u64) fails {Problem} {
+    let cut=q.prompt.len();let n=q.lesson.len()
+    let cap=if instruction_task(q) {request_limit(q)}else{512u64}
+    check(cut>0 && n>cut+1u64 && n<=2048 && n<=cut+cap && q.lesson[n-1u64]==0 &&
+        q.lesson.slice(0,cut)==q.prompt,"Invalid masked correction")?
+    if q.call=="" {
+        check(q.follow_lesson.is_empty(),"Unexpected follow-up target")?
+        return (n,n-cut)
+    }
+    let start=q.continuation.len();let length=q.follow_lesson.len()
+    check(start>0 && length>start+1u64 && length<=2048 && length<=start+CAP_NEXT && q.follow_lesson[length-1u64]==0 &&
+        q.follow_lesson.slice(0,start)==q.continuation,"Observation changed during training correction")?
+    (n+length,n-cut+length-start)
+}
+fn solved_turn(t:Lexicon,request:Vec<u16>,answer:str) -> Vec<u16> fails {Problem} {
+    let tokens=encode_text(t," $answer")
+    let out=request.clone()
+    check(tokens.len()>1 && tokens[0]==0,"Malformed training target")?
+    for j in 1..tokens.len() {check(tokens[j]>=16,"Invalid action token")?;out.push(tokens[j])}
+    out.push(0)
+    out
+}
+fn attach_skill_lesson(t:Lexicon,mut q:ProblemSet) fails {Problem} {
+    check(instruction_task(q) && q.family>=32 && q.family<32u64+V5_DRILLS && q.lesson.is_empty() &&
+        q.follow_lesson.is_empty() && q.key!="","Expected a fresh training-only skill")?
+    let a=if q.call!="" {q.call.clone()}else{q.key.clone()}
+    q.lesson=solved_turn(t,q.prompt,a)?
+    if q.call=="" {
+        check(policy_reply(t,q,q.lesson.slice(q.prompt.len(),q.lesson.len())),"Training skill failed its own verifier")?
+    }else{
+        check(request_earned(t,q.lesson.slice(q.prompt.len(),q.lesson.len()),q.call),"Training command failed verification")?
+        q.follow_lesson=solved_turn(t,q.continuation,q.key)?
+        check(policy_reply(t,q,q.follow_lesson.slice(q.continuation.len(),q.follow_lesson.len())),"Training read failed verification")?
+    }
+    let _=lesson_size(q)?
+}
+
+// The coupled arm allows a demonstration to join a real policy update.
+// Never add a demonstration-only step. Rebuild the same decision using
+// the original wave boundaries, including after a recovery.
+fn credited_lessons(q:Vec<ProblemSet>,rows:Vec<Outcome>,recipe:str) -> Vec<bool> fails {Problem} {
+    let credit=Vec.filled(rows.len(),false)
+    if !reteach(recipe) {return credit}
+    let h=Allocation {}
+    let mixed_only=policy_study(recipe).mixed_only
+    check(four_draws(recipe) && !adaptive(recipe),"Reconstruct only fixed repair packets")?
+    let start=0u64
+    while start<rows.len() {
+        let w=policy_wave(q,start,recipe,h)?
+        check(w.end<=rows.len(),"Incomplete signed update packet")?
+        let mixed=false
+        for j in start..w.end {
+            let row:view Outcome=rows[j]
+            check(j==row.prompt && row.n==w.takes[j-start],"Repair order or sampling changed")?
+            if row.wins>0 && row.wins<row.n {mixed=true}
+        }
+        if !mixed_only || mixed {
+            for j in start..w.end {credit[j]=teaches(q[j],rows[j].wins)}
+        }
+        start=w.end
+    }
+    credit
+}
+fn append_repairs(mut batch:TuneBatch,questions:Vec<ProblemSet>,start:u64,w:Wave,wins:Vec<u64>,mixed_only:bool) fails {Problem} {
+    check(w.end<=questions.len() && start+wins.len()==w.end && w.takes.len()==wins.len(),"Misaligned repair wave")?
+    if mixed_only && batch.targets==0 {return}
+    for j in start..w.end {
+        teach_missing(mut batch,questions[j],wins[j-start],w.takes[j-start])?
     }
 }

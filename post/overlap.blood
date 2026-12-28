@@ -23,7 +23,14 @@ fn remember_span(mut idx:SpanIndex,ids:[u16]) fails {Problem} {
     }
     idx.prompts.push(move data)
 }
+// The strict path fails on the first match. Only an unmeasured candidate
+// pool may collect hits. Scan its final selection again in strict mode.
 fn contains_span(idx:SpanIndex,b:[u8]) -> bool {
+    let strict:Vec<bool> = []
+    mark_spans(idx,b,mut strict)
+}
+fn mark_spans(idx:SpanIndex,b:[u8],mut reject:Vec<bool>) -> bool {
+    let found=false
     let i=0u64
     while i+16u64<=b.len() {
         let k=idx.bucket[span_key(b,i)]
@@ -33,15 +40,18 @@ fn contains_span(idx:SpanIndex,b:[u8]) -> bool {
             if i>=off {
                 let start=i-off
                 let seq=idx.prompts[idx.refs[j]].view_of()
-                if start+seq.len()<=b.len() && std.bytes.eq(seq,b[start..start+seq.len()]) {return true}
+                if start+seq.len()<=b.len() && std.bytes.eq(seq,b[start..start+seq.len()]) {
+                    if reject.is_empty() {return true}
+                    reject[idx.refs[j]]=true;found=true
+                }
             }
             k=idx.links[j]
         }
         i+=8
     }
-    false
+    found
 }
-fn screen_spans(idx:SpanIndex,path:str) -> u64 needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+fn screen_spans(idx:SpanIndex,path:str,mut reject:Vec<bool>) -> u64 needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     let st=plain_file(path)?
     let f=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
     defer {std.sys.Fs.close(move f) ?? ()}
@@ -50,7 +60,7 @@ fn screen_spans(idx:SpanIndex,path:str) -> u64 needs {std.sys.Fs} fails {Problem
     let at=0u64
     while at<st.len {
         exactly(f,at,minn(st.len-at,chunk+512u64),mut block)?
-        check(!contains_span(idx,block.view_of()),"Exact held-out question in $path at block $at")?
+        check(!mark_spans(idx,block.view_of(),mut reject) || !reject.is_empty(),"Exact held-out question in $path at block $at")?
         at+=chunk
     }
     let after=plain_file(path)?
@@ -91,19 +101,46 @@ fn compare_packs(working:Vec<str>,witness:Vec<str>) fails {Problem} {
     }
 }
 fn screen_document(idx:SpanIndex,seq:[u16]) fails {Problem} {
+    let strict:Vec<bool> = []
+    check_document(idx,seq,mut strict)?
+}
+fn check_document(idx:SpanIndex,seq:[u16],mut reject:Vec<bool>) fails {Problem} {
     let buf=std.bytes.Bytes.with_capacity(seq.len()*2u64)
     for v in seq {buf.push_u16_le(v)}
-    check(!contains_span(idx,buf.view_of()),"Transfer request in a composed training document")?
+    check(!mark_spans(idx,buf.view_of(),mut reject) || !reject.is_empty(),"Transfer request in a composed training document")?
 }
-fn screen_composed(root:str,t:Lexicon,idx:SpanIndex) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+fn screen_composed(root:str,t:Lexicon,idx:SpanIndex,mut reject:Vec<bool>) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let dir="$root/.cache/post"
     let questions=problems(t,"$dir/rl.clean",false)?
-    for q in questions {screen_document(idx,q.prompt.view_of())?}
+    attach_solutions(t,"$dir/rl.clean",mut questions)?
+    let lessons=0u64
+    for q in questions {
+        check_document(idx,q.prompt.view_of(),mut reject)?
+        if !q.lesson.is_empty() {check_document(idx,q.lesson.view_of(),mut reject)?;lessons+=1}
+    }
+    log_line("Screened $lessons complete training-only worked solutions")?
+    let skills=v5_requests(t,dir,questions,"v5-correct-repair-all")?
+    let first=0u64;let follow=0u64
+    for s in skills {
+        if !instruction_task(s) {continue}
+        check_document(idx,s.lesson.view_of(),mut reject)?;first+=1
+        if s.call!="" {check_document(idx,s.follow_lesson.view_of(),mut reject)?;follow+=1}
+    }
+    check(first>0 && follow>0,"Missing complete training actions")?
+    log_line("Reviewed $first training skill documents and $follow read results")?
     let d=Collection {};let choices=0u64
     training_options(t,dir,mut d)?
     for a in d.alternatives {
-        for seq in a.options {screen_document(idx,seq.view_of())?;choices+=1}
+        for seq in a.options {check_document(idx,seq.view_of(),mut reject)?;choices+=1}
     }
+    let answers=Collection {}
+    bind_options(dir,mut answers,false)?
+    let pairs=0u64
+    for a in answers.alternatives {
+        for seq in a.options {check_document(idx,seq.view_of(),mut reject)?;pairs+=1}
+    }
+    check(pairs==4u64*BINDING_KINDS*BINDING_COUNT,"Unscreened assembled assignments")?
+    log_line("Checked $pairs complete factual and counterfactual combinations")?
     let inputs=Collection {}
     read_pack(mut inputs,"$dir/source.pack",0,1)?
     read_pack(mut inputs,"$dir/language5.pack",2,1)?
@@ -112,7 +149,7 @@ fn screen_composed(root:str,t:Lexicon,idx:SpanIndex) needs {std.sys.Fs,std.sys.S
     let rephrased=0u64
     for x in inputs.order {
         if x.start>=start {
-            screen_document(idx,inputs.words.slice(x.start,x.start+x.n))?
+            check_document(idx,inputs.words.slice(x.start,x.start+x.n),mut reject)?
             rephrased+=1
         }
     }
@@ -120,6 +157,11 @@ fn screen_composed(root:str,t:Lexicon,idx:SpanIndex) needs {std.sys.Fs,std.sys.S
     log_line("Also screened ${questions.len()} training math requests, $choices completed alternatives and $rephrased reframed documents")?
 }
 fn scan_holdouts(root:str,idx:SpanIndex) needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let strict:Vec<bool> = []
+    scan_inputs(root,idx,mut strict)?
+}
+fn scan_inputs(root:str,idx:SpanIndex,mut reject:Vec<bool>) needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {Problem,std.sys.IoError} {
+    check(reject.is_empty() || reject.len()==idx.prompts.len(),"Screen exclusion size differs from request count")?
     let post="$root/.cache/post";let reference="$root/.cache/production/inputs"
     let witness=listing(reference)?
     compare_packs(listing(post)?,witness)?
@@ -135,16 +177,16 @@ fn scan_holdouts(root:str,idx:SpanIndex) needs {std.sys.Fs,std.sys.Stdio,std.sys
         check(plain_file("$root/data/v4/${src.name}/val.bin")?.len==2u64*32u64*row_span("val"),"Missing validation pool")?
     }
     check(!idx.prompts.is_empty(),"No requests to screen")?
-    screen_composed(root,lexicon(root)?,idx)?
+    screen_composed(root,lexicon(root)?,idx,mut reject)?
     let visited=0u64;let bytes=0u64
     for dir in ["data/v4",".cache/production/extra",".cache/post"] {
         for name in listing("$root/$dir")? {
             let path="$root/$dir/$name"
             if dir==".cache/post" {
-                if std.text.ends_with(name,".pack") {bytes+=screen_spans(idx,path)?;visited+=1}
+                if std.text.ends_with(name,".pack") {bytes+=screen_spans(idx,path,mut reject)?;visited+=1}
             }else{
                 for file in listing(path)? {
-                    if std.text.ends_with(file,".bin") {bytes+=screen_spans(idx,"$path/$file")?;visited+=1}
+                    if std.text.ends_with(file,".bin") {bytes+=screen_spans(idx,"$path/$file",mut reject)?;visited+=1}
                 }
             }
         }
@@ -177,4 +219,18 @@ test "transfer screening refuses missing packs despite substitute names and coun
     remember_span(mut idx,row.view_of())?
     assert try {screen_document(idx,row.view_of())?;false} catch {_=>true}
     screen_document(idx,row.slice(0,row.len()-1u64))?
+}
+
+test "the reserve filter catches every hit including shared token prefixes, and final enforcement stays strict" {
+    let idx=SpanIndex {}
+    let a:Vec<u16> = [224u16,41,19,22,91,44,58,18,67,61,17]
+    let b=a.clone();b[10]=43
+    let c=b.clone();c[10]=42
+    for v in [a.clone(),b.clone(),c.clone()] {remember_span(mut idx,v.view_of())?}
+    let seq=a.clone();seq.push(133);for k in b {seq.push(k)}
+    let seen=Vec.filled(3u64,false)
+    check_document(idx,seq.view_of(),mut seen)?
+    assert seen==[true,true,false]
+    assert try {screen_document(idx,seq.view_of())?;false} catch {_=>true}
+    screen_document(idx,c.slice(0,c.len()-1u64))?
 }

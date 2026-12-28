@@ -278,6 +278,7 @@ layer ReadOnlyFixture:Post {
     fn resume_post() -> i32 {-1}
     fn restored() -> i32 {-1}
     fn restore(mut state:[u64]) -> i32 {-1}
+    fn constrained(ids:[i32],cu:[i32],w:[f32],keep:[f32],tick:i32,rate:f32,mut info:[f64]) -> i32 {-1}
     fn step(ids:[i32],cu:[i32],w:[f32],tick:i32,rate:f32,mut info:[f64]) -> i32 {-1}
     fn sample(ids:[i32],cu:[i32],seeds:[i32],temp:f32,mut out:[i32]) -> i32 {for i in 0..out.len() {out[i]=0};0}
     fn score(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32 {for i in 0..loss.len() {loss[i]=3.0f32};0}

@@ -35,7 +35,7 @@
          if(action==0){
              if(observation>=2)exchange();
              observation=0;return;
-@@ -77,6 +79,8 @@
+@@ -77,13 +79,14 @@
          require(!out.empty(),"missing output path");
          size_t capacity;CUDA1(cudaMemGetInfo(&available,&capacity));
          initialize(mode>=3,mode==3);
@@ -44,7 +44,15 @@
          stats=permanent.get<float>(8);
          string parent_path=getenv1("CH_POLICY_REF");
          if(mode==3&&!parent_path.empty()){
-@@ -98,8 +102,8 @@
+             reference=std::make_unique<Params>();
+             reference->init(false);
+-            reference->load(parent_path+"/model.safetensors",s);
+-            reference->sync(s);
++            work::adapter->policy(*this,*reference,parent_path);
+         }
+         if(mode>=4){
+             require(prefixes,"prefix table required");
+@@ -98,8 +101,8 @@
          string h=getenv1("CH_AT");
          if(mode==5||resume_post)restored=recovery::choose(source,mode==5);
          string path=source+(restored>=0?(restored?"/resume.prev":"/resume"):mode==3?"":h.empty()?"/final":"/at-"+h);
@@ -55,7 +63,7 @@
          if(mode==5){
              moments<false>(*this,average,path);
              require(v3_data_load(&feed.d,(path+"/sampler").c_str())==0,"sampler state");
-@@ -131,8 +135,8 @@
+@@ -131,8 +134,8 @@
          if(recovery_save){
              auto host=root/"recovery.next";
              require(!fs::is_symlink(host)&&fs::is_regular_file(host),"missing controller checkpoint");
@@ -66,7 +74,7 @@
              if(mode>=4)require(!v3_data_save(&feed.d,(stage/"sampler").c_str()),"sampler write failed");
              fs::copy_file(host,stage/"host");
              recovery::seal(stage,counts[0],mode>=4);
-@@ -143,7 +147,7 @@
+@@ -143,7 +146,7 @@
                  fs::create_hard_link(committed/"model.safetensors",stage/"model.safetensors");
                  fs::create_hard_link(committed/"meta.json",stage/"meta.json");
              }else{
@@ -75,7 +83,7 @@
                  recovery::Handle(stage/"model.safetensors").sync();
                  recovery::Handle(stage/"meta.json").sync();
              }
-@@ -189,6 +193,7 @@
+@@ -189,6 +192,7 @@
          }
          require(scale>0,"no learning signal");
          for(int j=0;j<nt;j++)credit[j]=float(w[j]*n/scale);
@@ -83,18 +91,42 @@
          upload(y,label.data(),n,s);
          clear(stats,8,s);
          forward();
-@@ -197,9 +202,8 @@
+@@ -197,9 +201,9 @@
          auto* weight=tmp.get<float>(n);upload(weight,credit.data(),n,s);
          Task task{};task.metrics=stats;task.credit=weight;
          auto* dh=cost(*this,task);
 -        backward(dh);
 +        work::adapter->backward(*this,dh,tick,lr,stats);
++        if(work::adapter->capturing)return;
          tmp.at=0;
 -        optimize(*this,Rates{tick,1,0,lr,.5f,true},stats);
          auto v=download(stats,2,s);
          require(std::isfinite(v[0])&&std::isfinite(v[1]),"nonfinite post-training update");
          result[0]=v[0];result[1]=v[1];step=tick;
-@@ -319,6 +323,6 @@
+@@ -263,6 +267,22 @@
+ int ch_update(const int* ids,int n,const int* cu,int k,const float* w,int tick,float lr,double* info){
+     return guard([=]{active->learn(ids,n,cu,k,w,tick,lr,info);});
+ }
++int ch_workspace_project(const int* x,int n,const int* cu,int k,const float* labels,const float* retention,int tick,float lr,double* info){
++    return guard([=]{
++        require(active&&work::adapter,"missing projection worker");
++        auto& a=*work::adapter;
++        require(active&&a.profile==13&&!a.project&&!a.capturing&&retention&&labels&&info,"projection mode");
++        double scratch[2]{};
++        try{
++            a.capturing=true;
++            active->learn(x,n,cu,k,retention,tick,lr,scratch);
++            a.capturing=false;a.project=true;
++            active->learn(x,n,cu,k,labels,tick,lr,info);
++            info[2]=a.before;info[3]=a.after;
++        }catch(...){a.capturing=false;a.project=false;throw;}
++        a.project=false;
++    });
++}
+ int ch_logits(const int* ids,int n,float* output){
+     return guard([=]{int cu[]={0,n};active->sample_batch(ids,n,cu,1,nullptr,0,nullptr,nullptr,output);});
+ }
+@@ -319,6 +339,6 @@
          fs::rename(output.string()+".pending",output);
      });
  }
@@ -102,3 +134,348 @@
 +int ch_close(){active.reset();work::adapter.reset();return 0;}
  }
  }
+--- a/grad.cuh
++++ b/grad.cuh
+@@ -14,13 +14,25 @@
+     if(add)vector_add<<<divup(n*a.c),256,0,s>>>(dx,z,n*a.c);
+ }
++// Each final gradient has one writer. The eight row slices always
++// accumulate in the same order, including when an edge tile is partial.
++__device__ inline float fold_y(float v){
++    __shared__ float part[8][32];
++    int x=threadIdx.x,y=threadIdx.y;
++    part[y][x]=v;__syncthreads();
++    if(!y){
++        #pragma unroll
++        for(int i=1;i<8;i++)v+=part[i][x];
++    }
++    return v;
++}
+ template<class T> __global__ void reduce_columns(const T* x,float* out,int rows,int d){
+-    int j=blockIdx.x*blockDim.x+threadIdx.x;
+-    if(j>=d)return;
++    int j=blockIdx.x*32+threadIdx.x;
+     float sum=0;
+-    for(int i=blockIdx.y;i<rows;i+=gridDim.y)sum+=float(x[i*d+j]);
+-    atomicAdd(&out[j],sum);
++    if(j<d)for(int i=threadIdx.y;i<rows;i+=8)sum+=float(x[i*d+j]);
++    sum=fold_y(sum);
++    if(!threadIdx.y&&j<d)out[j]+=sum;
+ }
+ template<class T> void reduce(Context& c,const T* x,float* out,int r,int cols){
+-    reduce_columns<<<dim3(divup(cols,128),std::min(r,384)),128,0,c.s>>>(x,out,r,cols);
++    reduce_columns<<<divup(cols,32),dim3(32,8),0,c.s>>>(x,out,r,cols);
+ }
+ __global__ void act_back(const B* x,B* dy,int n,bool square){
+@@ -48,11 +60,4 @@
+     dg[i]=B(float(B(float(dy[i])*h[i]*scale))*a*(1-a));
+ }
+-__global__ void reduce_norm_grad(const float* rows,float* sum,int cols,int n){
+-    int j=blockIdx.x*blockDim.x+threadIdx.x;
+-    if(j>=cols)return;
+-    float v=0;
+-    for(int t=blockIdx.y;t<n;t+=gridDim.y)v+=rows[t*cols+j];
+-    atomicAdd(sum+j,v);
+-}
+ template<int C>
+ void norm_backward(Context& c,const B* x,Param& w,const float* dy,const B* extra,B* dx,int n){
+@@ -105,5 +110,12 @@
+         dx[p]=T(b);
+     }
+-    for(int k=0;k<4;k++)atomicAdd(dw+D*k+j,sums[k]);
++    for(int k=0;k<4;k++)dw[blockIdx.x*(4*D)+D*k+j]=sums[k];
++}
++template<class T> void canon_grad(Context& c,const T* x,const float* w,const T* dy,T* dx,float* dw){
++    Scope temp(c.tmp);
++    int blocks=std::min(c.n,384);
++    float* parts=c.tmp.get<float>(blocks*4*D);
++    canon_back<<<blocks,D,0,c.s>>>(x,c.pos,w,dy,dx,parts,c.n);
++    reduce(c,parts,dw,blocks,4*D);
+ }
+ __global__ void conv_back(const B* x,const int* pos,const float* w,const B* dy,B* dx,float* grad,int n){
+@@ -121,5 +133,5 @@
+         dx[row]=B(val);
+     }
+-    for(int l=0;l<4;l++)atomicAdd(grad+j*4+l,f[l]);
++    for(int l=0;l<4;l++)grad[blockIdx.y*1536*4+j*4+l]=f[l];
+ }
+ __global__ void conv_derivative(const B* x,const int* pos,const float* w,B* dy,int n){
+@@ -157,5 +169,5 @@
+     db[i]=B(float(db[i])*f*(1.f-f));
+     da[i]=B(da0);
+-    atomicAdd(dt+i%H,da0);atomicAdd(dal+i%H,p*(v>20.f?v:log1pf(expf(v))));
++    dt[i]=da0;dal[i]=p*(v>20.f?v:log1pf(expf(v)));
+ }
+ void delta_adjoint(Context& c,const string& t,Delta& d,B* source,B* dq,B* dk,B* dv,B* dg,B* db){
+@@ -203,5 +215,7 @@
+         }
+         delta_adjoint(c,t,*this,dout,dq,dk,dv,dg,db);
+-        delta_derivative<<<divup(n*H),256,0,s>>>(a,b,c[t+"A_log"].w,c[t+"dt_bias"].w,dg,db,da,c[t+"A_log"].g,c[t+"dt_bias"].g,n);
++        float* dal=c.tmp.get<float>(n*H);float* dt=c.tmp.get<float>(n*H);
++        delta_derivative<<<divup(n*H),256,0,s>>>(a,b,c[t+"A_log"].w,c[t+"dt_bias"].w,dg,db,da,dal,dt,n);
++        reduce(c,dal,c[t+"A_log"].g,n,H);reduce(c,dt,c[t+"dt_bias"].g,n,H);
+     }
+     c.back(c[t+"b.weight"],x,db,dx,true);c.back(c[t+"a.weight"],x,da,dx,true);
+@@ -210,5 +224,7 @@
+     auto& w=c[t+"conv.weight"];
+     conv_derivative<<<divup(n*1536),256,0,s>>>(raw,c.pos,w.w,dw,n);
+-    conv_back<<<dim3(6,256),256,0,s>>>(raw,c.pos,w.w,dw,dr,w.g,n);
++    auto* parts=c.tmp.get<float>(256*4*1536);
++    conv_back<<<dim3(6,256),256,0,s>>>(raw,c.pos,w.w,dw,dr,parts,n);
++    reduce(c,parts,w.g,256,4*1536);
+     c.back(c[t+"qkv.weight"],x,dr,dx,true);
+     return dx;
+--- a/routed.cuh
++++ b/routed.cuh
+@@ -70,5 +70,5 @@
+     dgate[t]=B(float(B(g*x))*b*(1.f-b));
+     float delta=-total(p*x)*(1.f-a);
+-    if(!j)atomicAdd(dsink+h%H,delta);
++    if(!j)dsink[h]=delta;
+ }
+ __global__ void unrotate(const B* source,const B* key,const float* qn,const float* kn,
+@@ -143,5 +143,7 @@
+     B* dgate=temp(512),*dout=temp(512);
+     auto& sink=c[t+"sink"];
+-    reverse_sink<<<n*4,K,0,s>>>(out,lse,sink.w,gate,d0,dgate,dout,sink.g);
++    auto* partial_sink=c.tmp.get<float>(n*H);
++    reverse_sink<<<n*H,K,0,s>>>(out,lse,sink.w,gate,d0,dgate,dout,partial_sink);
++    reduce(c,partial_sink,sink.g,n,H);
+     c.back(c[t+"gate.weight"],x,dgate,dx);
+     B *dq=temp(512),*dk=temp(D),*dv=temp(D);
+@@ -154,5 +156,5 @@
+     slices<<<n,D,0,s>>>(raw,nullptr,dv,selected,dall);
+     auto& w=c[t+"canon.w"];
+-    canon_back<<<std::min(384,n),D,0,s>>>(selected,c.pos,w.w,dkey,dlocal,w.g,n);
++    canon_grad(c,selected,w.w,dkey,dlocal,w.g);
+     slices<<<n,D,0,s>>>(raw,dlocal,nullptr,nullptr,dall);
+     c.back(c[t+"qkv.weight"],x,dall,dx,true);
+--- a/depth_grad.cuh
++++ b/depth_grad.cuh
+@@ -4,5 +4,29 @@
+ // Keep the gradient path through each delayed residual and through the
+ // log-normalizer of the second query. Only source gradients round to BF16.
++// Partial rows store the first query, the read weights, bias and scale,
++// then either the keep query and its scalars or the second query.
++constexpr int DualStride=12*D+8;
++__device__ inline void partial_dual(Dual& d,float* x){
++    d.q=x;d.w=x+2*D;d.bias=x+10*D;d.sc=x+10*D+4;
++    d.keep=x+10*D+6;d.kb=x+12*D+6;d.ks=x+12*D+7;
++}
++enum DualPass { LastRead,SecondRead,LayerRead };
++template<DualPass P> __global__ void fold_dual(const float* rows,int n,Dual d,Dual other){
++    int j=blockIdx.x*32+threadIdx.x;
++    constexpr int cols=P==LastRead?2*D:P==LayerRead?DualStride-2:DualStride;
++    float x=0;
++    if(j<cols)for(int i=threadIdx.y;i<n;i+=8)x+=rows[i*DualStride+j];
++    x=fold_y(x);
++    if(threadIdx.y || j>=cols)return;
++    if(j<2*D)d.q[j]+=x;
++    else if(j<10*D)d.w[j-2*D]+=x;
++    else if(j<10*D+4)d.bias[j-10*D]+=x;
++    else if(j<10*D+6)d.sc[j-10*D-4]+=x;
++    else if(j<12*D+6)(P==LayerRead?other.q:d.keep)[j-10*D-6]+=x;
++    else if(j==12*D+6)d.kb[0]+=x;
++    else d.ks[0]+=x;
++}
+ struct ReadGrad {
++    float bias=0,scale=0;
+     float dw[4][2]{};
+     __device__ void apply(Dual w,Dual d,const float* st,float x,float y,float dx,const float* db,float& gx,float& gy){
+@@ -23,9 +47,11 @@
+         #pragma unroll
+         for(int k=0;k<4;k++){gx+=u[k]*w.w[2*k*D+j];gy+=u[k]*w.w[(2*k+1)*D+j];}
+-        if(j<4)atomicAdd(d.bias+j,g[j]);
+-        if(j<2)atomicAdd(d.sc+j,g[2*j]*st[2*j+1]+g[2*j+1]*st[2*j+2]);
++        if(j<4)bias+=g[j];
++        if(j<2)scale+=g[2*j]*st[2*j+1]+g[2*j+1]*st[2*j+2];
+     }
+-    __device__ void commit(float* dst){
+-        for(int k=0;k<4;k++)for(int s=0;s<2;s++)atomicAdd(dst+(2*k+s)*D+threadIdx.x,dw[k][s]);
++    __device__ void commit(Dual d){
++        if(threadIdx.x<4)d.bias[threadIdx.x]=bias;
++        if(threadIdx.x<2)d.sc[threadIdx.x]=scale;
++        for(int k=0;k<4;k++)for(int s=0;s<2;s++)d.w[(2*k+s)*D+threadIdx.x]=dw[k][s];
+     }
+ };
+@@ -54,5 +80,6 @@
+     }
+ }
+-__global__ void second_back(Depth h,const B* mix,Dual w,Dual d,const B* dx,Adj g,int n){
++__global__ void second_back(Depth h,const B* mix,Dual w,Dual d,const B* dx,Adj g,int n,float* parts){
++    partial_dual(d,parts+blockIdx.x*DualStride);
+     int j=threadIdx.x;
+     ReadGrad grad;
+@@ -79,8 +106,8 @@
+         if(!j){g.dl[2*r]=-dl;g.dl[2*r+1]=-dr;g.db[2*r]+=gd0;g.db[2*r+1]+=gd1;}
+     }
+-    grad.commit(d.w);
+-    atomicAdd(d.q+j,dq0);atomicAdd(d.q+D+j,dq1);
+-    atomicAdd(d.keep+j,dk0);atomicAdd(d.keep+D+j,dk1);
+-    if(!j){atomicAdd(d.kb,dkb);atomicAdd(d.ks,dks);}
++    grad.commit(d);
++    d.q[j]=dq0;d.q[D+j]=dq1;
++    d.keep[j]=dk0;d.keep[D+j]=dk1;
++    if(!j){*d.kb=dkb;*d.ks=dks;}
+ }
+ struct ReverseDepth {
+@@ -100,10 +127,12 @@
+     }
+     __device__ void commit(float* dq){
+-        atomicAdd(dq+threadIdx.x,q0);atomicAdd(dq+threadIdx.x+D,q1);
++        dq[threadIdx.x]=q0;dq[threadIdx.x+D]=q1;
+     }
+ };
+ template<bool Tail>
+ __global__ void depth_grad(const B* path,int count,int n,Depth h,Dual w,Dual d,Dual w2,Dual d2,
+-                           const B* dx,Adj g,const float* final,B* grads){
++                           const B* dx,Adj g,const float* final,B* grads,float* parts){
++    partial_dual(d,parts+blockIdx.x*DualStride);
++    if constexpr(!Tail)d2.q=d.keep;
+     int j=threadIdx.x;
+     ReadGrad rd;
+@@ -141,5 +170,5 @@
+     }
+     a.commit(d.q);
+-    if constexpr(!Tail){b.commit(d2.q);rd.commit(d.w);}
++    if constexpr(!Tail){b.commit(d2.q);rd.commit(d);}
+ }
+ __global__ void final_grad(const float* x,const float* w,const B* dy,float* dx,float* dw){
+@@ -169,4 +198,5 @@
+     auto* grads=tmp.get<B>((L+1)*n*2*D);
+     int groups=std::min(n,640);
++    auto* parts=tmp.get<float>(groups*DualStride);
+     {
+         Scope temp(tmp);
+@@ -176,5 +206,6 @@
+         reduce(*this,dw,p["norm.w"].g,n,D);
+         Adj unused(*this);
+-        depth_grad<true><<<groups,D,0,s>>>(path,L+1,n,end,a,b,{},{},nullptr,unused,dx,grads);
++        depth_grad<true><<<groups,D,0,s>>>(path,L+1,n,end,a,b,{},{},nullptr,unused,dx,grads,parts);
++        fold_dual<LastRead><<<divup(2*D,32),dim3(32,8),0,s>>>(parts,groups,b,{});
+     }
+     for(int i=L-1;i>=0;i--){
+@@ -191,18 +222,20 @@
+             auto* m=tmp.get<float>(n*D);auto* z=tmp.get<float>(n*D);
+             write_back<<<n,D,0,s>>>(h,u.mixed,u.experts,delta,m,g);
+-            canon_back<<<std::min(n,384),D,0,s>>>(u.moe.out,pos,w.w,m,z,w.g,n);
++            canon_grad(*this,u.moe.out,w.w,m,z,w.g);
+             df=u.moe.backward(*this,t+"mlp.",z);
+         }else{
+             auto* m=tmp.get<B>(n*D);auto* z=tmp.get<B>(n*D);
+             write_back<<<n,D,0,s>>>(h,u.mixed,u.ffn,delta,m,g);
+-            canon_back<<<std::min(n,384),D,0,s>>>(u.dense.out,pos,w.w,m,z,w.g,n);
++            canon_grad(*this,u.dense.out,w.w,m,z,w.g);
+             df=u.dense.backward(*this,t+"mlp.",z);
+         }
+         auto* dx=u.n2.backward(*this,t+"n2.",df);
+-        second_back<<<groups,D,0,s>>>(h,u.mixed,r,q,dx,g,n);
++        second_back<<<groups,D,0,s>>>(h,u.mixed,r,q,dx,g,n,parts);
++        fold_dual<SecondRead><<<divup(DualStride,32),dim3(32,8),0,s>>>(parts,groups,q,{});
+         sample("d."+t+"mix",g.du,n*D);
+         auto* gu=i%4==3?u.attention.backward(*this,t+"mix.",g.du):u.delta.backward(*this,t+"mix.",g.du);
+         auto* dr=u.n1.backward(*this,t+"n1.",gu);
+-        depth_grad<false><<<groups,D,0,s>>>(path,i+1,n,h,a,b,r,q,dr,g,nullptr,grads);
++        depth_grad<false><<<groups,D,0,s>>>(path,i+1,n,h,a,b,r,q,dr,g,nullptr,grads,parts);
++        fold_dual<LayerRead><<<divup(DualStride-2,32),dim3(32,8),0,s>>>(parts,groups,b,q);
+         CUDA1(cudaPeekAtLastError());
+     }
+--- a/objective.cuh
++++ b/objective.cuh
+@@ -137,5 +137,5 @@
+     float inv=rsqrtf(row_sq<K>(s)/K+1.1920928955078125e-7f),y=inv*float(s[j]);
+     float dot=total(y*du);
+-    if(!key){if(!j)atomicAdd(g_gain,dot);atomicAdd(g_sink+j,float(p.q[index])*ds[t]*Scale);}
++    if(!key){if(!j)g_gain[t]=dot;g_sink[index]=float(p.q[index])*ds[t]*Scale;}
+     grad[r*K+j]=B((key?1.f:*gain)*inv*(du-y*dot/K));
+ }
+@@ -159,5 +159,7 @@
+     auto& sink=c["pointer.sink"];auto& gain=c["pointer.gain"];
+     auto* grad=c.tmp.get<B>(n*D);
+-    copy_adj<<<n*2,K,0,c.s>>>(p,dq,dk,ds,sink.w,gain.w,grad,gain.g,sink.g);
++    float* gg=c.tmp.get<float>(n);float* gs=c.tmp.get<float>(n*K);
++    copy_adj<<<n*2,K,0,c.s>>>(p,dq,dk,ds,sink.w,gain.w,grad,gg,gs);
++    reduce(c,gg,gain.g,n,1);reduce(c,gs,sink.g,n,K);
+     c.back(c["pointer.qk"],c.hidden,grad,dh,true);
+ }
+@@ -286,12 +288,15 @@
+ }
+ __global__ void factor_cols(float* g,const float* core,const float* r,const float* c,float* dc,int rows,int cols){
+-    int j=blockIdx.x*blockDim.x+threadIdx.x,k=blockIdx.z;
+-    if(j>=cols)return;
+-    float dot=0,alpha=1+c[k*cols+j];
+-    for(int i=blockIdx.y;i<rows;i+=gridDim.y){
+-        int p=k*rows+i,t=p*cols+j;
+-        dot+=g[t]*core[t]*(1+r[p]);g[t]*=(1+r[p])*alpha;
++    int j=blockIdx.x*32+threadIdx.x,k=blockIdx.z;
++    float dot=0;
++    if(j<cols){
++        const float alpha=1+c[k*cols+j];
++        for(int i=threadIdx.y;i<rows;i+=8){
++            int p=k*rows+i,t=p*cols+j;
++            dot+=g[t]*core[t]*(1+r[p]);g[t]*=(1+r[p])*alpha;
++        }
+     }
+-    atomicAdd(dc+k*cols+j,dot);
++    dot=fold_y(dot);
++    if(!threadIdx.y&&j<cols)dc[k*cols+j]+=dot;
+ }
+ inline void pull_back(Context& c){
+@@ -299,6 +304,6 @@
+         auto& a=*w;
+         factor_rows<<<a.r*a.groups,128,0,c.s>>>(a.g,a.w,a.row->w,a.col->w,a.row->g,a.r,a.c);
+-        dim3 dims(divup(a.c,64),std::min(a.r,std::max(4,1024/a.groups)),a.groups);
+-        factor_cols<<<dims,64,0,c.s>>>(a.g,a.w,a.row->w,a.col->w,a.col->g,a.r,a.c);
++        dim3 dims(divup(a.c,32),1,a.groups);
++        factor_cols<<<dims,dim3(32,8),0,c.s>>>(a.g,a.w,a.row->w,a.col->w,a.col->g,a.r,a.c);
+     }
+ }
+--- a/attention.cu
++++ b/attention.cu
+@@ -97,5 +97,5 @@
+ }
+ template<class T> __global__ void dot_clear(__grid_constant__ const P p) {
+-    flash::compute_dot_do_o<true,T>(p);
++    flash::compute_dot_do_o<false,T>(p);
+ }
+ template<class T> __global__ void backward_flash(__grid_constant__ const P p) {
+@@ -103,5 +103,5 @@
+ }
+ template<class T> __global__ void finish_grad(__grid_constant__ const P p) {
+-    flash::convert_dQ<T>(p,1);
++    flash::convert_dQ<T>(p,p.num_splits);
+ }
+ template<bool pack>
+@@ -154,11 +154,15 @@
+     p.scale_softmax=p.scale_softmax_rp_dropout=scale;p.scale_softmax_log2=scale*1.4426950408889634f;
+     p.p_dropout=p.rp_dropout=1.f;p.p_dropout_in_uint8_t=255;
+-    // FA2 reserves 128 extra rows per sequence for block-aligned atomic dQ and delta.
++    // Partition dQ by key tile. Keep the reduction order fixed per input shape.
+     size_t expanded=(size_t(n)+128*b)*h, nval=size_t(n)*h;
+-    a->bytes=4*(expanded*(d+1)+nval+128+(hk==h?0:nval*d));
++    p.deterministic=true;
++    p.dq_accum_split_stride=expanded*d;
++    const size_t slab=expanded*d*sizeof(float);
++    p.num_splits=s>128&&slab<=(128u<<20)?4:1;
++    a->bytes=4*(expanded*(d*p.num_splits+1)+nval+128+(hk==h?0:nval*d));
+     a->scratch=pool(stream,a->bytes);
+     if(!a->scratch){delete a;return nullptr;}
+     p.dq_accum_ptr=reinterpret_cast<void*>(a->scratch->base);
+-    p.dsoftmax_sum=(float*)p.dq_accum_ptr+expanded*d;
++    p.dsoftmax_sum=(float*)p.dq_accum_ptr+expanded*d*p.num_splits;
+     p.softmax_lse_ptr=(float*)p.dsoftmax_sum+expanded;
+     if(hk!=h){
+@@ -173,5 +177,5 @@
+ }
+ template<class T> void bwd(const P& p,cudaStream_t stream){
+-    dim3 gm((p.seqlen_q+T::kBlockM-1)/T::kBlockM,p.b,p.h),gn((p.seqlen_k+T::kBlockN-1)/T::kBlockN,p.b,p.h);
++    dim3 gm((p.seqlen_q+T::kBlockM-1)/T::kBlockM,p.b,p.h),gn(p.num_splits,p.b,p.h);
+     dot_clear<T><<<gm,T::kNThreads,0,stream>>>(p);
+     backward_flash<T><<<gn,T::kNThreads,T::kSmemSize1colblock,stream>>>(p);
+@@ -192,4 +196,6 @@
+     lse_transpose<false><<<dim3((p.total_q+255)/256,p.h),256,0,a->stream>>>
+         (p.total_q,p.h,(float*)p.softmax_lse_ptr,lse);
++    auto rc=cudaMemsetAsync(p.dq_accum_ptr,0,size_t(p.num_splits)*p.dq_accum_split_stride*sizeof(float),a->stream);
++    if(rc!=cudaSuccess)return rc;
+     if(p.d==64)bwd<B64>(p,a->stream);else bwd<B128>(p,a->stream);
+     if(p.h!=p.h_k)sum_heads<<<(p.total_q*p.h_k*p.d+255)/256,256,0,a->stream>>>

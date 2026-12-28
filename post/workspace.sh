@@ -38,13 +38,17 @@ if [[ ${1:-} == verify ]];then
     exit
 fi
 cp v1/*.{cuh,cu,h} "$dst"/
-cp post/worker/workspace.cuh "$dst/"
+cp post/worker/workspace.cuh native/attention.cu "$dst/"
 patch -s --fuzz=0 -d "$dst" -p1 <post/worker/workspace.patch
 "$cuda/bin/nvcc" -std=c++17 -O3 --expt-relaxed-constexpr --expt-extended-lambda \
     -Xcompiler=-fPIC,-pthread,-mavx2,-mfma -arch=sm_"$sm" -I native -I "$first/fla" \
     -I .cache/fa2/cutlass/include -I "$dst" -I .venv/lib/python3.12/site-packages/torch/include \
     -c "$dst/engine.cu" -o "$dst/engine.o"
-g++ -shared -Wl,-z,defs -o "$dst/libchcuda.so.next" "$dst/engine.o" "$first"/{groups,attention}.o \
+"$cuda/bin/nvcc" -std=c++17 -O3 --expt-relaxed-constexpr --expt-extended-lambda \
+    -Xcompiler=-fPIC,-pthread -arch=sm_"$sm" -I native -I "$first/fla" \
+    -I .cache/fa2/cutlass/include -I .cache/fa2/flash -DCH_V1_ATTENTION --split-compile=3 \
+    -c "$dst/attention.cu" -o "$dst/attention.o"
+g++ -shared -Wl,-z,defs -o "$dst/libchcuda.so.next" "$dst/engine.o" "$first/groups.o" "$dst/attention.o" \
     "$obj/eval.o" "$first/fla/fla.a" -L"$cuda/lib64" -lcudart -lcuda -lcublas -lcublasLt -l:libjson-c.so.5 -pthread -ldl
 ldd "$dst/libchcuda.so.next" | (! grep -E 'not found|libtorch|libpython')
 mv -f "$dst/libchcuda.so.next" "$dst/libchcuda.so"
@@ -53,7 +57,7 @@ if [[ ${1:-} == tests ]];then
     "$cuda/bin/nvcc" -std=c++17 -O3 --expt-relaxed-constexpr --expt-extended-lambda \
         -Xcompiler=-fPIC,-pthread,-mavx2,-mfma -arch=sm_"$sm" -I native -I "$first/fla" \
         -I .cache/fa2/cutlass/include -I "$dst" -I .venv/lib/python3.12/site-packages/torch/include \
-        post/worker/gradient_test.cu "$first"/{groups,attention}.o "$obj/eval.o" "$first/fla/fla.a" \
+        post/worker/gradient_test.cu "$first/groups.o" "$dst/attention.o" "$obj/eval.o" "$first/fla/fla.a" \
         -Xlinker -l:libjson-c.so.5 -lcuda -lcublas -lcublasLt -o "$dst/check-gradient"
     g++ -std=c++17 -O2 post/worker/workspace_test.cc -ldl -o "$dst/check-training"
     cp post/worker/{workspace.patch,gradient_test.cu,workspace_test.cc} "$dst/"
