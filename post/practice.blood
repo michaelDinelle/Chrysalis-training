@@ -1,0 +1,395 @@
+namespace lab
+
+// A training situation has two equally valid requests, not two labels for
+// one question. The alternate answer is wrong *only under this request*.
+// Draw facts and surface forms independently. Disjoint topic dictionaries
+// separate supervised examples, policy practice and both private suites.
+fn draw_word(text:str,seed:u64) -> str {
+    let words=std.text.split(text,"|")
+    words[std.hash.mix64(seed)%words.len()].clone()
+}
+fn brief(s:u64) -> str {
+    draw_word("Give only the result.|No explanation or punctuation, please.|Return just your answer, with nothing extra.|Respond with the value alone.|Answer without additional text.|Just the answer please, no final period.|I need only the answer.|No preamble. Output the answer alone.|Omit everything except the answer.|Reply as briefly as possible, with no extra words or punctuation.",s)
+}
+fn lesson_pair(seed:u64,policy:bool,k:u64) -> RequestPair {
+    let h=std.hash.mix64(seed)
+    let j=std.hash.mix64(h)
+    let a=if policy {"cheese|plum|cider|toast|waffle|peach|berry|pie|cake|thyme|hazel|mint|bread|rice|herb|oat|nutmeg|pepper|honey|radish"}
+        else{"dune|lake|cloud|sky|mesa|fire|sand|star|pine|reed|wave|coast|hill|cove|maple|pond|frost|comet|lily|basil|winter|clover|ocean|moss|rain|stone|sun|wind|ice|orchid|river|summit|dew|field|bay|grove|moon|tide|fernwood|day|elm|garden|tree|gardenia|green|spruce|pinecone|brook|island|glacier|hilltop|delta|oak|canyon|palm|horizon|snow|brookside|dusk|pebble|peony|twilight|flame|fog|summertime|tulip|cedar|sandstone|shore|sunset|morning|harbor|park|stream|peak|path|ridge|sandbar|blossom|wood|mango|rainbow|ash|jasmine|bee|coastal|forest|beach|gardeners|lemon|rose|valley|harvest|leaf|evening|sea|meadow|willow|sunrise|walnut|cherry|lime"}
+    let pool=std.text.split(a,"|")
+    let u=h%pool.len()
+    let v=(u+1u64+j%(pool.len()-1u64))%pool.len()
+    let w=(u+1u64+(j/237u64)%(pool.len()-1u64))%pool.len()
+    if w==v {w=(w+1u64)%pool.len();if w==u {w=(w+1u64)%pool.len()}}
+    let m=pool[u].clone();let n=pool[v].clone();let z=pool[w].clone()
+    let prefix=draw_word("Here is the input. |Can you help me? |For this task, use these details. |Quick question. |Hi! |Here is my request. |",j/21u64)
+    let tail=brief(h/17u64)
+    let tail2=brief(j/11u64)
+    let small=1u64+j%9u64
+    let big=if policy {100u64+h%70u64}else{10u64+h%77u64}
+    let idx=if policy {9000u64+(h/39u64)%994u64}else{100u64+(h/39u64)%8900u64}
+    let reverse=(j/9u64)%2u64==1
+    let qty=if reverse {big}else{small}
+    let other=if reverse {small}else{big}
+    let item=draw_word("stickers|boxes|pens|crates|books|cups|flowers|cars|letters|beads|bottles|chairs|packets|ribbons|tickets|coins|photos|stamps|mugs|toys|bags",j)
+    let place=draw_word("cafe|company|store|project|product|unit|client|vessel|folder|device|branch|office|vendor|brand|city|division|author|department",j)
+    let attribute=draw_word("name|code|tag|type|color|location|mode|label|class|material|country|flavor|status|symbol|model|state|city|team|room|word|group|alias",h)
+    let field2=draw_word("zone|owner|origin|version|region|manager|family|kind|shade|texture|language|size",j)
+    let names=draw_word("Jo|Raj|Kim|Ellie|Jill|Anya|Victor|Cam|Martin|Max|Chen|Tara|Emma|Jay|Devin|Meg|Sam|Uma|Will|Aki",j)
+    let intro=draw_word("Let's try this.|Got it.|Sounds good.|Sure.|I'm ready.|Noted.|Understood.|Okay.|All right.|Go ahead.",h)
+    let lead="$names has $big $item"
+    match k {
+        0=>{
+            let context=draw_word("$attribute=$m, $field2=$n, ref=$idx|$attribute: $m\n$field2: $n\nref: $idx|Record $idx. The $field2 is $n and the $attribute is $m.|$place $idx ($m as $attribute, $n as $field2)",j)
+            ask_pair("$context\nWhat is the $attribute? $tail",m,"$context\nExtract the $field2. $tail2",n)
+        }
+        1=>{
+            let context="The $place has $attribute $m and $field2 $n."
+            let order=if reverse {"$field2, $attribute"}else{"$attribute, $field2"}
+            let goal=if reverse {"{\"$field2\":\"$n\",\"$attribute\":\"$m\"}"}else{"{\"$attribute\":\"$m\",\"$field2\":\"$n\"}"}
+            let sep=draw_word(",|;|/|:|+|-|_",h)
+            let both=if reverse {"$n$sep$m"}else{"$m$sep$n"}
+            ask_pair("$prefix$context\nConvert to a JSON object using exactly the fields $order. Use string values. JSON only.",goal,
+                "$prefix$context\nList the values in this order: $order. Put '$sep' between them and use no spaces or other text.",both)
+        }
+        2=>{
+            let topic=draw_word("I am working at the $place.|I'm documenting a $place.|I need to file a record for the $place.",h)
+            let p="$topic The $attribute is $m.\nAssistant: $intro\nUser: Please update the $attribute to $n."
+            let q=draw_word("Which $attribute should I use now?|What is the new $attribute?|Retrieve the revised $attribute.|What did I change the $attribute to?",j)
+            let r=draw_word("Which $attribute did I mention first?|What used to be the $attribute?|What is the old $attribute?|Retrieve the initial $attribute.",h)
+            ask_pair("$p $q $tail",n,"$p $r $tail2",m)
+        }
+        3=>{
+            let p="$prefix$names sorts $item into a box of $qty and another box of $other."
+            let sum=qty+other
+            ask_pair("$p How many in all? Output the number only.","$sum",
+                "$p How many in all? Show the addition as a complete equation, using spaces around + and =.","$qty + $other = $sum")
+        }
+        4=>{
+            let id=draw_word("$m-$idx|$m/$n|$m:$n|$m$idx|$m-$n|$m.$n",j)
+            let p=draw_word("My $place is called $id.|I've chosen $id for my $place.|The $place's identifier is $id.",h)
+            let body=draw_word("The $place is $id.|I chose $id.|Use $id.|It is $id.",j/43u64)
+            let frame=std.text.replace(body,id,"___")
+            ask_pair("$prefix$p Extract its identifier. $tail",id,
+                     "$prefix$p Write the full sentence with the blank filled in: $frame",body)
+        }
+        5=>{
+            let p="Report $idx lists $m with $qty $item and $n with $other $item."
+            let best=if reverse {m.clone()}else{n.clone()}
+            let worst=if reverse {n.clone()}else{m.clone()}
+            ask_pair("$p Who has more $item? $tail",best,"$p Who has fewer $item? $tail2",worst)
+        }
+        6=>{
+            let p="$names sent this $place description: $m $n $z."
+            let field=draw_word("first|middle|last",h)
+            let wanted=if field=="first" {m.clone()}else if field=="last" {z.clone()}else{n.clone()}
+            let position=if field=="first" {"last"}else{"first"}
+            let next=if position=="last" {z.clone()}else{m.clone()}
+            ask_pair("$p Extract the $field word of the three-word description. $tail",wanted,
+                "$p Extract the $position word of the three-word description. $tail2",next)
+        }
+        7=>{
+            let p="I have two bins. Bin $m: $qty $item. Bin $n: $other $item."
+            let yes=draw_word("yes|true|correct|Y",j)
+            let no=draw_word("no|false|incorrect|N",j)
+            let how="Use $yes for true and $no for false. One answer only."
+            ask_pair("$p Bin $n holds $other $item. $how",yes,"$p Bin $m holds $other $item. $how",no)
+        }
+        8=>{
+            let uid=draw_word("$idx|$big",h)
+            let p="I need to remember two things for $names. The shipment number is $uid, and its $attribute is $m.\nAssistant: $intro\nUser: "
+            ask_pair("${p}Which shipment number was it? Use only digits.",uid,"${p}Which $attribute did I mention? $tail2",m)
+        }
+        9=>{
+            let loc=draw_word("on the counter|in stock|in the warehouse|on order|available|for sale|in a basket|in a drawer|in a bag",j)
+            let add=big+small
+            let desc="$lead $loc and acquires $small more."
+            let unit="The total is $add $item."
+            ask_pair("$desc How many does $names have now? Respond in a full sentence starting with 'The total is' and end with a period.",unit,
+                     "$desc How many does $names have now? Use digits alone.","$add")
+        }
+        10=>{
+            let p="These are the two $attribute values, in order: $m then $n."
+            let word=draw_word("output|encode|format|write",h)
+            ask_pair("$p $word them as a JSON list of two strings. Output nothing else.","[\"$m\",\"$n\"]",
+                     "$p $word them in the opposite order on separate lines, without numbering.","$n\n$m")
+        }
+        11=>{
+            let p="Batch $idx is assigned the $attribute $m."
+            let stem=draw_word("Output|Provide|Print|Give me|Return|Show",j)
+            ask_pair("$p $stem a valid JSON object with only the field \"$attribute\" and its string value. No commentary.",
+                "{\"$attribute\":\"$m\"}","$p $stem only the $attribute.",m)
+        }
+        12=>{
+            let p="The sign at $place $idx reads '$m'."
+            let a1=draw_word("!|.|?|...|:",h)
+            ask_pair("$p Add $a1 to the end of the sign text. Output only the resulting text without quotes.","$m$a1",
+                "$p Transcribe the text of the sign. No quotes or punctuation.",m)
+        }
+        13=>{
+            let p="Regarding $place $idx: the requested $attribute is $m, the $field2 is $n.\nAssistant: $intro\nUser:"
+            ask_pair("$p I need to see both values. First $attribute, then $field2. Separate with one space, no other text.","$m $n",
+                "$p Just the $attribute this time, thanks. $tail",m)
+        }
+        14=>{
+            let p="$names says: my favorite $attribute is $m. Another person prefers $n."
+            let middle=draw_word("You are taking notes.|The $place is closed.|We have $qty $item to organize.|My other notes follow.",h)
+            ask_pair("$p What does $names prefer? $tail",m,
+                "$middle $p What does the other person prefer? $tail2",n)
+        }
+        _=>{
+            let p="The $place uses $m when it is open and $n when closed. Its $field2 is $z."
+            ask_pair("$p Write the output for an open $place. $tail",m,
+                     "$p Which value should I use if the $place is closed? $tail2",n)
+        }
+    }
+}
+
+// Screen all possible supervision, including rejected continuations. The
+// split is assigned *before* rendering. No confirmed target is drawn here.
+const PRACTICE_N:u64=3072
+const POLICY_N:u64=64
+fn clean_lesson(t:Lexicon,idx:Screen,mut g:Guard,q:str,a:str) -> bool fails {Problem} {
+    let full="$q $a"
+    if text_match(mut g,full,0)? {return false}
+    let tok=encode_text(t,full)
+    tok.len()<256 && !token_match(mut g,tok.view_of(),false)? && !prompt_overlap(t,idx,tok.view_of())
+}
+fn append_lesson(t:Lexicon,mut raw:std.bytes.Bytes,q:str,a:str,b:str,group:u64) fails {Problem} {
+    let x=encode_text(t,q)
+    let y=encode_text(t," $a")
+    let z=encode_text(t," $b")
+    let cut=x.len()
+    let total=cut+y.len()
+    check(y.len()>1 && y.len()<=64 && z.len()>1 && total<=256 && x[0]==0,"Invalid lesson boundary")?
+    let k=1u64
+    while k<y.len() && k<z.len() && y[k]==z[k] {k+=1}
+    let at=cut+k-1u64
+    let pos=if k<y.len() {y[k]}else{0u16}
+    let neg=if k<z.len() {z[k]}else{0u16}
+    check(pos!=neg && at<total,"Ambiguous or identical pair")?
+    raw.push_u16_le(cut.to_u16());raw.push_u16_le(total.to_u16())
+    raw.push_u16_le(at.to_u16());raw.push_u16_le(neg);raw.push_u16_le(group.to_u16())
+    for v in x {raw.push_u16_le(v)}
+    for i in 1..y.len() {raw.push_u16_le(y[i])}
+    raw.push_u16_le(0)
+}
+fn practice_bytes(root:str) -> std.bytes.Bytes needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let t=lexicon(root)?
+    let dir="$root/.cache/post"
+    let idx=screen_index("$dir/prompts.tsv",t)?
+    let g=exclusions(root)?
+    add_holdout(root,t,mut g,true)?
+    for file in ["exam","choice-dev","dev","rl"] {guard_prompts(mut g,"$dir/$file.jsonl")?}
+    let seen=std.Set.new<str>()
+    for testing in [false,true] {
+        for k in 0..8u64 {
+            for i in 0..PAIRS {
+                let p=private_pair(testing,k,i)
+                check(seen.insert(p.one.clone()) && seen.insert(p.two.clone()),"Private family collision")?
+            }
+        }
+    }
+    let raw=std.bytes.Bytes.new()
+    for policy in [false,true] {
+        let count=if policy {POLICY_N}else{PRACTICE_N}
+        for group in 0..16u64 {
+            let n=0u64;let seq=0u64
+            while n<count {
+                seq+=1
+                check(seq<=16u64*count,"Not enough clean lessons in group $group")?
+                let seed=seq+group*100000u64+if policy {8000000u64}else{2000000u64}
+                let p=lesson_pair(seed,policy,group)
+                if p.a==p.b || p.one==p.two || seen.contains(p.one) || seen.contains(p.two) {continue}
+                if !clean_lesson(t,idx,mut g,p.one,p.a)? || !clean_lesson(t,idx,mut g,p.two,p.b)? ||
+                   !clean_lesson(t,idx,mut g,p.one,p.b)? || !clean_lesson(t,idx,mut g,p.two,p.a)? {continue}
+                let _=seen.insert(p.one.clone());let _=seen.insert(p.two.clone())
+                append_lesson(t,mut raw,p.one,p.a,p.b,group)?
+                append_lesson(t,mut raw,p.two,p.b,p.a,group)?
+                n+=1
+            }
+        }
+    }
+    raw
+}
+fn build_practice(root:str) needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let path="$root/.cache/post/requests.pack"
+    let proof="$root/.cache/production/inputs/requests.pack"
+    let encoded=practice_bytes(root)?
+    if has(path) {check(std.bytes.eq(std.sys.Fs.read(path)?.view_of(),encoded.view_of()),"Practice regeneration differs")?}
+    else {std.sys.Fs.write_atomic(path,encoded.view_of())?}
+    if has(proof) {check(equal_file(path,proof)?,"Practice proof differs")?}
+    else {
+        let other=practice_bytes(root)?
+        check(std.bytes.eq(encoded.view_of(),other.view_of()),"Cannot reproduce practice")?
+        std.sys.Fs.write_atomic(proof,other.view_of())?
+    }
+    check(plain_file(path)?.inode!=plain_file(proof)?.inode && equal_file(path,proof)?,"Missing independent practice copy")?
+    log_line("Screened ${32u64*PRACTICE_N} SFT requests and ${32u64*POLICY_N} independent RL requests")?
+}
+
+// Pack length, prompt boundary, first unequal target and counterfactual
+// token are validated even when using the plain supervised control.
+fn lessons(dir:str,policy:bool) -> Collection needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let a=words_le(std.sys.Fs.read("$dir/requests.pack")?.view_of())?
+    let out=Collection {}
+    let pos=0u64
+    let pair=0u64;let reject=0u16
+    for i in 0..32u64*(PRACTICE_N+POLICY_N) {
+        check(pos+5u64<=a.len(),"Truncated request header")?
+        let cut=a[pos].to_u64();let n=a[pos+1u64].to_u64()
+        let at=a[pos+2u64].to_u64();let other=a[pos+3u64]
+        let group=a[pos+4u64].to_u64()
+        pos+=5
+        let rl=i>=32u64*PRACTICE_N
+        let index=if rl {i-32u64*PRACTICE_N}else{i}
+        let count=if rl {POLICY_N}else{PRACTICE_N}
+        check(group==index/(2u64*count) && cut>2 && at>=cut && at<n && cut+1u64<n && n<=256 &&
+            pos+n<=a.len() && a[pos]==0 && a[pos+n-1u64]==0 && other!=a[pos+at] && (other==0 || other>=16),
+            "Invalid paired lesson")?
+        if i%2u64==0 {pair=pos+at;reject=other}
+        else {check(other==a[pair] && reject==a[pos+at],"Wrong alternate token")?}
+        if rl==policy {
+            let start=out.words.len()
+            for j in pos..pos+n {out.words.push(a[j])}
+            out.order.push(TuneSample {start,source:2,n,response:cut,change:at,other,domain:group})
+        }
+        pos+=n
+    }
+    check(pos==a.len(),"Unexpected extra practice data")?
+    out
+}
+fn mix_lessons(dir:str,mut d:Collection,stride:u64) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let ex=lessons(dir,false)?
+    let ids:Vec<u64> = []
+    for i in 0..ex.order.len()/2u64 {ids.push(i)}
+    shuffle_tuning(mut ids,55187)
+    let offset=d.words.len()
+    for w in ex.words {d.words.push(w)}
+    let mixed:Vec<TuneSample> = []
+    let j=0u64
+    for i in 0..d.order.len() {
+        if i%stride==0 && j<ids.len() {
+            let left=2u64*ids[j]
+            for k in 0..2u64 {
+                let sample=ex.order[left+k].clone()
+                sample.start+=offset
+                // Reserve one additional causal prefix per four requests
+                // in both arms. Plain CE does not evaluate the spare prefix.
+                if j%2u64==0 && k==(j/2u64)%2u64 {sample.reserve=sample.change+1u64}
+                mixed.push(move sample)
+            }
+            j+=1
+        }
+        mixed.push(d.order[i].clone())
+    }
+    d.order=move mixed
+}
+
+// Bounded pairwise preference at the first differing token (including
+// EOS). Correct CE remains active on the complete positive response.
+// Only the one alternative token receives negative credit, never its
+// prompt or any subsequent generated tokens.
+struct Contrast {
+    x:Vec<u16> = [],cu:Vec<i32> = [0i32],rows:Vec<i32> = [],labels:Vec<u16> = []
+    indices:Vec<u64> = []
+}
+fn contrast_prefix(mut c:Contrast,mut b:TuneBatch,s:TuneSample,doc:[u16]) fails {Problem} {
+    let p=s.change
+    check(s.reserve==p+1u64 && s.n==doc.len() && p>=s.response && p<doc.len() && doc[p]!=s.other &&
+        b.x.len()>=s.n && b.x.len()+s.reserve<=TUNE_BATCH,"Unsafe contrast span")?
+    let i=b.x.len()-s.n+p-1u64
+    check(b.w[i]>0.0f32,"Contrast on unsupervised position")?
+    c.indices.push(i)
+    for j in 0..p {c.x.push(doc[j]);b.x.push(doc[j].to_i32());b.w.push(0.0f32)}
+    c.indices.push(b.x.len()-1u64)
+    b.x.push(s.other.to_i32());b.w.push(0.0f32)
+    b.cu.push(b.x.len().to_i32())
+    c.cu.push(c.x.len().to_i32())
+    for token in [doc[p],s.other] {c.rows.push((c.x.len()-1u64).to_i32());c.labels.push(token)}
+}
+fn contrast_credit(good:f32,bad:f32) -> f32 {
+    // sigma(NLL_good - NLL_bad). This is the exact derivative multiplier
+    // for the two-way log-softmax under the scoring distribution.
+    (1.5f64/(1.0+(bad.to_f64()-good.to_f64()).exp())).to_f32()
+}
+fn contrast_update(mut b:TuneBatch,c:Contrast) needs {Post} fails {Problem} {
+    let n=c.indices.len()
+    let l=Vec.filled(n,0.0f32)
+    check(n>0 && n%2u64==0 && Post.score(c.x.view_of(),c.cu.view_of(),c.rows.view_of(),c.labels.view_of(),
+        mut l.slice_mut(0,n))==0,"Preference prefix score failed")?
+    for j in 0..n/2u64 {
+        let i=j*2u64
+        check(l[i].is_finite() && l[i+1u64].is_finite(),"Bad preference logits")?
+        let yes=c.indices[i];let no=c.indices[i+1u64]
+        let w=b.w[yes]*contrast_credit(l[i],l[i+1u64])
+        b.w[yes]+=w;b.w[no]= -w
+    }
+}
+
+// Reuse the screened training articles. Swap the question, holding its
+// paragraph fixed. A previous valid answer is the hard negative for the
+// next question. No new question or solution comes from a model or a test.
+fn reading_pair(t:Lexicon,d:Collection,i:u64) -> (str,str,str) {
+    let r:view TuneSample=d.order[i]
+    if r.source!=2 || r.n>850 || r.n-r.response>48 {return ("","","")}
+    let q=decoded(t,d.words.slice(r.start,r.start+r.response),true)
+    let offset=std.text.rfind(q,"\nQuestion: ") ?? return ("","","")
+    if offset<120 || !std.text.ends_with(q,"\nAnswer:") || offset+20u64>=q.len() || std.text.starts_with(q,"User:") {return ("","","")}
+    let body=std.text.trim(q[0..offset])
+    let ask=std.text.trim(q[offset+11u64..q.len()-8u64])
+    let label=std.text.trim(decoded(t,d.words.slice(r.start+r.response,r.start+r.n-1u64),true))
+    if label=="" || ask=="" || !std.text.contains(body,label) || std.text.contains(label,"\n") {return ("","","")}
+    (move body,move ask,move label)
+}
+fn reframe(t:Lexicon,mut d:Collection,i:u64,text:str,a:str,b:str,contrast:bool) fails {Problem} {
+    let prompt=encode_text(t,text);let x=encode_text(t," $a");let y=encode_text(t," $b")
+    let cut=prompt.len()
+    let n=cut+x.len()
+    check(cut>0 && n<=2048 && x.len()>1 && y.len()>1,"Bad grounded answer")?
+    let start=d.words.len()
+    for v in prompt {d.words.push(v)}
+    for j in 1..x.len() {d.words.push(x[j])}
+    d.words.push(0)
+    let k=1u64
+    while k<x.len() && k<y.len() && x[k]==y[k] {k+=1}
+    let change=cut+k-1u64
+    let other=if k==y.len() {0u16}else{y[k]}
+    check(d.words[start+change]!=other,"Indistinguishable article answers")?
+    d.order[i]=TuneSample {start,n,source:2,response:cut,change,other,reserve:if contrast {change+1u64}else{0u64}}
+}
+fn ground_pairs(root:str,dir:str,t:Lexicon,mut d:Collection) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let idx=screen_index("$dir/prompts.tsv",t)?
+    let g=exclusions(root)?
+    add_holdout(root,t,mut g,true)?
+    for file in ["exam","choice-dev","dev","rl"] {guard_prompts(mut g,"$dir/$file.jsonl")?}
+    let first=std.Map.with_capacity<str,u64>(16000)
+    let count=0u64
+    for i in 0..d.order.len() {
+        let (text,second,b)=reading_pair(t,d,i)
+        if text=="" {continue}
+        let delta=first.get(text) ?? NONE
+        if delta==NONE {first.insert(text.clone(),i);continue}
+        if delta==d.order.len() {continue}
+        let (_,question,a)=reading_pair(t,d,delta)
+        if second==question || std.text.contains(a,b) || std.text.contains(b,a) {continue}
+        let spec=draw_word("Please quote a short answer from the text.|Answer with the shortest relevant passage.|Respond with the specific words from the document.|Give the answer as a short excerpt, with no other text.|Use the exact wording in the paragraph and keep it brief.|Find the relevant phrase and output that phrase alone.|Respond with a short span from this passage.",i)
+        let q=chat_turn(if i%2u64==0 {"$text\n\n$question $spec"}else{"$question $spec\n\n$text"})
+        let f=if i%3u64==0 {chat_turn("$text\n\n$spec $second")}else{"$q $a\nUser: $second $spec\nAssistant:"}
+        let mut_ok=true
+        for s in [q.clone(),f.clone()] {
+            for label in [a.clone(),b.clone()] {
+                let all="$s $label"
+                let ids=encode_text(t,all)
+                if ids.len()>=2048 || text_match(mut g,all,0)? || token_match(mut g,ids.view_of(),false)? ||
+                    prompt_overlap(t,idx,ids.view_of()) {mut_ok=false}
+            }
+        }
+        if !mut_ok {continue}
+        reframe(t,mut d,delta,q,a,b,false)?
+        reframe(t,mut d,i,f,b,a,i%2u64==1)?
+        first.insert(text.clone(),d.order.len())
+        count+=1
+    }
+    check(count>0,"No independent article questions")?
+}

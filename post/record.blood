@@ -7,6 +7,7 @@ const POST_COLS:str="targets\texamples\trollouts\trewarded\tmixed_groups\tgsm8k_
 const POST_FIELDS:u64=22
 @derive(std.Json)
 struct PostRecord {
+    follow:Vec<InstructionScore> = []
     state:TuneState,rate:f64,scores:Vec<Result> = [],peer:Vec<Result> = []
     checks:Vec<Probe> = [],validation:Vec<Validation> = [],wiki:Language=Language {},frozen:Vec<str> = []
 }
@@ -60,7 +61,7 @@ fn pick_post(b:Book,base:u64,v4:bool) -> u64 fails {Problem} {
         let s:view TuneState=p.state
         if (s.stage!="sft" && s.stage!="rl") || !s.finished || p.checks.len()!=4 ||
             p.validation.len()!=4 || release_origin(b,s.id)!=base {continue}
-        if v4_branch(b,i)!=v4 {continue}
+        if instruction_branch(b,i) || v4_branch(b,i)!=v4 {continue}
         if v4 {
             if !(p.validation[3].bpb>0.0 && p.validation[3].bpb<=0.645) {continue}
             let complete=true
@@ -204,11 +205,11 @@ fn valid_post(book:Book,r:PostRecord) fails {Problem} {
                 (s.slots/V1_BATCH-s.step)%7u64==0 && s.slots<=s.step*8u64*V1_BATCH,
                 "Incomplete V1 release trajectory")?
         }
-        if s.stage=="sft" && std.text.starts_with(s.recipe,"v4-") {
+        if s.stage=="sft" && (std.text.starts_with(s.recipe,"v4-") || std.text.starts_with(s.recipe,"v41-")) {
             let plan=sft_recipe(s.recipe)?
             check(plan.stop==s.step,"Wrong recorded SFT branch length")?
         }
-        if s.stage=="rl" {check(s.groups>0 && s.samples==s.seen*8u64,"Invalid reinforcement evidence")?}
+        if s.stage=="rl" {check(s.groups>0 && s.samples==s.seen*(if four_draws(s.recipe) {4u64}else{8u64}),"Invalid reinforcement evidence")?}
         return
     }
     let exam=s.stage=="bench"
@@ -428,21 +429,31 @@ fn post_parent(root:str,st:TuneState) needs {std.sys.Fs,std.sys.Env} fails {Prob
     let path=std.sys.Env.var("CH_RESUME") ?? ""
     if k!=NONE {
         check(fitted(b.post[k].state.stage),"Expected trained weights")?
+        if train && std.text.starts_with(st.recipe,"v41-") {
+            for prior in b.post {
+                check(prior.follow.len()<2,"The confirmation split is open. This campaign is closed to new training.")?
+            }
+        }
+        if st.stage=="rl" && four_draws(st.recipe) {
+            check(k==choose_private(b,true)? && b.post[k].state.stage=="sft" && instruction_branch(b,k) && !b.post[k].follow.is_empty() &&
+                b.post[k].checks.len()==4 && b.post[k].validation.len()==4 && release_origin(b,st.parent)==tune_index(b,I_BASE),
+                "A full measured V4.1 supervised parent is required")?
+        }
         if st.stage=="sft" && sft_recipe(st.recipe)?.continuations {
             check(b.post[k].state.stage=="base" && is_v1(b.post[k].state.recipe),"Use the verified V1 base for mixed SFT")?
         }
-        if std.text.starts_with(st.recipe,"v4-") {
+        if st.stage=="sft" && (std.text.starts_with(st.recipe,"v4-") || std.text.starts_with(st.recipe,"v41-")) {
             check(b.post[k].state.recipe==V1_TEXT && b.post[k].state.targets==TEXT_BUDGET && b.post[k].checks.len()==TEXT_MARKS.len(),
                 "V4 SFT requires the complete frozen 20B base")?
         }
         check(at=="" && path==(if train {"$base/final"}else{base.clone()}),"Wrong post-training path")?
-        let _=available(root,Row {run:st.parent.clone(),engine:"native",protocol:RELEASE,checkpoint:"runs/${st.parent}/final"})?
+        let _=checkpoint_path(root,Row {run:st.parent.clone(),engine:"native",protocol:RELEASE,checkpoint:"runs/${st.parent}/final"})?
     } else {
         check(st.stage=="check","Deployment training requires a screened base")?
         check(if train {at=="" && path=="$base/at-3600"}else{at=="3600" && path==base},"Wrong base checkpoint")?
         let tr=trace(base,Cohort{protocol:FRESH})?
         check(unscored(base,tr)?.is_empty(),"Finish the matched evaluation first")?
-        let _=available(root,Row {run:st.parent.clone(),engine:"historical-v1",protocol:FRESH,target_s:"3600",checkpoint:"runs/${st.parent}/at-3600"})?
+        let _=checkpoint_path(root,Row {run:st.parent.clone(),engine:"historical-v1",protocol:FRESH,target_s:"3600",checkpoint:"runs/${st.parent}/at-3600"})?
     }
     if st.stage=="bench" {
         check(k!=NONE && b.post[k].state.stage!="base","Choose supervised or RL weights")?
@@ -463,7 +474,7 @@ fn check_post_files(root:str,p:PostRecord) needs {std.sys.Fs} fails {Problem,std
     let _=plain_file("$dir/source/tune")?
     let _=plain_file("$dir/source/lib/libchcuda.so")?
     if fitted(st.stage) {
-        let _=available(root,Row {run:id.clone(),engine:"native",protocol:RELEASE,checkpoint:"runs/$id/final"})?
+        let _=checkpoint_path(root,Row {run:id.clone(),engine:"native",protocol:RELEASE,checkpoint:"runs/$id/final"})?
         if st.stage=="rl" {let _=training_outcomes(root,st)?}
         if has("$dir/source/stage") {
             for observation in p.checks {verify_development(root,dir,observation)?}
@@ -483,6 +494,11 @@ fn audit_post(root:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
             // Replay the terminal schedule from the actual trainer evidence.
             let check_copy=PostRecord {state:last.clone(),rate:p.rate,scores:p.scores.clone()}
             attach_results(root,"$root/runs/${p.state.id}",mut check_copy)?
+            for q in p.follow {
+                let graded=read_responses(lexicon(root)?,"$root/runs/${p.state.id}/follow-${q.split}.jsonl",p.state.id,q.split)?
+                check(instruction_summary(graded)==instruction_summary(q),"Instruction evidence differs from the table")?
+                check_copy.follow.push(q.clone())
+            }
             check(post_lines(check_copy,true)==post_lines(p,true),"Changed post-training checkpoint evidence")?
         }
         check(last.finished && last.id==p.state.id && last.stage==p.state.stage && last.recipe==p.state.recipe &&
@@ -529,6 +545,7 @@ fn post_lines(p:PostRecord,observe:bool) -> str {
     s.push("\n")
     for v in p.validation {s.push(holdout_line(p.state,v));s.push("\n")}
     for q in p.checks {s.push(report_line(p.state,q));s.push("\n")}
+    for q in p.follow {s.push(instruction_line(p.state,q));s.push("\n")}
     if !p.peer.is_empty() {s.push(peer_line(p.state,p.peer));s.push("\n")}
     s
 }
@@ -558,6 +575,10 @@ fn validate_point(p:PostRecord,q:Probe) fails {Problem} {
     }
 }
 fn read_point(mut b:Book,r:Row,v:Vec<str>) fails {Problem} {
+    if r.diag_state=="follow-dev" || r.diag_state=="follow-confirm" {
+        read_instructions(mut b,r,std.text.join(v,"\t"))?
+        return
+    }
     check(!b.post.is_empty() && v.len()==57,"Orphan development point")?
     let i=b.post.len()-1u64
     let q=Probe {ordinal:b.post[i].checks.len()+1u64,step:natural(r.steps)?,examples:natural(v[if r.recipe==V1_TEXT {33u64}else{34u64}])?,slots:natural(r.tokens)?,
@@ -702,5 +723,5 @@ fn retire_post(root:str,id:str) needs {std.sys.Fs} fails {Problem,std.sys.IoErro
     check_post_files(root,p)?
     check(has("$path/resume/commit") && has("$path/resume.prev/commit"),"Not a rolling post-training pair")?
     release_buffers(path)?
-    let _=available(root,Row{run:id.clone(),protocol:RELEASE,checkpoint:"runs/$id/final"})?
+    let _=checkpoint_path(root,Row{run:id.clone(),protocol:RELEASE,checkpoint:"runs/$id/final"})?
 }

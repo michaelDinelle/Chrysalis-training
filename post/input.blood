@@ -302,3 +302,45 @@ fn cover_domains(root:str,pools:Vec<Pool>,sampler:[u8],t:Lexicon,idx:Screen,mut 
     }
     for n in counts {check(n>0,"Replay lost a source")?}
 }
+
+// Deduplicate the *projected* exchange, after the control's second shuffle.
+// Replace repeats in place with already screened, reply-masked follow-ups.
+// Hold the original per-update LR clock even if packing density changes.
+fn clean_chats(d:Collection,t:Lexicon,r:TuneSample,mut prompts:std.Set<str>,mut replies:std.Set<str>) -> bool {
+    let q=decoded(t,d.words.slice(r.start,r.start+r.response),true)
+    let a=std.text.trim(decoded(t,d.words.slice(r.start+r.response,r.start+r.n-1u64),true))
+    if a=="" || std.text.contains(a,"User:") || std.text.contains(a,"Assistant:") {return false}
+    if !prompts.insert(q) {return false}
+    a.len()<16 || replies.insert(a)
+}
+fn repair_dialogue(dir:str,t:Lexicon,mut d:Collection,stop:u64) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let at=0u64
+    for _ in 0..stop {
+        at=pack_end(d.order,at)?
+        d.clock.push(at)
+    }
+    let extra=Collection {}
+    read_pack(mut extra,"$dir/dialogue.pack",2,1)?
+    shuffle_tuning(mut extra.order,287722)
+    let base=d.words.len()
+    for v in extra.words {d.words.push(v)}
+    let prompts=std.Set.new<str>()
+    let replies=std.Set.new<str>()
+    let cursor=0u64
+    let marker=encode_text(t,"User:")
+    for i in 0..d.order.len() {
+        let r=d.order[i].clone()
+        if r.source!=2 || r.response<=marker.len() || d.words.slice(r.start,r.start+marker.len())!=marker.view_of() {continue}
+        if clean_chats(d,t,r,mut prompts,mut replies) {continue}
+        loop {
+            check(cursor<extra.order.len(),"Not enough screened unique later turns")?
+            let alt=extra.order[cursor].clone()
+            cursor+=1
+            alt.start+=base
+            if !clean_chats(d,t,alt,mut prompts,mut replies) {continue}
+            d.order[i]=alt;d.repairs+=1
+            break
+        }
+    }
+    check(d.repairs>0,"Conversation repair never applied")?
+}

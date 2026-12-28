@@ -31,8 +31,8 @@ pub service Post {
 }
 
 const TUNE_BATCH:u64=16384
-struct TuneSample { domain:u64=NONE, source:u64, start:u64, response:u64, n:u64 }
-struct Collection { words:Vec<u16> = [], order:Vec<TuneSample> = [],alternatives:Vec<Alternative> = [] }
+struct TuneSample { change:u64=0,other:u16=0,reserve:u64=0,domain:u64=NONE, source:u64, start:u64, response:u64, n:u64 }
+struct Collection { full:u64=0,clock:Vec<u64> = [],repairs:u64=0, words:Vec<u16> = [], order:Vec<TuneSample> = [],alternatives:Vec<Alternative> = [] }
 fn read_pack(mut d:Collection,path:str,source:u64,repeats:u64) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     if repeats==0 {return}
     let ids=words_le(std.sys.Fs.read(path)?.view_of())?
@@ -53,12 +53,22 @@ fn read_pack(mut d:Collection,path:str,source:u64,repeats:u64) needs {std.sys.Fs
 // The first four counts refer to the original solutions, variants, general
 // QA and long explanations. Supplemental sets retain their original order.
 struct SftRecipe {
-    cover:bool=false,stop:u64=0,copies:[u64;4],peak:f64,steps:bool=false,transfer:bool=false,balanced:bool=false,
+    calibrate:bool=false,emphasis:bool=false,paired:bool=false,contrast:bool=false,repair:bool=false,cover:bool=false,stop:u64=0,copies:[u64;4],peak:f64,steps:bool=false,transfer:bool=false,balanced:bool=false,
     dialogue:bool=false,continuations:bool=false,rank:bool=false
 }
 fn sft_recipe(name:str) -> SftRecipe fails {Problem} {
     let main=[4u64,1u64,1u64,0u64]
     let fine=[1u64,0u64,1u64,0u64]
+    if std.text.starts_with(name,"v41-") {
+        let wide=name=="v41-wide-u1503" || name=="v41-ground-u1503"
+        let calibrate=name=="v41-calibrate-u1503"
+        let emphasis=name=="v41-emphasis-u1503"
+        let half=name=="v41-retain-u1503" || name=="v41-combine-u1503" || wide || calibrate || emphasis
+        let contrast=name=="v41-contrast-u1503" || name=="v41-combine-u1503" || wide
+        check(half || contrast || name=="v41-clean-u1503" || name=="v41-pairs-u1503","Unknown instruction treatment")?
+        return SftRecipe {repair:true,calibrate,emphasis,cover:wide,paired:name!="v41-clean-u1503",contrast,copies:main,
+            peak:if half {0.0000275}else{0.000055},steps:true,balanced:true,continuations:true,stop:1503}
+    }
     if std.text.starts_with(name,"v4-") {
         let fields=std.text.split(name,"-u")
         check(fields.len()==2,"Expected a V4 branch and update count")?
@@ -347,14 +357,19 @@ fn training_stream(root:str,parent:str,name:str,t:Lexicon) -> Collection needs {
         else {add_continuations(root,parent,t,mut d,plan.cover)?}
         shuffle_tuning(mut d.order,d.words.len())
     }
+    d.full=d.order.len()
+    if plan.repair {repair_dialogue(dir,t,mut d,plan.stop)?}
+    if name=="v41-ground-u1503" {ground_pairs(root,dir,t,mut d)?}
+    if plan.paired {mix_lessons(dir,mut d,3)?}
+    if plan.calibrate {interleave_options(t,dir,mut d)?}
     d
 }
 // Stop at a complete packed update. Keep the original schedule denominator.
 fn pack_end(order:Vec<TuneSample>,first:u64) -> u64 fails {Problem} {
     let i=first
     let space=TUNE_BATCH
-    while i<order.len() && order[i].n<=space {
-        space-=order[i].n
+    while i<order.len() && order[i].n+order[i].reserve<=space {
+        space-=order[i].n+order[i].reserve
         i+=1
     }
     check(i>first,"SFT pack exhausted or oversized")?
@@ -380,28 +395,54 @@ fn inspect_sft(root:str,id:str,name:str) needs {std.sys.Fs,std.sys.Stdio} fails 
     check(i!=NONE && b.post[i].state.recipe==V1_TEXT && p.stop>0 && p.continuations,"Need a frozen base and a V4 prefix")?
     let d=training_stream(root,id,name,lexicon(root)?)?
     let limit=sft_limit(d.order,p.stop)?
+    if p.repair {log_line("Unique follow-ups replacing repeated or malformed chat rows=${d.repairs}")?}
     let at=0u64;let slots=0u64;let targets=0u64
     let by_source=Vec.filled(20u64,0u64)
     let anchor=0u64;let effective=0.0f64
+    let ranking=0u64;let paired=0u64;let extra=0u64;let marked=0u64;let share=0.0f64
+    let shortest=0u64;let structured=0u64;let scalar=0u64;let followups=0u64;let chats=0u64;let stops=0u64
+    let tokenizer=lexicon(root)?
+    let marker=encode_text(tokenizer,"User:")
     for _ in 0..p.stop {
         let end=pack_end(d.order,at)?
-        let total=0.0f64;let replay=0.0f64
+        let total=0.0f64;let replay=0.0f64;let instruction=0.0f64
         for j in at..end {
             let r:view TuneSample=d.order[j]
+            if p.calibrate && r.response==0 {
+                let options:view Alternative=d.alternatives[r.start]
+                ranking+=1;slots+=r.n;targets+=r.n-options.cut*options.options.len()
+                continue
+            }
             let y=r.n-r.response
-            let w=answer_mass(p.balanced,y).to_f64()*y.to_f64()
+            let w=supervised_weight(p,r).to_f64()*y.to_f64()
             total+=w;slots+=r.n;targets+=y
+            if r.change>0 {
+                instruction+=w;paired+=1;extra+=r.reserve;marked+=y
+                if r.reserve!=0 && (r.other==0 || r.change+1u64==r.n) {stops+=1}
+            }
+            if r.source==2 && r.response>marker.len() && d.words.slice(r.start,r.start+marker.len())==marker.view_of() {
+                chats+=1
+                let prompt=decoded(tokenizer,d.words.slice(r.start,r.start+r.response),true)
+                let label=std.text.trim(decoded(tokenizer,d.words.slice(r.start+r.response,r.start+r.n-1u64),true))
+                if std.text.contains(prompt,"\nUser:") {followups+=1}
+                if label.len()<=12 {shortest+=1}
+                if (std.num.parse_u64(label) ?? NONE)!=NONE {scalar+=1}
+                if std.text.starts_with(label,"{") && try {let _=std.json.Doc.parse(label)?;true}catch {_=>false} {structured+=1}
+            }
             if r.source==3 {
                 check(r.domain<20,"Unknown replay source")?
                 by_source[r.domain]+=1;anchor+=y;replay+=w
             }
         }
         check(total>0.0,"Blank SFT update")?
-        effective+=replay/total
+        effective+=replay/total;share+=instruction/total
         at=end
     }
+    log_line("Chat=$chats short=$shortest scalar=$scalar objects=$structured multi=$followups contrast_stops=$stops")?
+    if p.calibrate {log_line("Ranked groups=$ranking · reported shares exclude policy-dependent ranking terms")?}
+    if p.paired {log_line("Paired requests=$paired targets=$marked reserved=$extra mean_positive_share=${share/p.stop.to_f64()}")?}
     if p.cover {for n in by_source {check(n>0,"Requested domain absent from SFT prefix")?}}
-    log_line("$name updates=${p.stop} examples=$limit/${d.order.len()} slots=$slots targets=$targets lr=${sft_lr(p.peak,at,d.order.len())}")?
+    log_line("$name updates=${p.stop} examples=$limit/${d.order.len()} slots=$slots targets=$targets lr=${sft_lr(p.peak,if p.repair {d.clock[p.stop-1u64]}else{at},d.full)}")?
     log_line("Replay targets=$anchor mean_loss_share=${effective/p.stop.to_f64()} domains=${json(by_source)}")?
 }
 
@@ -420,17 +461,20 @@ fn supervised(root:str,dir:str,out:str,mut st:TuneState,mode:u64) needs {Post,st
     while st.seen<st.total {
         let b=TuneBatch {}
         let preferences=PreferenceBatch {}
+        let contrast=Contrast {}
         let end=pack_end(d.order,st.seen)?
         check(end<=st.total,"Split optimizer update")?
         while st.seen<end {
             let r:view TuneSample=d.order[st.seen]
-            if plan.rank && r.response==0 {pair_batch(mut b,mut preferences,d.alternatives[r.start])?}
-            else {train_doc(mut b,d.words.slice(r.start,r.start+r.n),r.response,answer_mass(plan.balanced,r.n-r.response))?}
+            if (plan.rank || plan.calibrate) && r.response==0 {pair_batch(mut b,mut preferences,d.alternatives[r.start])?}
+            else {train_doc(mut b,d.words.slice(r.start,r.start+r.n),r.response,supervised_weight(plan,r))?}
+            if plan.contrast && r.reserve>0 {contrast_prefix(mut contrast,mut b,r,d.words.slice(r.start,r.start+r.n))?}
             st.signal.sources[r.source]+=1
             st.seen+=1
         }
-        let lr=sft_lr(peak,st.seen,d.order.len())
+        let lr=sft_lr(peak,if plan.repair {d.clock[st.step]}else{st.seen},d.full)
         let started=now()
+        if !contrast.indices.is_empty() {contrast_update(mut b,contrast)?}
         if !preferences.rows.is_empty() {score_preferences(mut b,preferences)?}
         learn(b,mut st,lr)?
         st.signal.train_s+=now()-started
@@ -531,7 +575,8 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
         evaluation_pass(lexicon(root)?,data,out,stage=="bench",mut st,0)?
     }
     else if stage=="check" {
-        if st.recipe=="transfer" {transfer_check(lexicon(root)?,out)?}
+        if st.recipe=="dev" || st.recipe=="confirm" {instruction_check(root,lexicon(root)?,st.parent,st.recipe)?}
+        else if st.recipe=="transfer" {transfer_check(lexicon(root)?,out)?}
         else {post_parity(lexicon(root)?)?}
     }
     else {fail .Invalid {msg:"Unknown post-training action"}}
@@ -550,4 +595,29 @@ pub fn post_training() -> u8 needs {Post,std.sys.Stdio,std.sys.Process,std.sys.F
         Problem.Invalid {msg}=>{std.sys.Stdio.eprintln(msg);2u8}
         std.sys.IoError {kind,path}=>{std.sys.Stdio.eprintln("Post-training I/O $path · $kind");1u8}
     }
+}
+
+// Two one-factor controls on the paired half-rate arm. The first changes
+// only the relative contribution of paired targets. The second interleaves
+// a uniformly shuffled subset of screened training-only alternatives.
+fn supervised_weight(recipe:SftRecipe,r:TuneSample) -> f32 {
+    let mass=answer_mass(recipe.balanced,r.n-r.response)
+    if recipe.emphasis && r.change>0 {mass*3.0f32}else{mass}
+}
+fn interleave_options(t:Lexicon,dir:str,mut d:Collection) needs {std.sys.Fs} fails {Problem} {
+    let opts=Collection {}
+    training_options(t,dir,mut opts)?
+    shuffle_tuning(mut opts.order,320160)
+    let mixed:Vec<TuneSample> = []
+    let j=0u64
+    for i in 0..d.order.len() {
+        if i%24u64==0 && j<opts.order.len() {
+            let r=opts.order[j].clone()
+            r.source=2
+            mixed.push(move r);j+=1
+        }
+        mixed.push(d.order[i].clone())
+    }
+    d.order=move mixed
+    d.alternatives=move opts.alternatives
 }

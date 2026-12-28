@@ -967,3 +967,213 @@ test "private transfer contracts use only completed generations and reject guess
     assert !passes_transfer(5,"{\"key\":\"33\"}","{\"key\":33}",true)
     assert !passes_transfer(5,"{\"key\":33,\"guess\":42}","{\"key\":33}",true)
 }
+
+test "paired private requests are independent and grades reject padding, role continuations and bogus fields" {
+    let seen=std.Set.new<str>()
+    for test_set in [false,true] {
+        for k in 0..8u64 {
+            for i in 0..PAIRS {
+                let pair=private_pair(test_set,k,i)
+                assert seen.insert(pair.one.clone()) && seen.insert(pair.two.clone())
+                assert !std.text.contains(pair.one,"studio key")
+                assert follows(pair.a,pair.a) && follows(pair.b,pair.b)
+                assert !follows("${pair.a}\nUser:","${pair.a}")
+                if test_set || k!=7 {assert !follows(pair.a,pair.b)}
+            }
+        }
+    }
+    assert follows(" { \"b\":\"X\", \"a\":\"Y\" } ","{\"a\":\"Y\",\"b\":\"X\"}")
+    assert !follows("{\"b\":\"X\",\"a\":\"Y\",\"z\":true}","{\"a\":\"Y\",\"b\":\"X\"}")
+    assert !follows("[\"b\", \"a\"]","[\"a\",\"b\"]")
+    assert !follows("A.","A") && !follows("Answer: A","A")
+}
+test "instruction evidence is unique, paired, attached to its model and excluded from the historical selectors" {
+    let control=TuneState {id:I_CONTROL,parent:I_BASE,stage:"sft",recipe:"v4-mixed-u1503",started:1.0,step:1503,finished:true,seen:4,total:4}
+    let b=Book {}
+    b.post.push(PostRecord {state:TuneState {id:I_BASE,parent:"",stage:"base",recipe:V1_TEXT,started:1.0},rate:0.5})
+    let p=PostRecord {state:control.clone(),rate:0.5}
+    for j in 1..5u64 {
+        let q=Probe {ordinal:j,step:1503,at:1.0,slots:100,examples:j,finished:true,diagnostics:[0.3,1.0,1.0,1.0,1.0]}
+        for k in 0..8u64 {q.scores.push(Result {task:SUITE[k].clone(),n:if k<2 {DEV_MATH[k]}else{DEV_N[k-2u64]},hits:1,norm:1})}
+        p.checks.push(q);p.validation.push(Validation {step:1503,at:1.0,slots:100,bpb:0.641})
+    }
+    b.post.push(p.clone())
+    let q=InstructionScore {split:"dev",elapsed:7.0,hits:Vec.filled(8u64,4u64),pairs:Vec.filled(8u64,1u64)}
+    let s=instruction_line(control,q)
+    let r=row_from(std.text.join(std.text.split(s,"\t").slice(0,33),"\t"),true)?
+    read_instructions(mut b,r,s)?
+    assert try {read_instructions(mut b,r,s)?;false} catch {_=>true}
+    assert choose_instructions(b)?==1
+    p.state.id=rid(8);p.state.recipe="v41-clean-u1503"
+    q.pairs[0]=2;p.follow.push(q.clone())
+    b.post.push(p.clone())
+    assert choose_instructions(b)?==2 && pick_post(b,0,true)?==1 && private_pick(b,0)?==NONE
+    b.post[2].validation[3].bpb=0.645001
+    assert choose_instructions(b)?==1
+    b.post[2].validation[3].bpb=0.637
+    b.post[2].checks[3].scores[0].hits=0
+    assert choose_instructions(b)?==1
+    assert choose_private(b,true)?==2
+    b.post[2].checks[3].scores[0].hits=1
+    let rl=b.post[2].clone()
+    rl.state.id=rid(9);rl.state.stage="rl";rl.state.recipe="v41-fixed";rl.state.parent=rid(8)
+    rl.follow[0].pairs[1]=2
+    b.post.push(rl)
+    assert choose_instructions(b)?==3 && choose_private(b,true)?==2
+    b.post[3].checks[0].diagnostics=[]
+    b.post[2].checks[0].diagnostics=[]
+    assert choose_instructions(b)?==1
+}
+
+test "paired supervision competes at the first unequal label and never across a document boundary" {
+    let doc:Vec<u16>=[0u16,29,30,31,32,0]
+    let s=TuneSample {source:2,start:0,n:6,response:3,change:5,other:80,reserve:6}
+    let b=TuneBatch {}
+    train_doc(mut b,doc.view_of(),3,1.0f32)?
+    let c=Contrast {}
+    contrast_prefix(mut c,mut b,s,doc.view_of())?
+    assert c.indices==[4u64,10u64] && c.rows==[4i32,4i32] && c.labels==[0u16,80u16]
+    assert b.cu==[0i32,6i32,12i32] && b.targets==3
+    assert b.w[2]==1.0f32 && b.w[4]==1.0f32 && b.w[5]==0.0f32 && b.w[11]==0.0f32
+    assert contrast_credit(0.0f32,30.0f32)<0.00001f32
+    assert contrast_credit(5.0f32,5.0f32)==0.75f32
+    assert contrast_credit(30.0f32,0.0f32)>1.49f32
+    s.change=2;s.reserve=3
+    assert try {contrast_prefix(mut c,mut b,s,doc.view_of())?;false}catch {_=>true}
+}
+test "prepared lessons are a training partition and use positive labels with an explicit EOS" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_TEST_INPUTS") is .Some(root) && has("$root/.cache/post/requests.pack") {
+            let t=lexicon(root)?
+            let seen=std.Set.new<str>()
+            for testing in [false,true] {
+                for k in 0..8u64 {
+                    for i in 0..PAIRS {
+                        let p=private_pair(testing,k,i)
+                        assert seen.insert(p.one.clone()) && seen.insert(p.two.clone())
+                    }
+                }
+            }
+            for split in [false,true] {
+                let d=lessons("$root/.cache/post",split)?
+                assert d.order.len()==32u64*(if split {POLICY_N}else{PRACTICE_N})
+                for r in d.order {
+                    let prompt=decoded(t,d.words.slice(r.start,r.start+r.response),true)
+                    assert seen.insert(prompt)
+                    assert d.words[r.start]==0 && d.words[r.start+r.n-1u64]==0
+                    assert d.words[r.start+r.change]!=r.other
+                }
+            }
+        }
+    }
+}
+
+test "adaptive draws use only prior groups and preserve each fixed packet budget" {
+    let data:Vec<ProblemSet> = []
+    for j in 0..7u64 {data.push(ProblemSet {family:j,task:"request",prompt:[0u16,90u16],key:"x"})}
+    data.push(ProblemSet {task:"math500",prompt:[0u16,90u16],key:"3"})
+    let h=Allocation {}
+    for j in 0..7u64 {register_group(mut h,data[j],if j==1 || j==4 {4u64}else{0u64},8)}
+    let fixed=policy_wave(data,0,"v41-fixed",h)?
+    let adaptive=policy_wave(data,0,"v41-adaptive",h)?
+    assert fixed.end==7 && fixed.limit==64 && fixed.takes==[4u64,4,4,4,4,4,4]
+    assert adaptive.end==fixed.end && adaptive.takes==[2u64,8,2,2,8,2,4]
+    assert policy_wave(data,7,"v41-adaptive",h)?.limit==512
+    assert policy_wave(data,7,"long8",h)?.takes==[8u64]
+    for k in [2u64,4u64,8u64] {
+        assert draw_credit(false,0,k,true)==0.0f32 && draw_credit(true,k,k,true)==0.0f32
+        for hit in 1..k {
+            let s=draw_credit(true,hit,k,true).to_f64()*hit.to_f64()+
+                draw_credit(false,hit,k,true).to_f64()*(k-hit).to_f64()
+            assert std.f64.abs(s)<0.00001
+        }
+    }
+}
+test "a fixed and adaptive actor see the same practice prompts, not the private exam" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_TEST_INPUTS") is .Some(root) && has("$root/.cache/post/requests.pack") {
+            let t=lexicon(root)?
+            let q=policy_examples(t,"$root/.cache/post","v41-adaptive")?
+            let h=Allocation {}
+            let at=0u64;let total=0u64;let forms=0u64
+            while at<q.len() {
+                let a=policy_wave(q,at,"v41-adaptive",h)?
+                let f=policy_wave(q,at,"v41-fixed",h)?
+                assert a.end==f.end && a.limit==f.limit
+                let cost=0u64;let regular=0u64
+                for i in at..a.end {
+                    let k=a.takes[i-at]
+                    cost+=k*(q[i].prompt.len()+a.limit)
+                    regular+=f.takes[i-at]*(q[i].prompt.len()+a.limit)
+                    total+=k
+                    register_group(mut h,q[i],i%(k+1u64),k)
+                    if instruction_task(q[i]) {
+                        forms+=1
+                        let y=encode_text(t," ${q[i].key}")
+                        let answer:Vec<u16> = []
+                        for j in 1..y.len() {answer.push(y[j])}
+                        assert !request_earned(t,answer.view_of(),q[i].key)
+                        answer.push(0)
+                        assert request_earned(t,answer.view_of(),q[i].key)
+                        answer.push(0)
+                        assert !request_earned(t,answer.view_of(),q[i].key)
+                    }
+                }
+                assert cost<=TUNE_BATCH && regular<=TUNE_BATCH
+                assert total==4u64*a.end
+                at=a.end
+            }
+            assert forms==POLICY_N*32u64 && forms<at
+        }
+    }
+}
+
+test "grounded training holds the article fixed and changes the question and masked reply" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_TEST_INPUTS") is .Some(root) && has("$root/.cache/post/requests.pack") {
+            let t=lexicon(root)?
+            let d=Collection {}
+            let source_text="Two volunteers sorted boxes after a charity event. The supplies were handed out free to anyone who asked at the entrance. Megan prepared the blankets, and Hari organized the games."
+            for ask in ["Who prepared the blankets?","Who organized the games?"] {
+                let question="$source_text\nQuestion: $ask\nAnswer:"
+                let label=if d.order.is_empty() {" Megan"}else{" Hari"}
+                let ids=encode_text(t,question)
+                let target=encode_text(t,label)
+                let start=d.words.len()
+                for x in ids {d.words.push(x)}
+                for j in 1..target.len() {d.words.push(target[j])}
+                d.words.push(0)
+                d.order.push(TuneSample {start,n:ids.len()+target.len(),source:2,response:ids.len()})
+            }
+            let (article,first,a)=reading_pair(t,d,0)
+            let (same,second,b)=reading_pair(t,d,1)
+            assert article==source_text && article==same
+            assert a=="Megan" && b=="Hari" && first=="Who prepared the blankets?" && second=="Who organized the games?"
+            let follow=chat_turn("$article\n$first\nAssistant: $a\nUser: $second")
+            reframe(t,mut d,1,follow,b,a,true)?
+            let r=d.order[1].clone()
+            let seq=d.words.slice(r.start,r.start+r.n)
+            assert decoded(t,seq[0..r.response],true)==follow
+            assert decoded(t,seq[r.response..r.n],true)==" Hari"
+            assert r.reserve>r.response && r.change<r.n && seq[r.change]!=r.other
+            let batch=TuneBatch {}
+            train_doc(mut batch,seq,r.response,1.0f32)?
+            for j in 0..r.response-1u64 {assert batch.w[j]==0.0f32}
+            assert batch.w[r.response-1u64]==1.0f32 && batch.w[r.n-2u64]==1.0f32
+        }
+    }
+}
+
+test "emphasis preserves ordinary credit, promotion gates and the full training clock" {
+    let standard=sft_recipe("v41-retain-u1503")?
+    let strong=sft_recipe("v41-emphasis-u1503")?
+    let ranked=sft_recipe("v41-calibrate-u1503")?
+    assert standard.peak==strong.peak && strong.peak==ranked.peak && strong.stop==1503
+    assert ranked.calibrate && !strong.calibrate && !standard.emphasis && !ranked.emphasis
+    assert strong.emphasis && !strong.contrast && !ranked.contrast && !strong.cover && !ranked.cover
+    let s=TuneSample {source:2,start:1,response:6,n:10}
+    assert supervised_weight(standard,s)==supervised_weight(strong,s)
+    s.change=7
+    assert supervised_weight(standard,s)*3.0f32==supervised_weight(strong,s)
+    assert supervised_weight(standard,s)==supervised_weight(ranked,s)
+}

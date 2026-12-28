@@ -180,3 +180,31 @@ test "the protected stream is byte-checked before compaction and detects a chang
         assert try {let _=mirror(a,b,"check")?;false} catch {_=>true}
     }
 }
+
+test "cold post weights round trip without depending on the donor path or accepting damage" {
+    provide {std.sys.Host,HostAbi} {
+        let td=std.r#test.TempDir.with_prefix("post-storage")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let path="${std.r#test.TempDir.path(td)}/model.safetensors"
+        let basis=Vec.filled(BLOCK+217u64,51u8)
+        let raw=basis.clone()
+        raw[0]=87;raw[BLOCK+216u64]=255
+        std.sys.Fs.write_atomic(path,raw.view_of())?
+        std.sys.Fs.write_atomic("$path.source",basis.view_of())?
+        link_file("$path.source","$path.basis")?
+        cold_file(path,.Encode)?
+        cold_file(path,.Check)?
+        std.sys.Fs.remove("$path.source")?
+        assert try {cold_file(path,.Restore)?;false}catch {_=>true}
+        std.sys.Fs.remove(path)?
+        cold_file(path,.Restore)?
+        assert std.bytes.eq(std.sys.Fs.read(path)?.view_of(),raw.view_of())
+        std.sys.Fs.remove(path)?
+        basis[BLOCK+88u64]=32
+        std.sys.Fs.write_atomic("$path.basis",basis.view_of())?
+        assert try {cold_file(path,.Restore)?;false}catch {_=>true}
+        assert !has(path) && !has("$path.partial")
+        std.sys.Fs.write_atomic("$path.delta","truncated")?
+        assert try {cold_file(path,.Restore)?;false}catch {_=>true}
+    }
+}

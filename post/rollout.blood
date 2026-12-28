@@ -1,6 +1,6 @@
 namespace lab
 
-struct ProblemSet { task:str, prompt:Vec<u16>, key:str }
+struct ProblemSet { family:u64=NONE,task:str, prompt:Vec<u16>, key:str }
 fn problems(t:Lexicon,file:str,exam:bool) -> Vec<ProblemSet> needs {std.sys.Fs} fails {Problem} {
     let data:Vec<ProblemSet> = []
     for line in json_lines(file)? {
@@ -16,7 +16,7 @@ fn problems(t:Lexicon,file:str,exam:bool) -> Vec<ProblemSet> needs {std.sys.Fs} 
     check(!data.is_empty(),"No reasoning questions")?
     data
 }
-struct Draw {ids:Vec<u16>,offset:u64,done:bool=false,entropy:f64=0.0,behavior:Vec<f32> = []}
+struct Draw {slot:u64=NONE,ids:Vec<u16>,offset:u64,done:bool=false,entropy:f64=0.0,behavior:Vec<f32> = []}
 fn sequence(t:Lexicon,r:Draw) -> str {decoded(t,r.ids.slice(r.offset,r.ids.len()),true)}
 fn generate_batch(q:Vec<ProblemSet>,lo:u64,hi:u64,copies:u64,temp:f32,limit:u64,salt:u64) -> Vec<Draw>
     needs {Post} fails {Problem} {
@@ -46,7 +46,8 @@ fn advance_paths(mut paths:Vec<Draw>,lo:u64,copies:u64,temp:f32,begin:u64,end:u6
                 for v in ids {x.push(v.to_i32())}
                 cu.push(x.len().to_i32())
                 // Counter-based keys are independent of padding and batching.
-                let key=std.hash.mix64(salt+(lo*copies+j)*4096u64+step)
+                let slot=if paths[j].slot==NONE {lo*copies+j}else{paths[j].slot}
+                let key=std.hash.mix64(salt+slot*4096u64+step)
                 keys.push((key & 0x7fffffffu64).to_i32())
                 refs.push(j);j+=1
             }
@@ -130,7 +131,7 @@ fn credit(success:bool,wins:u64,k:u64) -> f32 {
 // A second pass may use training outcomes only to allocate fresh on-policy
 // draws. Never reuse a previous policy's answers, probabilities or gradients.
 fn policy_salt(recipe:str) -> u64 {
-    if recipe=="loo8" {22175037u64}else if recipe=="long8" {67733693u64}else{90117343u64}
+    if four_draws(recipe) {90173991u64}else if recipe=="loo8" {22175037u64}else if recipe=="long8" {67733693u64}else{90117343u64}
 }
 fn policy_limit(recipe:str) -> u64 {if recipe=="loo8" {256u64}else{512u64}}
 fn reward_answer(text:str,finished:bool) -> str {
@@ -173,63 +174,191 @@ fn parent_scores(paths:Vec<Draw>) -> Vec<f32> needs {Post} fails {Problem} {
         mut loss.slice_mut(0,labels.len()))==0,"Reference scoring failed")?
     loss
 }
-fn check_attempt(t:Lexicon,label:str,p:Attempt,limit:u64,wins:u64,seed:u64) -> bool fails {Problem} {
+
+// The adaptive schedule allocates one group of eight and two groups of two
+// in place of three groups of four. It cannot inspect the current rewards.
+// Every wave has the same prompts, maximum packed size and total number
+// of draws as the uniform control, with exploration for every request.
+fn four_draws(recipe:str) -> bool {recipe=="v41-fixed" || recipe=="v41-adaptive"}
+fn instruction_task(q:ProblemSet) -> bool {q.family!=NONE}
+fn policy_examples(t:Lexicon,dir:str,recipe:str) -> Vec<ProblemSet> needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let math=problems(t,"$dir/rl.clean",false)?
+    if !four_draws(recipe) {return math}
+    let d=lessons(dir,true)?
+    let ids:Vec<u64> = []
+    for i in 0..d.order.len() {ids.push(i)}
+    shuffle_tuning(mut ids,911704)
+    let q:Vec<ProblemSet> = []
+    let x=0u64;let y=0u64
+    // Interleave groups from the two partitions throughout the stage.
+    while x<math.len() || y<ids.len() {
+        let m=minn(math.len(),x+12u64)
+        while x<m {q.push(math[x].clone());x+=1}
+        let n=minn(ids.len(),y+15u64)
+        while y<n {
+            let r:view TuneSample=d.order[ids[y]]
+            let input=d.words.slice(r.start,r.start+r.response)
+            let prompt:Vec<u16> = []
+            for token in input {prompt.push(token)}
+            let key=std.text.trim(decoded(t,d.words.slice(r.start+r.response,r.start+r.n-1u64),true))
+            check(key!="" && r.domain<16 && r.n-r.response<=64,"Invalid verifiable response")?
+            q.push(ProblemSet {task:"request",family:r.domain,prompt:move prompt,key:move key});y+=1
+        }
+    }
+    q
+}
+struct Allocation {
+    trials:Vec<u64> = Vec.filled(32u64,0u64)
+    good:Vec<u64> = Vec.filled(32u64,0u64)
+}
+fn band(q:ProblemSet) -> u64 {
+    if instruction_task(q) {return q.family}
+    16u64+(if q.task=="gsm8k" {0u64}else{8u64})+minn(7,q.prompt.len()/24u64)
+}
+fn register_group(mut history:Allocation,q:ProblemSet,h:u64,n:u64) {
+    let k=band(q)
+    history.trials[k]+=n;history.good[k]+=h
+}
+fn uncertainty(history:Allocation,q:ProblemSet) -> f64 {
+    let k=band(q)
+    let p=(1.0+history.good[k].to_f64())/(2.0+history.trials[k].to_f64())
+    p*(1.0-p)
+}
+struct Wave {end:u64,limit:u64,takes:Vec<u64> = []}
+fn policy_wave(q:Vec<ProblemSet>,at:u64,recipe:str,h:Allocation) -> Wave fails {Problem} {
+    check(at<q.len(),"RL packet exhausted")?
+    let form=instruction_task(q[at])
+    let limit=if form {64u64}else{policy_limit(recipe)}
+    let plan=Wave {end:at,limit}
+    let space=TUNE_BATCH
+    while plan.end<q.len() && instruction_task(q[plan.end])==form {
+        let j=plan.end
+        let triple=four_draws(recipe) && j+2u64<q.len() && instruction_task(q[j+1u64])==form &&
+            instruction_task(q[j+2u64])==form
+        if triple {
+            let a=q[j].prompt.len()+limit
+            let b=q[j+1u64].prompt.len()+limit
+            let c=q[j+2u64].prompt.len()+limit
+            let cost=2u64*(a+b+c)+6u64*maxn(a,maxn(b,c))
+            if cost<=space {
+                let pick=(std.hash.mix64(j+61u64))%3u64
+                if recipe=="v41-adaptive" {
+                    for k in 0..3u64 {if uncertainty(h,q[j+k])>uncertainty(h,q[j+pick]) {pick=k}}
+                }
+                for k in 0..3u64 {
+                    plan.takes.push(if recipe=="v41-fixed" {4u64}else if k==pick {8u64}else{2u64})
+                }
+                space-=cost;plan.end+=3;continue
+            }
+            if j>at {break}
+        }
+        let k=if four_draws(recipe) {4u64}else{8u64}
+        let need=k*(q[j].prompt.len()+limit)
+        if need>space {break}
+        plan.takes.push(k);space-=need;plan.end+=1
+    }
+    check(plan.end>at,"RL prompt too long")?
+    plan
+}
+fn draw_wave(q:Vec<ProblemSet>,start:u64,p:Wave,salt:u64) -> Vec<Draw> needs {Post} fails {Problem} {
+    let paths:Vec<Draw> = []
+    for i in start..p.end {
+        for j in 0..p.takes[i-start] {
+            paths.push(Draw {ids:q[i].prompt.clone(),offset:q[i].prompt.len(),slot:i*8u64+j})
+        }
+    }
+    advance_paths(mut paths,start,8,1.0f32,0,p.limit,salt)?
+    paths
+}
+fn draw_credit(win:bool,hits:u64,count:u64,variable:bool) -> f32 {
+    if hits==0 || hits==count {return 0.0f32}
+    let raw=credit(win,hits,count)
+    if variable {raw*(4.0f32/count.to_f32())}else{raw}
+}
+fn request_earned(t:Lexicon,tokens:[u16],key:str) -> bool {
+    if tokens.len()==0 || tokens[tokens.len()-1u64]!=0 {return false}
+    for i in 0..tokens.len()-1u64 {if tokens[i]<16 {return false}}
+    follows(decoded(t,tokens,true),key)
+}
+fn audit_attempt(t:Lexicon,label:str,p:Attempt,limit:u64,wins:u64,seed:u64,count:u64,request:bool,variable:bool) -> bool fails {Problem} {
     let n=p.tokens.len()
-    check(p.seed==seed && n>0 && n<=limit && n==p.logp.len() && n==p.ref_nll.len() &&
-        finite(p.entropy) && p.entropy>=0.0,"Malformed policy sample")?
+    check((count==8 || count==4 || count==2) && wins<=count && p.seed==seed && n>0 && n<=limit &&
+        n==p.logp.len() && n==p.ref_nll.len() && finite(p.entropy) && p.entropy>=0.0,"Malformed policy sample")?
     for j in 0..n {
         check(p.logp[j].is_finite() && p.logp[j]<=0.0001f32 && p.ref_nll[j].is_finite() &&
             p.ref_nll[j]>= -0.0001f32 && p.tokens[j]!=1 && (p.tokens[j]!=0 || j+1u64==n),"Invalid sampled log probability or token")?
     }
     let done=p.tokens[n-1u64]==0
     check((done && p.stop=="eos") || (!done && n==limit && p.stop=="limit"),"Bad generation stop")?
-    let answer=reward_answer(decoded(t,p.tokens.view_of(),true),done)
-    let earned=answer!="" && answer==label
-    let active=wins>0 && wins<8
-    check(earned==p.reward && p.advantage==(if active {credit(earned,wins,8)}else{0.0f32}),"Reward or advantage mismatch")?
+    let earned=if request {request_earned(t,p.tokens.view_of(),label)}else{
+        let answer=reward_answer(decoded(t,p.tokens.view_of(),true),done)
+        answer!="" && answer==label
+    }
+    check(earned==p.reward && p.advantage==draw_credit(earned,wins,count,variable),"Reward or advantage mismatch")?
     earned
 }
-
+fn check_attempt(t:Lexicon,label:str,p:Attempt,limit:u64,wins:u64,seed:u64) -> bool fails {Problem} {
+    audit_attempt(t,label,p,limit,wins,seed,8,false,false)?
+}
 
 fn training_outcomes(root:str,s:TuneState) -> Vec<Outcome> needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     let t=lexicon(root)?
-    let data=problems(t,"$root/.cache/post/rl.clean",false)?
+    let data=policy_examples(t,"$root/.cache/post",s.recipe)?
+    let variable=four_draws(s.recipe)
     let modern=has("$root/runs/${s.id}/source/stage")
+    if variable {
+        check(s.total==data.len(),"Wrong policy task count")?
+        let a=std.sys.Fs.read("$root/.cache/post/requests.pack")?
+        check(std.bytes.eq(a.view_of(),std.sys.Fs.read("$root/runs/${s.id}/source/requests.pack")?.view_of()),"Changed policy partition")?
+    }
     let all:Vec<Outcome> = []
     let head=0u64;let room=0u64
-    let correct=0u64;let mixed=0u64;let updates=0u64
+    let correct=0u64;let mixed=0u64;let updates=0u64;let draws=0u64
     let used=std.Set.new<u64>()
+    let h=Allocation {}
+    let wave=Wave {end:0,limit:0}
+    let first=0u64
     for line in json_lines("$root/runs/${s.id}/rewards.jsonl")? {
         let q=std.json.decode<Outcome>(line) ?? fail .Invalid {msg:"Broken reward log"}
-        check(q.n==8 && q.wins<=q.n && q.update<=updates && used.insert(q.prompt) &&
+        check(q.wins<=q.n && q.update<=updates && used.insert(q.prompt) &&
             (s.recipe=="focused8" || q.prompt==all.len()),"Bad RL prompt or reward count")?
-        if modern || !q.attempts.is_empty() {
-            check(q.actor==s.id && (s.parent=="" || q.parent==s.parent) && q.prompt<data.len() &&
-                q.input==data[q.prompt].prompt && q.attempts.len()==8,"Wrong policy or training example")?
-            // Recreate the packet boundary and the exact policy version
-            // available when this prompt was sampled, including zero steps.
-            let cost=8u64*(q.input.len()+policy_limit(s.recipe))
+        let limit=policy_limit(s.recipe)
+        if variable {
+            if all.len()==wave.end {
+                first=all.len();head=updates;wave=policy_wave(data,first,s.recipe,h)?
+            }
+            check(q.n==wave.takes[all.len()-first] && q.update==head,"Rollout budget or policy mismatch")?
+            limit=wave.limit
+        }else{
+            check(q.n==8,"Wrong legacy draw count")?
+            let cost=8u64*(q.input.len()+limit)
             if cost>room {room=TUNE_BATCH;head=updates}
-            check(cost<=room && q.update==head,"Stale or impossible policy update")?
+            check(cost<=room && (!modern || q.update==head),"Stale policy update")?
             room-=cost
+        }
+        if modern || variable || !q.attempts.is_empty() {
+            check(q.actor==s.id && (s.parent=="" || q.parent==s.parent) && q.prompt<data.len() &&
+                q.input==data[q.prompt].prompt && q.attempts.len()==q.n,"Wrong policy or training example")?
             let count=0u64
-            for j in 0..8u64 {
+            for j in 0..q.n {
                 let initial=policy_salt(s.recipe)+(all.len()*8u64+j)*4096u64
-                if check_attempt(t,data[q.prompt].key,q.attempts[j],policy_limit(s.recipe),q.wins,initial)? {count+=1}
+                if audit_attempt(t,data[q.prompt].key,q.attempts[j],limit,q.wins,initial,q.n,instruction_task(data[q.prompt]),variable)? {count+=1}
             }
             check(count==q.wins,"Cannot reproduce training reward")?
         }
+        if variable {register_group(mut h,data[q.prompt],q.wins,q.n)}
         if !all.is_empty() {check(q.update>=all[all.len()-1u64].update,"RL update moved backwards")?}
         if q.wins>0 && q.wins<q.n {
             mixed+=1
             if q.update==updates {updates+=1}
         }
-        correct+=q.wins
+        draws+=q.n;correct+=q.wins
         all.push(Outcome {prompt:q.prompt,wins:q.wins,n:q.n,update:q.update})
     }
-    if modern && s.recipe!="focused8" {check(all.len()==data.len(),"Incomplete exploration coverage")?}
-    check(s.stage=="rl" && s.finished && all.len()==s.seen && s.samples==8u64*s.seen &&
-        s.groups==mixed && updates==s.step && s.correct==correct,"RL evidence differs from the recorded stage")?
+    if modern && s.recipe!="focused8" && (!variable || s.total==s.seen) {check(all.len()==data.len(),"Incomplete exploration coverage")?}
+    check(s.stage=="rl" && s.finished && all.len()==s.seen && s.samples==draws &&
+        draws==s.seen*(if variable {4u64}else{8u64}) && s.groups==mixed &&
+        updates==s.step && s.correct==correct,"RL evidence differs from the recorded stage")?
     all
 }
 
@@ -248,7 +377,7 @@ fn focus_order(rows:Vec<Outcome>) -> Vec<u64> {
 }
 
 fn training_order(root:str,s:TuneState,total:u64) -> Vec<u64> needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
-    if s.recipe=="loo8" || s.recipe=="long8" {
+    if four_draws(s.recipe) || s.recipe=="loo8" || s.recipe=="long8" {
         let ids:Vec<u64> = []
         for i in 0..total {ids.push(i)}
         return ids
@@ -268,53 +397,53 @@ fn training_order(root:str,s:TuneState,total:u64) -> Vec<u64> needs {std.sys.Fs}
 fn reinforce(root:str,dir:str,out:str,mut st:TuneState,mode:u64)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let t=lexicon(root)?
-    let training=problems(t,"$dir/rl.clean",false)?
+    let training=policy_examples(t,dir,st.recipe)?
     let order=training_order(root,st,training.len())?
     let q:Vec<ProblemSet> = []
     for j in order {q.push(training[j].clone())}
     let salt=policy_salt(st.recipe)
     let validation=validation_prefix(root)?
     let panels=live_panels(t,dir,validation.view_of())?
+    let variable=four_draws(st.recipe)
+    let history=Allocation {}
+    if variable && st.seen>0 {
+        let past=st.clone();past.finished=true
+        for v in training_outcomes(root,past)? {register_group(mut history,q[v.prompt],v.wins,v.n)}
+    }
     let f=std.sys.Fs.open("$out/rewards.jsonl",if st.seen>0 {.Append}else{.CreateNew})?
     defer {std.sys.Fs.close(move f) ?? ()}
     check(st.total==0 || st.total==q.len(),"Changed RL examples")?
     st.total=q.len()
-    let k:u64=8
     let next=st.resume_next
-    let limit=policy_limit(st.recipe)
     tune_log(out,mut st)?
     while st.seen<q.len() {
         let begin=st.seen
-        let end=begin
-        let space=TUNE_BATCH
-        while end<q.len() {
-            let need=(q[end].prompt.len()+limit)*k
-            if need>space {break}
-            space-=need;end+=1
-        }
-        check(end>begin,"RL prompt too long")?
         let began=now()
-        let paths=generate_batch(q,begin,end,k,1.0f32,limit,salt)?
+        let wave=policy_wave(q,begin,st.recipe,history)?
+        let paths=draw_wave(q,begin,wave,salt)?
         st.signal.gen_s+=now()-began
         let ref_start=now()
         let reference=parent_scores(paths)?
         st.signal.ref_s+=now()-ref_start
-        let cursor=0u64
+        let cursor=0u64;let start=0u64
         let batch=TuneBatch {}
-        for i in begin..end {
-            let bucket=if q[i].task=="gsm8k" {0u64}else{1u64}
+        for i in begin..wave.end {
+            let k=wave.takes[i-begin]
+            let request=instruction_task(q[i])
+            let bucket=if request {2u64}else if q[i].task=="gsm8k" {0u64}else{1u64}
             let hit:Vec<bool> = []
             let wins:u64=0
-            let start=(i-begin)*k
             for j in 0..k {
                 let p:view Draw=paths[start+j]
-                let answer=reward_answer(sequence(t,p),p.done)
+                let text=sequence(t,p)
+                let answer=if request {std.text.trim(text)}else{reward_answer(text,p.done)}
                 st.signal.gen+=p.ids.len()-p.offset
                 st.signal.context+=p.ids.len()
                 st.signal.entropy+=p.entropy
                 if !p.done {st.signal.cut+=1}
                 if p.done && answer!="" {st.signal.parsed+=1}
-                let valid=p.done && answer!="" && answer==q[i].key
+                let valid=if request {request_earned(t,p.ids.slice(p.offset,p.ids.len()),q[i].key)}
+                    else {p.done && answer!="" && answer==q[i].key}
                 if valid {wins+=1}
                 hit.push(valid)
             }
@@ -329,24 +458,24 @@ fn reinforce(root:str,dir:str,out:str,mut st:TuneState,mode:u64)
                     st.signal.drift+=p.behavior[x].to_f64()+ref.to_f64()
                 }
                 st.signal.traced+=length
-                receipt.attempts.push(Attempt {seed:salt+(i*k+j)*4096u64,
+                let value=draw_credit(hit[j],wins,k,variable)
+                receipt.attempts.push(Attempt {seed:salt+(i*8u64+j)*4096u64,
                     stop:if p.done {"eos"}else{"limit"},tokens:p.ids.slice(p.offset,p.ids.len()),
                     logp:p.behavior.clone(),ref_nll:reference.slice(cursor,cursor+length),
-                    reward:hit[j],advantage:if wins==0 || wins==k {0.0f32}else{credit(hit[j],wins,k)},entropy:p.entropy})
+                    reward:hit[j],advantage:value,entropy:p.entropy})
+                if value!=0.0f32 {train_doc(mut batch,p.ids.view_of(),p.offset,value)?}
                 cursor+=length
             }
+            start+=k
             evidence_line(f,json(receipt))?
+            if variable {register_group(mut history,q[i],wins,k)}
             st.samples+=k;st.correct+=wins;st.seen+=1
-            st.signal.wins[wins]+=1;st.signal.sources[bucket]+=1
-            st.signal.by_task[bucket]+=k;st.signal.passed[bucket]+=wins
-            if wins==0 || wins==k {continue}
-            st.groups+=1
-            for j in 0..k {
-                let p:view Draw=paths[start+j]
-                train_doc(mut batch,p.ids.view_of(),p.offset,credit(hit[j],wins,k))?
-            }
+            st.signal.wins[wins*8u64/k]+=1;st.signal.sources[bucket]+=1
+            if !request {st.signal.by_task[bucket]+=k;st.signal.passed[bucket]+=wins}
+            if wins>0 && wins<k {st.groups+=1}
         }
-        check(cursor==reference.len(),"Unconsumed reference scores")?
+        check(cursor==reference.len() && start==paths.len() &&
+            st.samples==st.seen*(if variable {4u64}else{8u64}),"Inconsistent policy group")?
         if batch.targets>0 {
             let p=st.seen.to_f64()/st.total.to_f64()
             let before=now()

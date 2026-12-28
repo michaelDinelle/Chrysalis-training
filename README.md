@@ -223,6 +223,31 @@ The optional transfer check uses 128 deterministic examples per family. Arithmet
 </details>
 
 <details>
+<summary><strong>V4.1 · Can the model change its answer when the instruction changes?</strong></summary>
+
+The control is the saved V4 mixed checkpoint `20261228T020734Z-3523db` at update 1,503. Each supervised arm starts from the same screened 20B V1 base with the original per-update learning-rate clock. The data treatments change packing density. Compare the actual input positions and supervised targets as well as update counts.
+
+| Comparison | Recipe | Change |
+| --- | --- | --- |
+| Conversation cleanup | `v41-clean-u1503` | Replace repeated first exchanges and malformed replies with screened follow-ups. |
+| Paired requests | `v41-pairs-u1503` | Vary the requested behavior while holding facts fixed. |
+| Contrastive training | `v41-contrast-u1503` | Keep the positive examples fixed and contrast the two answers at the first token where they differ, including a possible stop. |
+| Retention | `v41-retain-u1503` and `v41-combine-u1503` | Halve the learning rate for the paired and contrastive arms respectively. |
+| Replay coverage | `v41-wide-u1503` | Preserve the half-rate contrastive schedule while covering all 20 source pools. |
+| Grounded conversation | `v41-ground-u1503` | Ask two different questions about one screened training passage. |
+| Signal strength | `v41-emphasis-u1503` | Triple the weight of paired responses in the half-rate supervised arm. |
+| Answer comparison | `v41-calibrate-u1503` | Add one screened multiple-choice training group per 24 mixed examples to the same half-rate arm. |
+| Policy allocation | `v41-fixed` and `v41-adaptive` | Branch independently from one supervised checkpoint. Compare four draws each with allocations of eight, two and two per triple using only past training outcomes. |
+
+Run `./lab prepare-requests` after preparing the original supervised inputs. Use `./lab sft-plan BASE_ID RECIPE` for CPU accounting. On the rental, explicitly launch one stage with `bash post/run.sh sft BASE_ID RECIPE` or `bash post/run.sh rl SFT_ID RECIPE`. Use the same parent from `./lab policy-parent` for both policy arms. If no supervised arm qualifies, the policy study uses the strongest pair count within 0.635 BPB, falling back to 0.645. That fallback confers no promotion. Both policy arms train on screened math and independent instruction practice. The instruction verifier requires a complete, correct response in the requested form. Math uses the existing answer verifier. A group with identical rewards contributes no gradient.
+
+Run `bash post/run.sh check MODEL_ID dev` once for the control and each completed arm. Check the table first. Repeating a recorded check is refused. Each split has 256 situations across eight families. Both requests in a pair must pass. The controller regrades the saved response tokens and stores the counts in the owning model’s development records in [results.tsv](results.tsv). Use `./lab paired-report MODEL_ID` to inspect gains and losses by task. The bootstrap resamples whole families and measures sensitivity to their mix. It cannot quantify seed variation.
+
+`./lab candidate BASE_ID v41` requires four complete evaluations, final validation BPB ≤0.645, an eight-task private mean at least as high as the control’s and a strict gain in complete pairs. The highest pair count wins. Ties go to higher private mean, then earlier entry. Without an eligible improvement the control remains selected. After locking the decision, run `bash post/run.sh check MODEL_ID confirm` for the qualifying finalist and the control to open separate task families. This closes the campaign to further fitting. These controlled tests do not measure general conversational quality. The public comparison and pretraining records are unaffected.
+
+</details>
+
+<details>
 <summary><strong>Release commands</strong></summary>
 
 Run each step explicitly in an interactive terminal. Pass the emitted run ID to the next operation.

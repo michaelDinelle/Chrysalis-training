@@ -45,7 +45,7 @@ fn api_error(status:u16,msg:str) -> http.Response {
 fn available_model(root:str) -> Option<Row> needs {std.sys.Fs} fails {Problem} {
     let r=selected(ledger(root)?)
     if r is .Some(model) {
-        let _=available(root,model)?
+        let _=checkpoint_path(root,model)?
         if model.protocol!="" {directory("$root/${model.source}")?}
     }
     r
@@ -86,7 +86,7 @@ fn models(root:str) -> http.Response needs {std.sys.Fs} fails {Problem,std.sys.I
     let frozen=frozen_model(b)
     for r in inference_rows(b) {
         let intact=try {
-            let _=available(root,r)?
+            let _=checkpoint_path(root,r)?
             if r.protocol!="" {directory("$root/${r.source}")?}
             if r.engine=="historical-v1" && r.protocol==FRESH {let _=plain_file("$root/.cache/v1-parity/libchcuda.so")?}
             true
@@ -157,7 +157,10 @@ fn request_job(root:str,req:http.Request,id:http.ConnId,q:std.sync.Shared<std.sy
     let guard=try {guard_generation(root)?} catch {_=>return .Some(api_error(409,"Generation already in progress"))}
     defer {std.sys.Fs.close(move guard) ?? ()}
     let model=try {inference_row(ledger(root)?,job.model)?} catch {_=>return .Some(api_error(404,"Unknown checkpoint. Refresh the list."))}
-    let _=available(root,model)?
+    let _=checkpoint_path(root,model)?
+    if model.protocol==RELEASE && !has("$root/${model.checkpoint}/model.safetensors") {
+        let _=command("$root/lab",["restore-post",model.run.clone()],root)?
+    }
     job.steps=integer(model.steps);job.tokens=integer(model.tokens);job.start=(now()*1000.0).to_u64()
     let work=Pending {id,command:worker_args(root,model)?,input:json(job)}
     if job.stream {

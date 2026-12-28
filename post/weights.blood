@@ -1,0 +1,117 @@
+namespace lab
+
+fn checkpoint_path(root:str,r:Row) -> str needs {std.sys.Fs} fails {Problem} {
+    if r.protocol==RELEASE && run_id(r.run) && r.checkpoint=="runs/${r.run}/final" {
+        let dir="$root/${r.checkpoint}"
+        let path="$dir/model.safetensors"
+        if !has(path) && has("$path.delta") {
+            for name in ["meta.json","model.safetensors.basis","model.safetensors.delta"] {
+                let _=plain_file("$dir/$name")?
+            }
+            return dir
+        }
+    }
+    available(root,r)?
+}
+
+// Cold post-training weights. The dictionary is a local immutable link, so
+// deleting the donor cannot break a sibling. Every decoded block has its own
+// integrity check. Compare every byte before releasing a materialized copy.
+enum Cold { Encode, Check, Restore }
+fn cold_file(path:str,mode:Cold) needs {std.sys.Fs,HostAbi} fails {Problem,std.sys.IoError} {
+    let key="$path.basis";let delta="$path.delta"
+    let n=plain_file(key)?.len
+    let packing=mode is .Encode
+    let checking=mode is .Check
+    if packing || checking {check(plain_file(path)?.len==n,"Wrong checkpoint layout")?}
+    let limit=if packing {n}else{plain_file(delta)?.len}
+    let input=std.sys.Fs.open(if packing {path.clone()}else{delta.clone()},.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close(move input) ?? ()}
+    let ref=std.sys.Fs.open(key,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close(move ref) ?? ()}
+    let dest=if packing {delta.clone()}else{path.clone()}
+    let tmp="$dest.partial"
+    let f=if checking {std.sys.Fs.open(path,.ReadNonBlockNoFollow)?}else{std.sys.Fs.open(tmp,.CreateNew)?}
+    defer {std.sys.Fs.close(move f) ?? ();if !checking {std.sys.Fs.remove(tmp) ?? ()}}
+    let refbuf=std.bytes.Bytes.with_capacity(BLOCK)
+    let buf=std.bytes.Bytes.with_capacity(BLOCK)
+    let plane=Vec.filled(BLOCK,0u8)
+    let z=std.bytes.Bytes.with_capacity(MAX_FRAME+16u64)
+    let pos=0u64;let read=0u64
+    while pos<n {
+        let size=minn(BLOCK,n-pos)
+        exactly(ref,pos,size,mut refbuf)?
+        let y=refbuf.view_of()
+        if packing {
+            exactly(input,pos,size,mut buf)?
+            let h=std.hash.xxh64(buf.view_of(),pos)
+            let x=buf.slice_mut(0,size)
+            for i in 0..size {x[i]=x[i]^y[i]}
+            transpose(buf.view_of(),mut plane.slice_mut(0,size),4,false)
+            z.clear();z.push_u64_le(h);z.resize(MAX_FRAME+8u64,0)
+            let len=HostAbi.compress(mut z.slice_mut(8,8u64+MAX_FRAME),plane.slice(0,size),3)
+            check(len>0 && len<=MAX_FRAME,"Cold storage compression failed")?
+            std.sys.Fs.write_all(f,z.view_range(0,8u64+len))?
+        }else{
+            check(limit>read+8u64,"Missing checkpoint block")?
+            exactly(input,read,minn(MAX_FRAME+8u64,limit-read),mut z)?
+            let frame=z.view_range(8,z.len())
+            let len=HostAbi.frame(frame)
+            check(len>0 && len<=frame.len() && HostAbi.expand(mut plane.slice_mut(0,size),frame[0..len])==size,
+                "Damaged checkpoint block")?
+            read+=8u64+len
+            buf.resize(size,0)
+            transpose(plane.slice(0,size),mut buf.slice_mut(0,size),4,true)
+            let x=buf.slice_mut(0,size)
+            for i in 0..size {x[i]=x[i]^y[i]}
+            check(std.hash.xxh64(buf.view_of(),pos)==std.bytes.load_u64_le(z.view_of(),0),"Checkpoint checksum failed")?
+            if checking {
+                exactly(f,pos,size,mut refbuf)?
+                check(std.bytes.eq(buf.view_of(),refbuf.view_of()),"Checkpoint differs after restoration")?
+            }else{std.sys.Fs.write_all(f,buf.view_of())?}
+        }
+        pos+=size
+    }
+    check(packing || read==limit,"Unexpected trailing data")?
+    if !checking {std.sys.Fs.sync(f,.Stable)?;link_file(tmp,dest)?}
+}
+fn post_archive(root:str,id:str,basis:str) needs {std.sys.Fs,HostAbi} fails {Problem,std.sys.IoError} {
+    check(run_id(id) && (basis=="" || (run_id(basis) && basis!=id)),"Invalid archive ID")?
+    let lock=write_lock(root)?
+    defer {std.sys.Fs.close(move lock) ?? ()}
+    let b=ledger(root)?
+    let i=tune_index(b,id)
+    check(i<b.post.len(),"Unknown checkpoint")?
+    let p:view PostRecord=b.post[i]
+    let dir="$root/runs/$id/final"
+    let file="$dir/model.safetensors"
+    check((p.state.stage=="sft" || p.state.stage=="rl") && p.state.finished && p.checks.len()==4,"Only complete SFT/RL branches")?
+    if basis=="" {
+        if !has(file) {cold_file(file,.Restore)?}
+        if has("$file.delta") {
+            cold_file(file,.Check)?
+            std.sys.Fs.remove("$file.delta")?
+            std.sys.Fs.remove("$file.basis")?
+            sync_dir(dir)?
+        }
+        return
+    }
+    let j=tune_index(b,basis)
+    check(j<b.post.len() && b.post[j].state.stage=="sft" && release_origin(b,id)!=NONE &&
+        release_origin(b,id)==release_origin(b,basis) && frozen_model(b)!=id,"Unrelated or frozen checkpoint")?
+    check_post_files(root,p)?
+    let st=plain_file(file)?
+    check(st.nlink==1 && !has("$root/runs/$id/resume"),"Retire verified recovery buffers first")?
+    if !has("$file.basis") {
+        let donor="$root/runs/$basis/final/model.safetensors"
+        check(plain_file(donor)?.len==st.len,"Different tensor layout")?
+        link_file(donor,"$file.basis")?
+    }
+    if !has("$file.delta") {cold_file(file,.Encode)?}
+    cold_file(file,.Check)?
+    let same=plain_file(file)?
+    check(same.inode==st.inode && same.modified.ns==st.modified.ns && plain_file("$file.delta")?.len<st.len,
+        "Changed checkpoint or ineffective compression")?
+    std.sys.Fs.remove(file)?
+    sync_dir(dir)?
+}

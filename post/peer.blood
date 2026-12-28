@@ -150,6 +150,10 @@ fn verify_choice(mut score:Result,row:std.json.DocNode,a:ChoiceAnswer) fails {Pr
 // Recompute the complete private comparison from the raw greedy
 // generations and candidate NLLs. No model calls or public answers.
 fn verify_development(root:str,dir:str,item:Probe) needs {std.sys.Fs} fails {Problem} {
+    let _=development_hits(root,dir,item)?
+}
+fn development_hits(root:str,dir:str,item:Probe) -> Vec<Vec<bool>> needs {std.sys.Fs} fails {Problem} {
+    let values=Vec.filled(8u64,Vec.new<bool>())
     let input="$root/.cache/post"
     let proofs=json_lines("$dir/dev-${item.ordinal}.jsonl")?
     let math=json_lines("$input/dev.clean")?
@@ -164,7 +168,7 @@ fn verify_development(root:str,dir:str,item:Probe) needs {std.sys.Fs} fails {Pro
         let a=std.json.decode<MathAnswer>(proofs[i]) ?? fail .Invalid {msg:"Missing development response"}
         let predicted=canonical(final_text(a.response))
         check(a.i==i && a.draws==1 && a.index==0 && a.task==SUITE[k] && a.answer==predicted,"Misaligned development response")?
-        let _=grade_math(mut scores[k],[predicted],canonical(math_gold(row)))?
+        values[k].push(grade_math(mut scores[k],[predicted],canonical(math_gold(row)))?)
     }
     let start=[0u64;8]
     let offset=math.len()
@@ -176,8 +180,11 @@ fn verify_development(root:str,dir:str,item:Probe) needs {std.sys.Fs} fails {Pro
         let k=suite_index(field(row,"task"))?
         check(k>=2 && scores[k].n<DEV_N[k-2u64],"Unexpected development item")?
         let a=std.json.decode<ChoiceAnswer>(proofs[start[k]+scores[k].n]) ?? fail .Invalid {msg:"Bad development evidence"}
+        let prior=primary_correct(scores[k])
         verify_choice(mut scores[k],row,a)?
+        values[k].push(primary_correct(scores[k])>prior)
     }
     validate_scores(scores,false)?
     check(post_counts(scores)==post_counts(item.scores),"Development score does not match the stored responses")?
+    values
 }

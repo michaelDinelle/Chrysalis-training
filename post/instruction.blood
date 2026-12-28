@@ -1,0 +1,376 @@
+namespace lab
+
+// Independent prompts, no history shared across test items. Neither generator
+// supplies training instructions, preference alternatives or RL questions.
+const DEV_FAMILIES:[str;8]=["register","calendar","catalog","routing","membership","stock","editor","invariance"]
+const TEST_FAMILIES:[str;8]=["museum","rotation","logbook","forecast","exceptions","shopping","transcription","revision"]
+const PAIRS:u64=32
+const I_CONTROL:str="20261228T020734Z-3523db"
+const I_BASE:str="20261227T173012Z-95b8eb"
+struct RequestPair {one:str,two:str,a:str,b:str}
+fn chat_turn(s:str) -> str {"User: $s\nAssistant:"}
+fn ask_pair(q:str,a:str,r:str,b:str) -> RequestPair {
+    RequestPair {one:chat_turn(q),two:chat_turn(r),a:a.clone(),b:b.clone()}
+}
+fn private_pair(testing:bool,k:u64,i:u64) -> RequestPair {
+    let h=std.hash.mix64(77561u64+k*1000u64+i+if testing {400000u64}else{0u64})
+    let u=11u64+i
+    let v=53u64+h%42u64
+    let x=if h%2u64==0 {u}else{v}
+    let y=u+v-x
+    let words=if testing {
+        ["amber","zinc","opal","fern","indigo","saffron","pearl","quartz","driftwood","copper","salt","onyx","lilac","ivory","marble","velvet"]
+    }else{
+        ["rook","finch","wren","heron","ibis","dove","eagle","hawk","kite","swan","swift","crane","crow","owl","robin","tern"]
+    }
+    let j=(i*13u64+3u64*k)%16u64
+    let m=words[j].clone()
+    let n=words[(j+1u64+i/16u64)%16u64].clone()
+    let amount=2u64+(h%7u64)
+    let plus=u+amount;let minus=u-amount
+    let high=if x>y {m.clone()}else{n.clone()}
+    let low=if x<y {m.clone()}else{n.clone()}
+    if !testing {
+        match k {
+            0=>{
+                let p="Visitor register: $m signed in at desk $x, $n at desk $y."
+                return ask_pair("$p Which visitor was at desk $x? Print the lowercase name alone.",m,
+                    "$p I need only the name beside desk $y in lowercase.",n)
+            }
+            1=>{
+                let p="My calendar originally had $m in slot $x.\nAssistant: Understood.\nUser: I moved $m to slot $y."
+                return ask_pair("$p Fill in the current slot as 'slot N' without quotes.","slot $y",
+                    "$p Which slot did it occupy before the move? Respond exactly as slot followed by a space and the digits.","slot $x")
+            }
+            2=>{
+                let p="Catalog: the left label reads $m and the right label reads $n."
+                return ask_pair("$p Supply a JSON object with two string fields left and right for those labels. Nothing else.",
+                    "{\"left\":\"$m\",\"right\":\"$n\"}",
+                    "$p Give me just the two labels separated by a slash, right before left, without spaces.","$n/$m")
+            }
+            3=>{
+                let p="The $m route is $x km long. The $n route is $y km long."
+                return ask_pair("$p Which is shorter? Use the route name and no other words.",low,
+                    "$p Which is longer? Use the route name and no other words.",high)
+            }
+            4=>{
+                let p="The club list for hall $u is $m and $n. An empty hall next door is closed."
+                let t=words[(j+7u64)%16u64].clone()
+                return ask_pair("$p Is $t listed? Answer exactly yes or no.","no",
+                    "$p Is $n listed? Answer exactly yes or no.","yes")
+            }
+            5=>{
+                let p="A stand holds $u postcards."
+                return ask_pair("$p I sell $amount. State the balance as N postcards, with no punctuation.","$minus postcards",
+                    "$p I buy $amount more. State the balance as N postcards, with no punctuation.","$plus postcards")
+            }
+            6=>{
+                let p="The editor picked the title $m for issue $u."
+                return ask_pair("$p Give just the title.",m,"$p Complete this sentence with the title and repeat the entire sentence including its period: The title is ___.","The title is $m.")
+            }
+            _=>return ask_pair("Entry $u is marked $n. Which mark belongs to entry $u? One lowercase word.",n,
+                "The neighboring entry $v has mark $m, while $u has mark $n. Write only the lowercase mark belonging to $u.",n)
+        }
+    }
+    match k {
+        0=>{
+            let p="Museum floor guide, gallery $u. $m is displayed upstairs. $n is displayed downstairs."
+            ask_pair("$p Name the upstairs exhibit in one word.",m,"$p Give only the downstairs exhibit's name.",n)
+        }
+        1=>ask_pair("Rotate the list $m $u $n one place to the left. Separate items by spaces. Return the result alone.","$u $n $m",
+                   "Rotate the list $m $u $n one place to the right. Return only the space-separated result.","$n $m $u")
+        2=>{
+            let p="A log records material $m from lot $u and a sample $n from lot $v."
+            ask_pair("$p Write just the material names as a JSON array in recording order.","[\"$m\",\"$n\"]",
+                     "$p Write just the material names as a JSON array in reverse recording order.","[\"$n\",\"$m\"]")
+        }
+        3=>{
+            let p="Forecast: $x degrees in $m, $y degrees in $n."
+            ask_pair("$p Write only the warmer location surrounded by parentheses.","($high)",
+                     "$p Write only the colder location surrounded by parentheses.","($low)")
+        }
+        4=>{
+            let p="Permit $u grants access to all workshops except $n."
+            ask_pair("$p Can its holder enter $n? Respond with granted or refused.","refused",
+                     "$p Can its holder enter $m? Respond with granted or refused.","granted")
+        }
+        5=>{
+            let p="A receipt shows $u dollars in cash and a $amount dollar voucher."
+            ask_pair("$p What amount was covered by those two methods together? Use USD followed by a space and the whole dollar amount.","USD $plus",
+                     "$p How much more was covered by cash than by voucher? Use USD followed by a space and the whole dollar amount.","USD $minus")
+        }
+        6=>ask_pair("Transcribe the badge $m-$u in lowercase twice, separated by one space. No other text.","$m-$u $m-$u",
+                     "Transcribe the badge $m-$u in lowercase once without commentary.","$m-$u")
+        _=>{
+            let p="Order $u had an original decoration of $m.\nAssistant: All right.\nUser: I then changed it to $n.\nAssistant: Got it.\nUser:"
+            ask_pair("$p Undo the last change. Give the resulting decoration in one word.",m,
+                     "$p Keep the last change. Give the resulting decoration in one word.",n)
+        }
+    }
+}
+
+// Exact text up to surrounding whitespace. For machine-readable tasks use
+// the actual JSON tree, enforcing arity, field names, values and their types.
+fn follows(text:str,goal:str) -> bool {
+    let s=std.text.trim(text)
+    if s==goal {return true}
+    if !std.text.starts_with(goal,"[") && !std.text.starts_with(goal,"{") {return false}
+    let d=std.json.Doc.parse(s) ?? return false
+    let g=std.json.Doc.parse(goal) ?? return false
+    let a=d.root();let b=g.root()
+    if a.len()!=b.len() {return false}
+    if b.is_array() {
+        if !a.is_array() {return false}
+        for i in 0..b.len() {
+            let v=a.at(i) ?? return false
+            let w=b.at(i) ?? return false
+            if (v.as_str() ?? "")!=(w.as_str() ?? "") {return false}
+        }
+        return true
+    }
+    if !a.is_object() {return false}
+    let fields=b.fields()
+    while fields.next(b) is .Some(f) {
+        let key=f.key_str()
+        let s=field(b,key)
+        if s=="" || field(a,key)!=s {return false}
+    }
+    true
+}
+
+@derive(std.Json)
+struct InstructionScore {
+    split:str,elapsed:f64=0.0,hits:Vec<u64> = [],pairs:Vec<u64> = [],cut:u64=0,role:u64=0
+}
+@derive(std.Json)
+struct Response {model:str,family:str,prompt:str,tokens:Vec<u16>}
+fn instruction_summary(q:InstructionScore) -> str {
+    let parts:Vec<str> = []
+    let names=if q.split=="confirm" {TEST_FAMILIES}else{DEV_FAMILIES}
+    for i in 0..q.hits.len() {
+        parts.push("${names[i]}=${q.hits[i]}/64,${q.pairs[i]}/32")
+    }
+    parts.push("clipped=${q.cut}");parts.push("role=${q.role}")
+    std.text.join(parts," ")
+}
+fn instruction_line(owner:TuneState,q:InstructionScore) -> str {
+    let row=Row {run:owner.id.clone(),parent:owner.parent.clone(),status:"dev-point",
+        steps:"${owner.step}",tokens:"${owner.slots}",diag_s:compact_number(q.elapsed),diag_state:"follow-${q.split}",
+        gpu:GPU,source:"runs/${owner.id}/follow-${q.split}.jsonl",description:instruction_summary(q),
+        recipe:owner.recipe.clone(),engine:"native",protocol:RELEASE}
+    let s=encode(row,true)
+    for _ in 0..24u64 {s.push("\t-")}
+    s
+}
+fn read_instructions(mut b:Book,r:Row,line:str) fails {Problem} {
+    check(!b.post.is_empty() && positive(r.diag_s),"Missing instruction owner")?
+    let i=b.post.len()-1u64
+    let q=InstructionScore {split:if r.diag_state=="follow-dev" {"dev"}else{"confirm"},elapsed:decimal(r.diag_s)}
+    let v=std.text.split(r.description," ")
+    check(v.len()==10,"Incomplete instruction suite")?
+    for j in 0..10u64 {
+        let p=std.text.split(v[j],"=")
+        check(p.len()==2,"Broken instruction summary")?
+        if j==8 {q.cut=natural(p[1])?;continue}
+        if j==9 {q.role=natural(p[1])?;continue}
+        let counts=std.text.split(p[1],",")
+        check(counts.len()==2,"Incomplete instruction counts")?
+        let h=natural(std.text.split(counts[0],"/")[0])?
+        let both=natural(std.text.split(counts[1],"/")[0])?
+        check(h<=PAIRS*2u64 && both<=PAIRS && both*2u64<=h && h<=PAIRS+both,"Inconsistent pair count")?
+        q.hits.push(h);q.pairs.push(both)
+    }
+    let s:view TuneState=b.post[i].state
+    check(q.cut<=512 && q.role<=512 && fitted(s.stage) && instruction_line(s,q)==line &&
+        ((q.split=="dev" && b.post[i].follow.is_empty()) || (q.split=="confirm" && b.post[i].follow.len()==1)),
+        "Detached, malformed or repeated instruction evidence")?
+    b.post[i].follow.push(move q)
+}
+fn private_requests(t:Lexicon,testing:bool,k:u64) -> Vec<ProblemSet> {
+    let v:Vec<ProblemSet> = []
+    for i in 0..PAIRS {
+        let p=private_pair(testing,k,i)
+        v.push(ProblemSet {task:"request",prompt:encode_text(t,p.one),key:p.a.clone()})
+        v.push(ProblemSet {task:"request",prompt:encode_text(t,p.two),key:p.b.clone()})
+    }
+    v
+}
+fn read_responses(t:Lexicon,path:str,id:str,split:str) -> InstructionScore needs {std.sys.Fs} fails {Problem} {
+    let evidence=json_lines(path)?
+    check(evidence.len()==16u64*PAIRS,"Incomplete instruction responses")?
+    let tally=InstructionScore {split:split.clone()}
+    let names=if split=="confirm" {TEST_FAMILIES}else{DEV_FAMILIES}
+    for k in 0..8u64 {
+        let h=0u64;let p=0u64;let previous=false
+        let questions=private_requests(t,split=="confirm",k)
+        for j in 0..questions.len() {
+            let row=std.json.decode<Response>(evidence[k*PAIRS*2u64+j]) ?? fail .Invalid {msg:"Malformed response"}
+            let n=row.tokens.len()
+            let prompt=decoded(t,questions[j].prompt.view_of(),true)
+            check(row.model==id && row.family==names[k] && row.prompt==prompt && n>0 && n<=64,"Wrong instruction packet")?
+            let done=row.tokens[n-1u64]<=1
+            let text=decoded(t,row.tokens.view_of(),true)
+            let ok=done && follows(text,questions[j].key)
+            for l in 0..n {
+                if row.tokens[l]<16 && l+1u64<n {ok=false}
+            }
+            if !done {check(n==64,"Incomplete response")?;tally.cut+=1}
+            if std.text.contains(text,"User:") || std.text.contains(text,"Assistant:") {tally.role+=1}
+            if ok {h+=1}
+            if j%2u64==1 && ok && previous {p+=1}
+            previous=ok
+        }
+        tally.hits.push(h);tally.pairs.push(p)
+    }
+    tally
+}
+fn count_pairs(q:InstructionScore) -> u64 {
+    let hits=0u64
+    for n in q.pairs {hits+=n}
+    hits
+}
+fn instruction_branch(b:Book,index:u64) -> bool {
+    let i=index
+    while i<b.post.len() {
+        let s:view TuneState=b.post[i].state
+        if std.text.starts_with(s.recipe,"v41-") {return true}
+        let earlier=tune_index(b,s.parent)
+        if earlier>=i {break}
+        i=earlier
+    }
+    false
+}
+// Keep the existing unrounded equal-task selection rule as a floor.
+fn dev_total(q:Probe) -> u64 {
+    let den=1u64
+    let seen=std.Set.new<u64>()
+    for row in q.scores {if seen.insert(row.n) {den*=row.n}}
+    let sum=0u64
+    for row in q.scores {sum+=primary_correct(row)*(den/row.n)}
+    sum
+}
+fn choose_instructions(b:Book) -> u64 fails {Problem} {choose_private(b,false)?}
+// Policy branches must share a measured supervised parent even when the
+// first policy arm has already set a higher score.
+fn choose_private(b:Book,supervised:bool) -> u64 fails {Problem} {
+    let c=tune_index(b,I_CONTROL)
+    let root=tune_index(b,I_BASE)
+    check(c<b.post.len() && root<b.post.len() && release_origin(b,I_CONTROL)==root &&
+        b.post[c].checks.len()==4 && b.post[c].validation.len()==4 && !b.post[c].follow.is_empty(),"Missing V4 instruction control")?
+    let best=c;let study=c
+    for i in 0..b.post.len() {
+        let p:view PostRecord=b.post[i]
+        if (supervised && p.state.stage!="sft") || !instruction_branch(b,i) || release_origin(b,p.state.id)!=root || !fitted(p.state.stage) || !p.state.finished ||
+            p.follow.is_empty() || p.checks.len()!=4 || p.validation.len()!=4 || p.checks[3].step!=p.state.step ||
+            p.validation[3].step!=p.state.step || p.validation[3].bpb<=0.0 || !(p.validation[3].bpb<=0.645) {continue}
+        let intact=true
+        for checkpt in p.checks {if !checkpt.finished || checkpt.diagnostics.len()!=5 {intact=false}}
+        if !intact {continue}
+        let rank=dev_total(p.checks[3])
+        let n=count_pairs(p.follow[0])
+        if supervised {
+            let other:view PostRecord= b.post[study]
+            let better=p.validation[3].bpb<=0.635
+            let current=other.validation[3].bpb<=0.635
+            let higher=n>count_pairs(other.follow[0]) || (n==count_pairs(other.follow[0]) && rank>dev_total(other.checks[3]))
+            if study==c || (better && !current) || (better==current && higher) {study=i}
+        }
+        if rank<dev_total(b.post[c].checks[3]) || n<=count_pairs(b.post[c].follow[0]) {continue}
+        let high=count_pairs(b.post[best].follow[0])
+        if n>high || (n==high && rank>dev_total(b.post[best].checks[3])) {best=i}
+    }
+    if supervised && best==c {study}else{best}
+}
+fn authorize_requests(b:Book,id:str,split:str) fails {Problem} {
+    let i=tune_index(b,id)
+    check(i<b.post.len() && fitted(b.post[i].state.stage) && release_origin(b,id)==tune_index(b,I_BASE) &&
+        (split=="dev" || split=="confirm"),"Expected a screened model and an instruction suite")?
+    let confirm=split=="confirm"
+    check(b.post[i].follow.len()==(if confirm {1u64}else{0u64}),"Instruction split already scored or missing development pass")?
+    if confirm {
+        let j=choose_instructions(b)?
+        check(j!=tune_index(b,I_CONTROL),"No eligible challenger for final confirmation")?
+        check(id==I_CONTROL || i==j,"Only the frozen finalist and control may be confirmed")?
+    }
+}
+fn instruction_check(root:str,t:Lexicon,id:str,split:str) needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Process} fails {Problem,std.sys.IoError} {
+    authorize_requests(ledger(root)?,id,split)?
+    let out="$root/runs/$id/follow-$split.jsonl"
+    let start=now()
+    let temp="$out.pending"
+    check(!has(out),"Do not overwrite an instruction measurement")?
+    {
+        let f=std.sys.Fs.open(temp,.CreateNew)?
+        defer {std.sys.Fs.close(move f) ?? ()}
+        let names=if split=="confirm" {TEST_FAMILIES}else{DEV_FAMILIES}
+        for k in 0..8u64 {
+            let queries=private_requests(t,split=="confirm",k)
+            let paths=generate_batch(queries,0,queries.len(),1,0.0f32,64,20261)?
+            for j in 0..paths.len() {
+                let p:view Draw=paths[j]
+                let entry=Response {model:id.clone(),family:names[k].clone(),
+                    prompt:decoded(t,queries[j].prompt.view_of(),true),tokens:p.ids.slice(p.offset,p.ids.len())}
+                evidence_line(f,json(entry))?
+            }
+        }
+        std.sys.Fs.sync(f,.Stable)?
+    }
+    let q=read_responses(t,temp,id,split)?
+    q.elapsed=now()-start
+    let lock=write_lock(root)?
+    defer {std.sys.Fs.close(move lock) ?? ()}
+    let b=ledger(root)?
+    authorize_requests(b,id,split)?
+    let i=tune_index(b,id)
+    b.post[i].follow.push(q.clone())
+    link_file(temp,out)?
+    try {install(root,b,"")?}catch {e=>{std.sys.Fs.remove(out) ?? ();fail e}}
+    std.sys.Fs.remove(temp)?
+    log_line("$id $split ${instruction_summary(q)}")?
+}
+
+// Jointly resample whole paired families, not 512 correlated prompts. This
+// measures sensitivity to family mix. It cannot estimate retraining noise.
+fn cluster_report(name:str,changes:Vec<f64>) -> str fails {Problem} {
+    check(changes.len()==8,"Need eight paired families")?
+    let mean=0.0f64
+    for v in changes {mean+=v/8.0}
+    let draws:Vec<u64> = []
+    for i in 0..10000u64 {
+        let x=0.0f64
+        for j in 0..8u64 {x+=changes[std.hash.mix64(10971u64+i*8u64+j)%8u64]/8.0}
+        draws.push(((x+1.0)*1000000.0).to_u64())
+    }
+    draws.sort()
+    let lo=draws[249].to_f64()/10000.0-100.0
+    let hi=draws[9749].to_f64()/10000.0-100.0
+    "$name delta=${fix(mean*100.0,3)}pp paired family bootstrap 95% [${fix(lo,3)}, ${fix(hi,3)}]pp"
+}
+fn compare_instructions(root:str,id:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let b=ledger(root)?
+    let c=tune_index(b,I_CONTROL);let i=tune_index(b,id)
+    check(c<b.post.len() && i<b.post.len() && b.post[c].checks.len()==4 && b.post[i].checks.len()==4 &&
+        release_origin(b,id)==release_origin(b,I_CONTROL),"Need matched private observations")?
+    let x:view PostRecord=b.post[c]
+    let y:view PostRecord=b.post[i]
+    let baseline=development_hits(root,"$root/runs/$I_CONTROL",x.checks[3])?
+    let trial=development_hits(root,"$root/runs/$id",y.checks[3])?
+    let changes:Vec<f64> = []
+    for k in 0..8u64 {
+        let up=0u64;let down=0u64
+        check(baseline[k].len()==trial[k].len() && trial[k].len()>0,"Unpaired tasks")?
+        for j in 0..trial[k].len() {
+            if trial[k][j] && !baseline[k][j] {up+=1}
+            if !trial[k][j] && baseline[k][j] {down+=1}
+        }
+        let net=(up.to_f64()-down.to_f64())/trial[k].len().to_f64()
+        changes.push(net)
+        log_line("${SUITE[k]} gained=$up lost=$down n=${trial[k].len()}")?
+    }
+    log_line(cluster_report("capability",changes)?)?
+    for j in 0..minn(x.follow.len(),y.follow.len()) {
+        let f:Vec<f64> = []
+        for k in 0..8u64 {f.push((y.follow[j].pairs[k].to_f64()-x.follow[j].pairs[k].to_f64())/PAIRS.to_f64())}
+        log_line(cluster_report("${x.follow[j].split}-pairs",f)?)?
+    }
+}

@@ -14,6 +14,9 @@ verify_worker(){
 }
 [[ -x .cache/app/tune ]]
 if [[ $stage != base ]];then [[ $parent =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ ]] || usage;fi
+restore_parent() {
+    if [[ -s runs/$1/final/model.safetensors.delta && ! -f runs/$1/final/model.safetensors ]];then ./lab restore-post "$1";fi
+}
 rate=$(./lab rate)
 test -n "$rate"
 recover=0
@@ -43,12 +46,14 @@ else
 fi
 case "$stage/$recipe" in
     validate/*|measure/*) [[ $recipe == final || $recipe =~ ^[1-9][0-9]{1,4}m?$ ]] || usage ;;
+    rl/v41-adaptive|rl/v41-fixed|sft/v41-clean-u1503|sft/v41-pairs-u1503|sft/v41-contrast-u1503|sft/v41-retain-u1503|sft/v41-combine-u1503|sft/v41-wide-u1503|sft/v41-ground-u1503|sft/v41-calibrate-u1503|sft/v41-emphasis-u1503) ;;
     sft/v4-*) [[ $recipe =~ ^v4-(mixed|cover|half|coverhalf|quarter)-u[1-9][0-9]*$ ]] || usage ;;
-    base/v1|base/v1-text|sft/broad|sft/concise|sft/practice|sft/balanced|sft/mixed|sft/transfer|sft/joint|sft/rank|rl/loo8|rl/long8|rl/focused8|dev/greedy|bench/frozen|check/parity|check/transfer) ;;
+    base/v1|base/v1-text|sft/broad|sft/concise|sft/practice|sft/balanced|sft/mixed|sft/transfer|sft/joint|sft/rank|rl/loo8|rl/long8|rl/focused8|dev/greedy|bench/frozen|check/parity|check/transfer|check/dev|check/confirm) ;;
     *) usage ;;
 esac
 if [[ $stage == base ]]; then [[ $parent == scratch ]] || usage
 else [[ $parent =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ ]] || usage; fi
+if [[ $stage != base ]];then restore_parent "$parent";fi
 if [[ $stage == validate || $stage == measure ]];then
     dir="$PWD/runs/$parent"
     at=$recipe; tag=${recipe%m}
@@ -83,14 +88,18 @@ else
     [[ -f "$checkpoint/model.safetensors" && ! -L "$checkpoint" && ! -L "$checkpoint/model.safetensors" ]]
     env_args+=("CH_EVAL=$PWD/data/eval.bin")
     if [[ $stage == rl || $stage == sft ]];then
+        if [[ $recipe == v41-* && $recipe != v41-clean-* ]];then
+            cmp .cache/post/requests.pack .cache/production/inputs/requests.pack
+            if [[ $recover == 1 ]];then cmp .cache/post/requests.pack "$out/source/requests.pack";fi
+        fi
         verify_worker
         test -s "$base/source/v1/model.cuh"
         check_plan "$base/source/recipe.env"
         diff -qr "$base/source/v1" v1
         env_args+=("CH_RESUME=$checkpoint" CH_OBSERVATIONS=5)
         if [[ $stage == rl ]];then env_args+=("CH_POLICY_REF=$checkpoint");fi
-        if [[ $recipe == mixed || $recipe == joint || $recipe == v4-* ]];then ./lab verify;fi
-        if [[ $recipe == v4-cover* ]];then ./lab verify-stock;fi
+        if [[ $recipe == mixed || $recipe == joint || $recipe == v4-* || ( $recipe == v41-* && $stage == sft ) ]];then ./lab verify;fi
+        if [[ $recipe == v4-cover* || $recipe == v41-wide-* || $recipe == v41-ground-* ]];then ./lab verify-stock;fi
         # Account for the rolling pair and a third generation in staging.
         # The final weights link to the last generation after validation.
         free=$(df -PB1 . |awk 'END{print $4}')
@@ -110,6 +119,7 @@ else
     cp -R native "$out/source/"
     cp lib/v1/libchcuda.so "$out/source/lib/"
     cp .cache/app/tune "$out/source/"
+    if [[ $recipe == v41-* && $recipe != v41-clean-* ]];then cp .cache/post/requests.pack "$out/source/";fi
     printf '%s %s %s\n' "$stage" "$parent" "$recipe" >"$out/source/stage"
     if [[ $stage == base ]];then
         if [[ $recipe == v1-text ]];then
