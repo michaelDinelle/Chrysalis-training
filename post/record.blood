@@ -477,7 +477,7 @@ fn post_parent(root:str,st:TuneState) needs {std.sys.Fs,std.sys.Env} fails {Prob
         }
         if st.stage=="sft" && std.text.starts_with(st.recipe,"v5-") {
             let wide=std.text.starts_with(st.recipe,"v5-transfer") || workspace_kind(st.recipe)>0
-            check(st.parent==(if wide {V5_WIDE}else{I_BASE}),"V5 treatment requires its declared parent")?
+            check(st.parent==(if sft_recipe(st.recipe)?.binding {V5_CONTROL}else if wide {V5_WIDE}else{I_BASE}),"V5 treatment requires its declared parent")?
         }else if st.stage=="sft" && sft_recipe(st.recipe)?.continuations {
             check(b.post[k].state.stage=="base" && is_v1(b.post[k].state.recipe),"Use the verified V1 base for mixed SFT")?
         }

@@ -1,0 +1,198 @@
+namespace lab
+
+// A supervision unit is a bijection between two real requests and two
+// distinct answers. Both answers must be invalid for the other request.
+// A length-normalized answer prior cancels out of the assignment margin.
+struct Association {one:str,two:str,first:str,second:str,domain:u64}
+fn bind_requests(domain:u64,a:str,b:str,x:str,y:str) -> Association {
+    Association {one:chat_turn(a),two:chat_turn(b),first:x.clone(),second:y.clone(),domain}
+}
+const BINDING_KINDS:u64=16
+const BINDING_COUNT:u64=2048
+fn association(k:u64,i:u64) -> Association {
+    let n=std.hash.mix64(84071321u64+i+k*84095u64)
+    let z=std.hash.mix64(n)
+    let w=std.hash.mix64(z)
+    let first=draw_word("Rachel|Evan|Mohammed|Taylor|Klaus|Nadia|Matteo|Lei|Pascal|Neil|Daniel|Lia|Carmen|Dara|Asha|Sasha",n)
+    let second=draw_word("Charlie|Sylvia|Chris|Grace|Elsa|David|Yara|Yuki|Jean|Lara|Faith|Sophie|Rohan|George|Andy|Ines",z)
+    let third=draw_word("Luca|Andrei|June|Alice|Elijah|Mariana|Yan|Clara|Giulia|Benjamin|Sanjay|Noah|Eloise|Jamal|Diana|Sofia",w)
+    let topic=draw_word("climbing|fencing|painting|photography|boxing|diving|bouldering|wrestling|archery|swimming|hockey|skiing|biking|chess|pottery|juggling|karate|darts|singing|dancing",w+17u64)
+    let object=draw_word("chocolate|tulip|caramel|coffee|vanilla|rose|coconut|linen|fleece|paper|leather|ginger|noodle|cocoa|turmeric|honey|pepper|chili|clay|sugar|cream|butter|nutmeg",n+9u64)
+    let alt=draw_word("button|ring|thread|suitcase|coin|badge|ribbon|tunnel|straw|clock|gum|pencil|cookie|band|gift|card|cup|shoe|poster|quilt|frame",z+11u64)
+    let x=5u64+n%70u64;let y=1u64+w%(x-1u64);let j=x+y
+    let number=101u64+z%800u64
+    let a=2u64+w%8u64;let b=2u64+z%7u64
+    let concise=draw_word("Just the answer.|Keep your reply to the result.|Omit all commentary.|No other text.|I need an exact value.|Send back only the requested part.|No surrounding words, please.",n+14u64)
+    let own=draw_word("I have a $topic question.|My kids are learning about $topic.|I'm working on $topic statistics.|Looking at event $number,|My notes on $topic say:",w+5u64)
+    let flip=n%2u64==0
+    let left=if flip {first.clone()}else{second.clone()}
+    let right=if flip {second.clone()}else{first.clone()}
+    match k {
+        0=>{
+            let story=draw_word("$left picked the $object and $right took the $alt.|The $alt belongs to $right. $left owns the $object.|$left kept the $object after a discussion with $right, who left with the $alt.",w)
+            return bind_requests(1,"$story Who ended up with the $object? $concise","$story Name the person with the $alt. $concise",left,right)
+        }
+        1=>{
+            let rel=draw_word("taller|older|faster|slower|younger|shorter|stronger|richer|lighter|heavier|quicker",w)
+            let p="$own $left is $rel than $third. $third is $rel than $right."
+            let q="$own $third is $rel than $left. $right is $rel than $third."
+            let ask="Between $first and $second, who is $rel? One name."
+            return bind_requests(1,"$p $ask","$q $ask",left,right)
+        }
+        2=>{
+            let p=if flip {"$first scored $x, $second scored $y, $third scored $j."}else{"$third has $j points. $second has $y. $first has $x."}
+            return bind_requests(2,"$own $p Give just the name with the lowest score.","$own $p Who is runner-up, by highest points? $concise",second,first)
+        }
+        3=>{
+            let p="The $topic center had $j passes. $left took $y passes, then $right turned in $a additional passes."
+            return bind_requests(2,"$p How many are there now? Give only the integer.","$p How many passes were left immediately after $left's withdrawal? Give just the integer.","${x+a}","$x")
+        }
+        4=>{
+            let p="Shift roster $number: red = $first, green = $second, blue = $third."
+            let q=draw_word("List the first names only, separated by commas with no spaces.|Make a compact CSV line of names, without spaces or a header.",n+2u64)
+            return bind_requests(1,"$p Green and red, please. $q","$p Red and blue, please. $q","$second,$first","$first,$third")
+        }
+        5=>{
+            let item=draw_word("gift|award|prize|delivery|request|entry|pick|supply|category|sample|material|option|field",n+4u64)
+            let p="In draw $number, $first selects $object and $second picks $alt."
+            let fmt=draw_word("Write a JSON object with a single '$item' field. No markdown.|Output only JSON. Use $item as the single key.|Fill {\"$item\":\"...\"} with the answer and give just that object.",w)
+            return bind_requests(1,"$p What's the $item for $first? $fmt","$p Which $item did $second choose? $fmt","{\"$item\":\"$object\"}","{\"$item\":\"$alt\"}")
+        }
+        6=>{
+            let p="Two items on order $number. $first requests $x $object boxes and $second wants $y $alt boxes."
+            let first_note="Hi $first, your order of $x $object boxes is confirmed."
+            return bind_requests(0,"$p Write a sentence confirming $first's order. Include the first name.","$p Send $second a quick confirmation in one sentence with their name.",first_note,"Hi $second, your order of $y $alt boxes is confirmed.")
+        }
+        7=>{
+            let p="The winner of $topic contest $number was $left. $third was the host."
+            return bind_requests(0,"$p Announce the winner in a full sentence.","$p In a complete sentence, say who hosted it.","$left won $topic contest $number.","$third hosted $topic contest $number.")
+        }
+        8=>{
+            let p="$first's ID is $number and $second's ID is $x.\nAssistant: Got it.\nUser: Change $first's ID to $y. Keep $second's."
+            return bind_requests(5,"$p What's $first's new ID? $concise","$p Read out $second's ID. $concise","$y","$x")
+        }
+        9=>{
+            let p="Keep a running list: $object, $alt.\nAssistant: Added both.\nUser: Insert $topic at the beginning and remove $alt.\nAssistant: Done.\nUser:"
+            return bind_requests(5,"$p What was removed? $concise","$p What is the second entry now? $concise",alt,object)
+        }
+        10=>{
+            let p=draw_word("def calc(t):\n    a = t + $x\n    return a * $b|def calc(t):\n    return ($x + t) * $b",w)
+            return bind_requests(3,"$p\nprint(calc($y))\nWhat is printed? $concise","$p\nprint(calc($j))\nWhat is printed? $concise","${j*b}","${(x+j)*b}")
+        }
+        11=>{
+            let q="For a $topic course with $first, the materials fee is $x and tuition costs $a per hour. Use variable x for the number of hours and * for multiplication."
+            return bind_requests(3,"$q Just the expression for the total, including materials.","$q Give only the expression for labor, excluding materials.","$x + $a * x","$a * x")
+        }
+        12=>{
+            let p="Which value does this routine return? Use digits only.\ncount = $y\nfor step in range($a):\n    count += $b\n"
+            return bind_requests(3,"${p}return count","${p}return count + $x","${y+a*b}","${j+a*b}")
+        }
+        13=>{
+            let verb=draw_word("show|price_of|rate|history|reading|reserve|check|find|open|fetch|balance|venue|lookup|forecast|details|result|total",n)
+            let p="Call $verb(code) for details. $first's code is $number and $second's is $x. Don't invent a result."
+            return bind_requests(4,"$p Give just the command for $first.","$p Return only the command for $second.","$verb($number)","$verb($x)")
+        }
+        14=>{
+            let op=draw_word("seat|owner|size|total|balance|task|price|detail|weight|amount|color|location|read",n)
+            let p="I need the $op on invoice $number. Only use $op(invoice) when the data are missing."
+            return bind_requests(4,"$p I lost the document. Provide the call.","$p I found it. The $op is $x. Give the value directly.","$op($number)","$x")
+        }
+        _=>{
+            let result="status=$object priority=$alt"
+            let start="$first has ticket $number. Call detail(number), then give one word."
+            let context="\nAssistant: detail($number)\nTool: $result\nAssistant:"
+            return Association {domain:4,one:"User: $start What's the priority?$context",two:"User: $start What's the status?$context",first:alt,second:object}
+        }
+    }
+}
+
+fn assignment_bytes(root:str) -> std.bytes.Bytes needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let t=lexicon(root)?
+    let dir="$root/.cache/post"
+    let idx=screen_index("$dir/prompts.tsv",t)?
+    let g=exclusions(root)?
+    add_holdout(root,t,mut g,true)?
+    for file in ["exam","choice-dev","dev","rl"] {guard_prompts(mut g,"$dir/$file.jsonl")?}
+    let seen=std.Set.new<str>()
+    protect_capabilities(mut g,mut seen)?
+    let data=std.bytes.Bytes.new()
+    for family in 0..BINDING_KINDS {
+        let n=0u64;let i=0u64
+        while n<BINDING_COUNT {
+            i+=1
+            check(i<40u64*BINDING_COUNT,"Not enough valid counterfactuals in $family, found $n")?
+            let a=association(family,i)
+            if a.first==a.second || a.one==a.two {continue}
+            let verify=true
+            for prompt in [a.one.clone(),a.two.clone()] {
+                if seen.contains(std.text.lower(prompt)) ||
+                    !clean_lesson(t,idx,mut g,prompt,a.first)? || !clean_lesson(t,idx,mut g,prompt,a.second)? {verify=false}
+            }
+            if !verify {continue}
+            let _=seen.insert(std.text.lower(a.one));let _=seen.insert(std.text.lower(a.two))
+            data.push_u16_le(a.domain.to_u16())
+            for seq in [a.one.clone(),a.two.clone()," ${a.first}"," ${a.second}"] {
+                let ids=encode_text(t,seq)
+                check(ids[0]==0 && ids.len()>=2 && ids.len()<=256,"Invalid assignment sequence")?
+                data.push_u16_le((ids.len()-1u64).to_u16())
+                for j in 1..ids.len() {check(ids[j]>=16,"Control symbol in text")?;data.push_u16_le(ids[j])}
+            }
+            n+=1
+        }
+    }
+    data
+}
+fn prepare_bindings(root:str) needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let pack="$root/.cache/post/association5.pack"
+    let witness="$root/.cache/production/inputs/association5.pack"
+    let a=assignment_bytes(root)?
+    let b=assignment_bytes(root)?
+    check(std.bytes.eq(a.view_of(),b.view_of()),"Nondeterministic assignment generator")?
+    if !has(pack) {std.sys.Fs.write_atomic(pack,a.view_of())?}
+    if !has(witness) {std.sys.Fs.write_atomic(witness,b.view_of())?}
+    check(std.bytes.eq(a.view_of(),std.sys.Fs.read(pack)?.view_of()) && equal_file(pack,witness)? &&
+        plain_file(pack)?.inode!=plain_file(witness)?.inode,"Unverified assignment data")?
+    log_line("${BINDING_KINDS*BINDING_COUNT} assignments · ${2u64*BINDING_KINDS*BINDING_COUNT} different requests · ${a.len()} bytes")?
+}
+fn bind_options(dir:str,mut d:Collection,joint:bool) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let a=words_le(std.sys.Fs.read("$dir/association5.pack")?.view_of())?
+    let at=0u64
+    for _ in 0..BINDING_KINDS*BINDING_COUNT {
+        check(at<a.len() && a[at]<6,"Invalid task bucket")?
+        let domain=a[at].to_u64();at+=1
+        let parts:Vec<Vec<u16>> = []
+        for k in 0..4u64 {
+            check(at<a.len(),"Incomplete pair")?
+            let n=a[at].to_u64();at+=1
+            check(n>0 && n<256 && at+n<=a.len(),"Ill-formed response length")?
+            let seq:Vec<u16> = []
+            if k<2 {seq.push(0)}
+            for i in at..at+n {check(a[i]>=16,"Bad assignment token")?;seq.push(a[i])}
+            if k>=2 {seq.push(0)}
+            parts.push(move seq)
+            at+=n
+        }
+        check(parts[0]!=parts[1] && parts[2]!=parts[3],"Degenerate answer assignment")?
+        let q=Alternative {cut:parts[0].len(),other_cut:parts[1].len(),options:[],answer:if joint {NONE}else{NONE-1u64}}
+        let n=0u64
+        for (x,y) in [(0u64,2u64),(0u64,3u64),(1u64,3u64),(1u64,2u64)] {
+            let doc=parts[x].clone()
+            for r in parts[y] {doc.push(r)}
+            n+=doc.len();q.options.push(move doc)
+        }
+        let source=if domain==2 {0u64}else if domain==0 {2u64}else{1u64}
+        d.order.push(TuneSample {start:d.alternatives.len(),source,domain,n,response:0})
+        d.alternatives.push(move q)
+    }
+    check(at==a.len(),"Trailing pair data")?
+}
+fn assignment_gradient(loss:[f64],joint:bool) -> Vec<f64> fails {Problem} {
+    check(loss.len()==4,"Need both answers under both requests")?
+    for x in loss {check(finite(x) && x>=0.0,"Invalid assignment likelihood")?}
+    let a=loss[0]-loss[1];let b=loss[2]-loss[3]
+    let u=if joint {0.5*(a+b)}else{a}
+    let v=if joint {u}else{b}
+    let left=1.0/(1.0+(-u).exp())
+    let right=1.0/(1.0+(-v).exp())
+    [0.25+left,-left,0.25+right,-right]
+}

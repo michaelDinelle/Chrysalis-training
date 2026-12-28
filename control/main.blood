@@ -93,7 +93,10 @@ fn dispatch(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.s
         log_line(b.post[best].state.id)?;return
     }
     if a=="paired-report" && n==2 {compare_instructions(home,args[1])?;return}
+    if a=="screen-review" && n==1 {screen_review(home)?;return}
+    if a=="blind-pairs" && n==3 {blind_pairs(home,args[1],natural(args[2])?)?;return}
     if a=="screen-transfer" && n==1 {screen_transfer(home)?;return}
+    if a=="prepare-bindings" && n==1 {prepare_bindings(home)?;return}
     if a=="prepare-v5" && n==1 {prepare5(home)?;prepare_human5(home)?;return}
     if a=="prepare-dialogue" && n==1 {prepare_human5(home)?;return}
     if a=="prepare-requests" && n==1 {build_practice(home)?;return}

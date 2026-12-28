@@ -2,7 +2,7 @@
 # Explicit operations only. No stage submits a successor or a public score.
 set -euo pipefail
 cd "$(dirname "$0")"/..
-usage() { echo 'usage: bash post/run.sh base scratch v1 20000000000 | resume ID | replay ID | cap5 ID dev|confirm | validate|measure ID 100m|...|final | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
+usage() { echo 'usage: bash post/run.sh base scratch v1 20000000000 | resume ID | replay ID | cap5 ID dev|confirm | blind5 ID | validate|measure ID 100m|...|final | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
 [[ -t 0 && -t 1 && $# -ge 2 ]] || usage
 stage=$1 parent=$2 recipe=${3:-}
 token_recipe() { sed 's/^CH_SECONDS=3600$/CH_TARGETS=20000000000/' post/base.env; }
@@ -21,8 +21,9 @@ read_engine(){
     local src="$PWD/runs/$parent/source"
     if [[ -f "$src/workspace" ]];then
         [[ -s $src/foundation.safetensors && ! -L $src/foundation.safetensors && ! -L $src/lib/libchcuda.so ]]
-        read -r kind recorded ancestor name < "$src/stage"
-        [[ $kind == sft && $recorded == "$parent" && $(cat "$src/workspace") == "$(./lab workspace-kind "$name")" ]]
+        local kind ancestor name extra
+        read -r kind ancestor name extra < "$src/stage"
+        [[ $kind == sft && -z $extra && $ancestor == 20261228T051416Z-f5b4fc && $(cat "$src/workspace") == "$(./lab workspace-kind "$name")" ]]
         engine="$src/lib"
     fi
 }
@@ -30,8 +31,8 @@ if [[ $stage != base ]];then [[ $parent =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ ]] |
 restore_parent() {
     if [[ -s runs/$1/final/model.safetensors.delta && ! -f runs/$1/final/model.safetensors ]];then ./lab restore-post "$1";fi
 }
-if [[ $stage == replay || $stage == cap5 ]];then
-    if [[ $stage == replay ]];then [[ $# == 2 ]] || usage;else [[ $# == 3 && ($recipe == dev || $recipe == confirm) ]] || usage;fi
+if [[ $stage == replay || $stage == cap5 || $stage == blind5 ]];then
+    if [[ $stage != cap5 ]];then [[ $# == 2 ]] || usage;else [[ $# == 3 && ($recipe == dev || $recipe == confirm) ]] || usage;fi
     [[ -s runs/$parent/final/model.safetensors && ! -L runs/$parent &&
        ! -L runs/$parent/final && ! -L runs/$parent/final/model.safetensors ]]
     verify_worker
@@ -76,7 +77,7 @@ case "$stage/$recipe" in
     validate/*|measure/*) [[ $recipe == final || $recipe =~ ^[1-9][0-9]{1,4}m?$ ]] || usage ;;
     rl/v41-adaptive|rl/v41-fixed|sft/v41-clean-u1503|sft/v41-pairs-u1503|sft/v41-contrast-u1503|sft/v41-retain-u1503|sft/v41-combine-u1503|sft/v41-wide-u1503|sft/v41-ground-u1503|sft/v41-calibrate-u1503|sft/v41-emphasis-u1503) ;;
     rl/v5-*) [[ $recipe =~ ^v5-(uniform|adaptive|length)(-repeat)?$ ]] || usage ;;
-    sft/v5-*) [[ $recipe =~ ^v5-(acquire|pref|retain|transfer|linear|memory|recur2|recur4|depth|sparse)(-repeat)?$ ]] || usage ;;
+    sft/v5-*) [[ $recipe =~ ^v5-(acquire|pref|retain|transfer|assign|pair|(linear|memory|recur2|recur4|depth|sparse|linear-cap|memory-cap|sparse-cap)(-slow)?)(-repeat)?$ ]] || usage ;;
     sft/v4-*) [[ $recipe =~ ^v4-(mixed|cover|half|coverhalf|quarter)-u[1-9][0-9]*$ ]] || usage ;;
     base/v1|base/v1-text|sft/broad|sft/concise|sft/practice|sft/balanced|sft/mixed|sft/transfer|sft/joint|sft/rank|rl/loo8|rl/long8|rl/focused8|dev/greedy|bench/frozen|check/parity|check/transfer|check/dev|check/confirm) ;;
     *) usage ;;
@@ -122,13 +123,17 @@ else
         if [[ $recipe == v5-* ]];then
             if [[ $stage == sft ]];then profile=$(./lab workspace-kind "$recipe");fi
             if [[ $profile != 0 ]];then
-                [[ $stage == sft && $profile =~ ^[1-6]$ && $parent == 20261228T051416Z-f5b4fc ]]
+                [[ $stage == sft && $profile =~ ^[1-9]$ && $parent == 20261228T051416Z-f5b4fc ]]
                 work="$PWD/.cache/workspace-${SM:-120}"
                 cmp "$work/libchcuda.so" "$work/verified"
                 for input in workspace.cuh workspace.patch gradient_test.cu workspace_test.cc;do
                     cmp "post/worker/$input" "$work/$input"
                 done
                 if [[ $recover == 0 ]];then engine="$work";else cmp "$engine/libchcuda.so" "$work/verified";fi
+            fi
+            if [[ $recipe == v5-assign* || $recipe == v5-pair* ]];then
+                cmp .cache/post/association5.pack .cache/production/inputs/association5.pack
+                if [[ $recover == 1 ]];then cmp .cache/post/association5.pack "$out/source/association5.pack";fi
             fi
             for name in skills5 language5;do
                 cmp ".cache/post/$name.pack" ".cache/production/inputs/$name.pack"
@@ -179,6 +184,7 @@ else
     cp .cache/app/tune "$out/source/"
     if [[ $recipe == v41-* && $recipe != v41-clean-* ]];then cp .cache/post/requests.pack "$out/source/";fi
     if [[ $recipe == v5-* ]];then
+        if [[ $recipe == v5-assign* || $recipe == v5-pair* ]];then cp -p .cache/post/association5.pack "$out/source/";fi
         for name in skills5 language5;do cp -p ".cache/post/$name.pack" "$out/source/$name.pack";done
     fi
     printf '%s %s %s\n' "$stage" "$parent" "$recipe" >"$out/source/stage"

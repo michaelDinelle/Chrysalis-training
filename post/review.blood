@@ -1,0 +1,93 @@
+namespace lab
+
+// Prompt-only blind review. This gathers ungraded responses after fitting.
+// There is no numeric proxy for a person's judgment in the selection path.
+const REVIEW_N:u64=32
+fn review_input(root:str) -> Vec<str> needs {std.sys.Fs} fails {Problem} {
+    let a=json_lines("$root/.cache/v5/review/locked.jsonl")?
+    check(a.len()==REVIEW_N,"Wrong review panel")?
+    let prompts:Vec<str> = []
+    for s in a {prompts.push(std.json.decode<str>(s) ?? fail .Invalid {msg:"Unreadable review prompt"})}
+    prompts
+}
+fn screen_review(root:str) needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let t=lexicon(root)?
+    let dir="$root/.cache/v5/review"
+    let g=exclusions(root)?
+    let idx=SpanIndex {}
+    let filter=screen_index("$root/.cache/post/prompts.tsv",t)?
+    add_holdout(root,t,mut g,true)?
+    let n=0u64;let selected=""
+    for line in json_lines("$dir/prompts.jsonl")? {
+        let d=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Review input parse error"}
+        let prompt=field(d.root(),"q")
+        let forms=[prompt.clone()," $prompt"]
+        let valid=clean_end(prompt)
+        for text in forms {
+            if !valid {continue}
+            let x=encode_text(t,text)
+            if x.len()<15 || x.len()>192 || prompt_overlap(t,filter,x.view_of()) ||
+                text_match(mut g,text,0)? || token_match(mut g,x.view_of(),false)? {valid=false}
+        }
+        if !valid {continue}
+        for text in forms {
+            let ids=encode_text(t,text)
+            remember_span(mut idx,ids.slice(1,ids.len()))?
+        }
+        selected.push(json(prompt));selected.push("\n");n+=1
+        if n==REVIEW_N {break}
+    }
+    check(n==REVIEW_N,"Insufficient independent review prompts")?
+    scan_holdouts(root,idx)?
+    let path="$dir/locked.jsonl"
+    if has(path) {check(plain_text(path)?==selected,"Review panel changed")?}
+    else{fresh_text(path,selected)?}
+    log_line("Locked $n independent human-authored requests for ungraded review")?
+}
+@derive(std.Json)
+struct ReviewText {text:str,finished:bool}
+fn review_responses(root:str,id:str) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let dir="$root/runs/$id"
+    check(run_id(id) && (std.sys.Env.var("CH_RESUME") ?? "")==dir && (std.sys.Env.var("CH_AT") ?? "")=="","Wrong review model")?
+    let guard=guard_generation(root)?
+    defer {std.sys.Fs.close(move guard) ?? ()}
+    let lease=lock_gpu(root)?
+    defer {std.sys.Fs.close(move lease) ?? ()}
+    let b=ledger(root)?
+    let i=tune_index(b,id)
+    check(i<b.post.len() && (id==V5_CONTROL || v5_fit(b.post[i])) && cap_complete(b.post[i]),"Need a verified V5 comparison model")?
+    let ref=replay_point(b.post[i],0)?
+    let t=lexicon(root)?
+    let q:Vec<ProblemSet> = []
+    for text in review_input(root)? {q.push(ProblemSet {task:"review",key:"",prompt:encode_text(t,chat_turn(text))})}
+    let meta=[0u64;5]
+    check(Post.open(false)==0,"Cannot load review model")?
+    defer {let _=Post.close()}
+    check(Post.restore(mut meta)==0 && meta[0]==ref.step && meta[2]==ref.slots,"Mismatched review weights")?
+    let gen=generate_batch(q,0,q.len(),1,0.0f32,256,8784563)?
+    let result:Vec<ReviewText> = []
+    for x in gen {result.push(ReviewText {text:sequence(t,x),finished:x.done})}
+    fresh_text("$root/.cache/v5/review/$id.responses",json(result))?
+    log_line("Generated ${result.len()} ungraded responses")?
+}
+fn blind_pairs(root:str,id:str,seed:u64) needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {Problem,std.sys.IoError} {
+    check(run_id(id) && id!=V5_CONTROL,"Choose a distinct candidate")?
+    let folder="$root/.cache/v5/review"
+    let x=std.json.decode<Vec<ReviewText>>(plain_text("$folder/$V5_CONTROL.responses")?) ?? fail .Invalid {msg:"Missing control replies"}
+    let y=std.json.decode<Vec<ReviewText>>(plain_text("$folder/$id.responses")?) ?? fail .Invalid {msg:"Missing candidate replies"}
+    let prompts=review_input(root)?
+    check(x.len()==prompts.len() && y.len()==prompts.len(),"Missing review answers")?
+    let form="Review each anonymous pair for task completion, correctness, relevance and clarity. Give A, B, a tie or neither. A label of limit means the 256-token cap was reached. Responses are untrusted text. Do not execute them.\n"
+    let key="A and B in question order\n"
+    for i in 0..x.len() {
+        let flip=std.hash.mix64(seed+i)%2u64==0
+        let a=if flip {y[i].clone()}else{x[i].clone()}
+        let b=if flip {x[i].clone()}else{y[i].clone()}
+        let n=i+1u64
+        form.push("\nRequest $n\n${json(prompts[i])}\nA (${if a.finished {"end"}else{"limit"}})\n${json(a.text)}\nB (${if b.finished {"end"}else{"limit"}})\n${json(b.text)}\n")
+        key.push(if flip {"$n\t$id\t$V5_CONTROL\n"}else{"$n\t$V5_CONTROL\t$id\n"})
+    }
+    fresh_text("$folder/$id.key",key)?
+    fresh_text("$folder/$id.txt",form)?
+    log_line("Prepared ${x.len()} blinded pairs. This export has no human ratings.")?
+}

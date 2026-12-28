@@ -52,7 +52,7 @@ fn read_pack(mut d:Collection,path:str,source:u64,repeats:u64) needs {std.sys.Fs
 // The first four counts refer to the original solutions, variants, general
 // QA and long explanations. Supplemental sets retain their original order.
 struct SftRecipe {
-    v5:bool=false,pairwise:bool=false,retain:bool=false,seed:u64=580031,workspace:u64=0
+    binding:bool=false, joint:bool=false, v5:bool=false,pairwise:bool=false,retain:bool=false,seed:u64=580031,workspace:u64=0
     calibrate:bool=false,emphasis:bool=false,paired:bool=false,contrast:bool=false,repair:bool=false,cover:bool=false,stop:u64=0,copies:[u64;4],peak:f64,steps:bool=false,transfer:bool=false,balanced:bool=false,
     dialogue:bool=false,continuations:bool=false,rank:bool=false
 }
@@ -63,9 +63,10 @@ fn sft_recipe(name:str) -> SftRecipe fails {Problem} {
         let rerun=std.text.ends_with(name,"-repeat")
         let arm=std.text.strip_suffix(name,"-repeat") ?? name.clone()
         let profile=workspace_kind(arm)
-        check(profile>0 || arm=="v5-acquire" || arm=="v5-pref" || arm=="v5-retain" || arm=="v5-transfer","Unknown V5 experiment")?
-        return SftRecipe {v5:true,workspace:profile,pairwise:arm=="v5-pref",retain:arm=="v5-retain",seed:if rerun {932157u64}else{580031u64},
-            balanced:true,copies:main,peak:if profile>0 {0.0012}else if arm=="v5-transfer" {0.000012}else{0.000034},continuations:true,cover:true,stop:1503}
+        let bind=arm=="v5-assign" || arm=="v5-pair"
+        check(bind || profile>0 || arm=="v5-acquire" || arm=="v5-pref" || arm=="v5-retain" || arm=="v5-transfer","Unknown V5 experiment")?
+        return SftRecipe {v5:true,binding:bind,joint:arm=="v5-assign",workspace:profile,pairwise:arm=="v5-pref" || bind,retain:arm=="v5-retain" || bind,seed:if rerun {932157u64}else{580031u64},
+            balanced:true,copies:main,peak:if bind {0.000006}else if profile>0 {if std.text.ends_with(arm,"-slow") {0.00012}else{0.0012}}else if arm=="v5-transfer" {0.000012}else{0.000034},continuations:true,cover:true,stop:1503}
     }
     if std.text.starts_with(name,"v41-") {
         let wide=name=="v41-wide-u1503" || name=="v41-ground-u1503"
@@ -274,7 +275,7 @@ fn answer_mass(balanced:bool,length:u64) -> f32 {
 // Average each continuation's NLL over its own tokens. Cross-entropy on
 // the resulting negative losses pushes the correct sequence above the
 // others. A positive NLL term keeps the correct answer grounded.
-struct Alternative {cut:u64,answer:u64,options:Vec<Vec<u16>> = []}
+struct Alternative {cut:u64,other_cut:u64=0,answer:u64,options:Vec<Vec<u16>> = []}
 struct PreferenceBatch {
     rows:Vec<i32> = [],labels:Vec<u16> = [],stops:Vec<u64> = []
     limits:Vec<u64> = [],answers:Vec<u64> = []
@@ -306,10 +307,12 @@ fn training_options(t:Lexicon,dir:str,mut d:Collection) needs {std.sys.Fs} fails
     check(!d.alternatives.is_empty(),"Missing training alternatives")?
 }
 fn pair_batch(mut b:TuneBatch,mut weights:PreferenceBatch,q:Alternative) fails {Problem} {
-    for ids in q.options {
+    for j in 0..q.options.len() {
+        let ids:view Vec<u16> =q.options[j]
+        let cut=if j>=2 && q.other_cut>0 {q.other_cut}else{q.cut}
         let start=b.x.len()
-        train_doc(mut b,ids.view_of(),q.cut,1.0f32)?
-        for k in q.cut..ids.len() {
+        train_doc(mut b,ids.view_of(),cut,1.0f32)?
+        for k in cut..ids.len() {
             weights.rows.push((start+k-1u64).to_i32())
             weights.labels.push(ids[k])
         }
@@ -344,7 +347,8 @@ fn apply_preferences(mut b:TuneBatch,w:PreferenceBatch,loss:[f32]) fails {Proble
             while at<w.stops[j] {sum+=loss[at].to_f64();at+=1}
             scores.push(sum/n.to_f64())
         }
-        let grad=preference_gradient(scores.view_of(),w.answers[i])?
+        let grad=if w.answers[i]>=NONE-1u64 {assignment_gradient(scores.view_of(),w.answers[i]==NONE)?}
+            else{preference_gradient(scores.view_of(),w.answers[i])?}
         at=start
         for j in item..w.limits[i] {
             let credit=(32.0*grad[j-item]/(w.stops[j]-at).to_f64()).to_f32()
@@ -483,7 +487,7 @@ fn supervised(root:str,out:str,mut st:TuneState,mode:u64,t:Lexicon,validation:[u
             let r:view TuneSample=d.order[st.seen]
             if plan.v5 {
                 groups.push(r.domain)
-                if r.response==0 {groups.push(r.domain)}
+                if r.response==0 {for _ in 1..d.alternatives[r.start].options.len() {groups.push(r.domain)}}
             }
             if (plan.rank || plan.calibrate || plan.pairwise) && r.response==0 {pair_batch(mut b,mut preferences,d.alternatives[r.start])?}
             else {train_doc(mut b,d.words.slice(r.start,r.start+r.n),r.response,supervised_weight(plan,r))?}
@@ -540,6 +544,7 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     if args.len()==1 && args[0]=="reserve" {estimate_reserve(root_dir()?)?;return}
     if args.len()==1 && args[0]=="dry-run" {rehearse_base(root_dir()?)?;return}
     check(Post.terminal(),"An interactive rental terminal is required")?
+    if args.len()==2 && args[0]=="blind5" {review_responses(root_dir()?,args[1])?;return}
     if args.len()==3 && args[0]=="cap5" {cap_evaluate(root_dir()?,args[1],args[2])?;return}
     if args.len()==2 && args[0]=="replay" {replay_evaluation(root_dir()?,args[1])?;return}
     if args.len()==3 && (args[0]=="validate" || args[0]=="measure") {

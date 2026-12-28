@@ -308,3 +308,66 @@ test "a workspace without its captured frozen weights cannot appear as available
         assert try {workspace_files(root,id,6)?;false} catch {_=>true}
     }
 }
+
+test "assignment credit cancels common answer bias and penalizes a swap" {
+    let a=assignment_gradient([1.0f64,1.0,1.0,1.0],true)?
+    let b=assignment_gradient([8.0f64,1.0,1.0,8.0],true)?
+    assert a==b && a==[0.75f64,-0.5,0.75,-0.5]
+    let local=assignment_gradient([8.0f64,1.0,1.0,8.0],false)?
+    assert local[0]>1.2 && local[2]<0.26
+    let c=assignment_gradient([5.0f64,1.0,4.0,2.0],true)?
+    assert c[0]>1.0 && c[1]<0.0 && c[2]==c[0] && c[3]==c[1]
+    assert try {let _=assignment_gradient([2.0f64,3.0],true)?;false} catch {_=>true}
+}
+test "counterfactuals keep separate prompt masks even for unequal requests" {
+    let q=Alternative {cut:2,other_cut:4,answer:NONE,
+        options:[[0u16,31,40,0],[0u16,31,41,0],[0u16,38,32,31,41,0],[0u16,38,32,31,40,0]]}
+    let batch=TuneBatch {}
+    let pref=PreferenceBatch {}
+    pair_batch(mut batch,mut pref,q)?
+    assert pref.rows==[1i32,2,5,6,11,12,17,18]
+    apply_preferences(mut batch,pref,[1.0f32;8])?
+    normalize5(mut batch,[1u64,1,1,1],sft_recipe("v5-assign")?)?
+    assert batch.w[1]>0.0f32 && batch.w[5]<0.0f32 && batch.w[11]>0.0f32 && batch.w[17]<0.0f32
+    for i in [0u64,3,4,7,8,9,10,13,14,15,16,19] {assert batch.w[i]==0.0f32}
+    let left=sft_recipe("v5-pair")?;let right=sft_recipe("v5-assign")?
+    assert left.binding && right.binding && !left.joint && right.joint && left.peak==right.peak && left.seed==right.seed
+}
+
+test "one factor slow residuals preserve the parent geometry and schedule" {
+    for tag in ["linear","memory","recur2","recur4","depth","sparse"] {
+        let a=sft_recipe("v5-$tag")?
+        let b=sft_recipe("v5-$tag-slow")?
+        assert a.workspace==b.workspace && b.workspace>0 && a.seed==b.seed && a.stop==b.stop
+        assert std.f64.abs(a.peak-10.0*b.peak)<1e-10
+    }
+    assert try {let _=sft_recipe("v5-pref-slow")?;false} catch {_=>true}
+}
+
+test "assignment exposures match across independent and joint objectives" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) && has("$root/.cache/post/association5.pack") {
+            let x=Collection {};let y=Collection {}
+            bind_options("$root/.cache/post",mut x,false)?
+            bind_options("$root/.cache/post",mut y,true)?
+            assert x.order.len()==BINDING_KINDS*BINDING_COUNT && x.order.len()==y.order.len()
+            for i in 0..x.order.len() {
+                let a:view Alternative=x.alternatives[i]
+                let b:view Alternative=y.alternatives[i]
+                assert a.options==b.options && a.cut==b.cut && a.other_cut==b.other_cut && a.answer!=b.answer
+                assert a.options[0].slice(0,a.cut)==a.options[1].slice(0,a.cut)
+                assert a.options[2].slice(0,a.other_cut)==a.options[3].slice(0,a.other_cut)
+                assert a.options[0].slice(a.cut,a.options[0].len())==a.options[3].slice(a.other_cut,a.options[3].len())
+                assert a.options[1].slice(a.cut,a.options[1].len())==a.options[2].slice(a.other_cut,a.options[2].len())
+            }
+        }
+    }
+}
+test "bounded residual identity is distinct even with equal tensor counts" {
+    for (name,k) in [("linear",7u64),("memory",8u64),("sparse",9u64)] {
+        let c=sft_recipe("v5-$name-cap")?
+        let raw=sft_recipe("v5-$name")?
+        assert c.workspace==k && raw.workspace<7 && workspace_count(raw.workspace)==workspace_count(c.workspace)
+        assert c.seed==raw.seed && c.stop==raw.stop && c.peak==raw.peak
+    }
+}

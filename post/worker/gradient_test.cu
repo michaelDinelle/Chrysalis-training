@@ -63,6 +63,39 @@ int main(){
     std::mt19937 r(87231);std::normal_distribution<float> randn;
     for(int j=0;j<nr;j++){b.z[j]=randn(r);b.grad[j]=j>=valid5*channels?0.f:.1f*randn(r);}
     for(int j=0;j<MAX;j++)b.w[j]=randn(r)*.16f;
+    {
+        // Compare the derivative of the norm cap with central differences
+        // of an independently computed objective on a high-gain update.
+        float* x=mem(first::D);float* delta=mem(first::D);
+        first::B *dy,*h;
+        CUDA1(cudaMallocManaged(&dy,first::D*sizeof(first::B)));
+        CUDA1(cudaMallocManaged(&h,first::D*sizeof(first::B)));
+        vector<double> v(first::D);
+        for(int i=0;i<first::D;i++){
+            x[i]=float(first::B(randn(r)));v[i]=delta[i]=randn(r)*.5f;
+            dy[i]=first::B(randn(r)*.1f);
+        }
+        bounded_forward<<<1,first::D>>>(h,x,delta);
+        bounded_gradient<<<1,first::D>>>(dy,x,delta);
+        CUDA1(cudaDeviceSynchronize());
+        auto cpu=[&](){
+            double r2=0,d2=0,dot=0;
+            for(int i=0;i<first::D;i++){r2+=.0016*double(x[i])*x[i];d2+=v[i]*v[i];dot+=v[i]*float(dy[i]);}
+            return dot*sqrt(r2/(r2+d2));
+        };
+        double err=0,before=0,after=0;
+        for(int i=0;i<first::D;i++){
+            double old=v[i];
+            v[i]=old+1.e-5;double right=cpu();
+            v[i]=old-1.e-5;double left=cpu();
+            v[i]=old;
+            err=std::max(err,std::abs((right-left)/2.e-5-delta[i]));
+            double gap=float(h[i])-x[i];
+            before+=double(x[i])*x[i];after+=gap*gap;
+        }
+        std::cout<<"max_abs_cap_gradient="<<err<<" relative_change_bf16="<<sqrt(after/before)<<std::endl;
+        require(err<1.e-6 && after>0. && sqrt(after/before)<.044,"incorrect norm cap");
+    }
     for(int k=1;k<=6;k++){
         b.kind=k;
         std::fill_n(b.counters,8,0ull);std::fill_n(b.g,MAX,0.f);

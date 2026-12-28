@@ -263,10 +263,15 @@ The [curriculum](post/curriculum.blood) combines procedurally generated practice
 | Check the private development choice | `./lab candidate BASE_ID v5` |
 | Check the independent decision after confirmation | `./lab candidate BASE_ID v5-confirmed` |
 | Verify retained data, results and evidence | `./lab audit` |
+| Measure warm inference on fixed inputs on an idle GPU | `bash post/workspace.sh time RUN_ID` |
 
 A challenger must improve total first attempts and complete pairs, improve first attempts in at least four areas, stay within the [registered family and retention limits](post/decision.blood), and qualify on a second seed before confirmation opens. The independent families then close the campaign to fitting. [Results](results.tsv) keep each observation attached to its owner. The dashboard reads that table. No inspection command starts training.
 
-The [workspace variants](post/worker/workspace.cuh) train a small residual over a frozen model. They require a verified variant library, the original captured foundation and the adapter tensors together. The same forward pass is used for inference and scoring. The native baseline stays available unchanged.
+[Paired training](post/assignment.blood) compares independent preferences with a joint assignment. Every situation supplies two distinct requests and two different answers. Both treatments score the same four sequences with the same masks. The joint margin measures how strongly the correct assignment is preferred to swapping the answers.
+
+For a separate qualitative review, `bash post/prepare-review.sh` screens prompt-only [OpenAssistant validation data](https://huggingface.co/datasets/OpenAssistant/oasst1/tree/fdf72ae0827c1cda404aff25b6603abec9e3399b/data). After fitting, `bash post/run.sh blind5 MODEL_ID` captures ungraded generations for each of two frozen models. `./lab blind-pairs CANDIDATE_ID SEED` pairs that candidate with V4.1. Give the reviewer only the anonymous text and keep the answer key separate. These outputs have no role in model ranking.
+
+The [workspace variants](post/worker/workspace.cuh) train a small residual over a frozen model. They require a verified variant library, the original captured foundation and the adapter tensors together. The same forward pass is used for inference and scoring. The native baseline stays available unchanged. Build on the verified V1 checkout with `bash post/workspace.sh tests` and explicitly verify the generated module against its frozen parent using `bash post/workspace.sh verify 20261228T051416Z-f5b4fc`. Timing uses 41 measured next-token calls after six warm-ups on synthetic inputs, reporting initialization separately. This check measures throughput only.
 
 </details>
 

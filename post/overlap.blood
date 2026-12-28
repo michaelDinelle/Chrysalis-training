@@ -73,6 +73,11 @@ fn screen_transfer(root:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std
             }
         }
     }
+    check(idx.prompts.len()==3072,"Incomplete request index")?
+    scan_holdouts(root,idx)?
+    log_line("No exact token match for 1536 request bodies in the inspected packs")?
+}
+fn scan_holdouts(root:str,idx:SpanIndex) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let visited=0u64;let bytes=0u64
     for dir in ["data/v4",".cache/production/extra",".cache/post"] {
         for name in listing("$root/$dir")? {
@@ -87,8 +92,7 @@ fn screen_transfer(root:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std
         }
         log_line("Screened $dir · $visited cumulative files · $bytes bytes")?
     }
-    check(visited>=147u64 && idx.prompts.len()==3072,"Incomplete protected transfer screen")?
-    log_line("No exact token match for 1536 request bodies in the inspected packs")?
+    check(visited>=147u64 && !idx.prompts.is_empty(),"Incomplete protected transfer screen")?
 }
 test "complete request matching covers all aligned positions and ignores suffix differences" {
     let idx=SpanIndex {}

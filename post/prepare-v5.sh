@@ -41,6 +41,7 @@ SQL
 if [[ -f human5.jsonl ]];then cmp human5.new human5.jsonl;unlink human5.new;else mv human5.new human5.jsonl;fi
 cd ../..
 ./lab prepare-v5
+./lab prepare-bindings
 mkdir -p .cache/v5/protected
 for name in capability environment points;do
     file=.cache/v5/protected/$name.blood

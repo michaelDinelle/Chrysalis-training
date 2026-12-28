@@ -1,6 +1,7 @@
 // Run only on an idle GPU with generated documents in a temporary run root.
 // Never write a parent or create an experiment record.
 #include <cmath>
+#include <chrono>
 #include <fstream>
 #include <vector>
 #include <cstdlib>
@@ -47,6 +48,22 @@ struct Engine {
         float n=0;
         check(!score(tokens,12,cu,2,rows,&y,1,&n)&&std::isfinite(n),"packed score");return n;
     }
+    void timing(int batch,int length){
+        using clock=std::chrono::steady_clock;
+        std::vector<int> x(batch*length),cu(batch+1),seeds(batch),output(batch);
+        for(int i=0;i<=batch;i++)cu[i]=length*i;
+        for(int i=0;i<batch*length;i++)x[i]=(i%length)?16+(i*941)%60612:0;
+        std::vector<double> times;
+        for(int repeat=0;repeat<47;repeat++){
+            auto start=clock::now();
+            check(!sample(x.data(),x.size(),cu.data(),batch,seeds.data(),0.f,output.data()),"greedy probe");
+            double ms=std::chrono::duration<double,std::milli>(clock::now()-start).count();
+            if(repeat>=6)times.push_back(ms);
+        }
+        std::sort(times.begin(),times.end());
+        std::cout<<"batch="<<batch<<" positions="<<length<<" p50_ms="<<times[20]<<" p95_ms="<<times[38]
+            <<" next_tokens_per_s="<<batch*1000./times[20]<<"\n";
+    }
     double train(int i){
         std::vector<int> x(256),cu{0,128,256};
         std::vector<float> weights(256);
@@ -71,13 +88,22 @@ double diff(const std::vector<float>& a,const std::vector<float>& b){
     return d;
 }
 int main(int argc,char** argv){
+    if(argc==4&&std::string(argv[1])=="--time"){
+        auto start=std::chrono::steady_clock::now();
+        Engine frozen(argv[2]);
+        frozen.start(2,argv[3],argv[3]);
+        std::cout<<"library_and_checkpoint_ms="<<std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count()<<"\n";
+        frozen.timing(1,512);frozen.timing(32,256);
+        check(!frozen.close(),"close timing");
+        return 0;
+    }
     if(argc!=5)return 2;
     fs::path root=argv[4],p=argv[3];
     Engine base(argv[1]),adapter(argv[2]);
     base.start(2,root,p);
     auto v=base.read();float reference=base.packet(230,871);
     check(!base.close(),"close frozen");
-    for(int k=1;k<=6;++k){
+    for(int k=1;k<=9;++k){
         auto out=root/std::to_string(k);
         check(fs::create_directories(out/"source"),"temp root must be new");
         fs::create_hard_link(p/"final/model.safetensors",out/"source/foundation.safetensors");

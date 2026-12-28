@@ -12,6 +12,13 @@ dst=.cache/workspace-$sm
 mkdir -p "$dst"
 exec 9>"$dst/build.lock";flock 9
 cmp lib/v1/libchcuda.so .cache/v1-parity/libchcuda.so
+if [[ ${1:-} == time ]];then
+    [[ $# == 2 && $2 =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ && -s runs/$2/final/model.safetensors ]]
+    [[ -f runs/$2/source/stage && -x "$dst/check-training" ]]
+    exec 6>>logs/generation.lock 7>>logs/trial.lock 8>>logs/post.lock
+    flock -xn 6;flock -xn 7;flock -xn 8
+    exec "$dst/check-training" --time "$PWD/runs/$2/source/lib/libchcuda.so" "$PWD/runs/$2"
+fi
 if [[ ${1:-} == verify ]];then
     [[ $# == 2 && $2 =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ ]]
     [[ -s runs/$2/final/model.safetensors && -f "$dst/compiled" ]]

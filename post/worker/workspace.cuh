@@ -12,6 +12,27 @@ inline int parameters(int k){
     require(k>=Linear&&k<=Sparse,"unknown V5 residual geometry");
     return k==Linear?CONTEXT:k==Memory?SHARED:k<=Four?DEPTH:k==Adaptive?ROUTER:MAX;
 }
+// Preserve the entire parent representation. For these three separately
+// named arms, contract only the learned correction, per token, before BF16
+// rounding. Apply to every position, including held-out likelihood inputs.
+constexpr float bound=.04f;
+__device__ inline float contraction(float x2,float d2){
+    float radius=bound*bound*x2;
+    return x2>0.f?sqrtf(radius/(radius+d2)):0.f;
+}
+__global__ void bounded_forward(B* y,const float* x,const float* delta){
+    int i=blockIdx.x*D+threadIdx.x;
+    float h=x[i],d=delta[i];
+    float x2=total(h*h),d2=total(d*d);
+    y[i]=B(h+contraction(x2,d2)*d);
+}
+__global__ void bounded_gradient(const B* grad,const float* x,float* delta){
+    int i=blockIdx.x*D+threadIdx.x;
+    float h=x[i],d=delta[i],v=float(grad[i]);
+    float x2=total(h*h),d2=total(d*d),dot=total(v*d);
+    float r=bound*bound*x2+d2;
+    delta[i]=r>0.f?contraction(x2,d2)*(v-d*dot/r):0.f;
+}
 struct Batch {
     int n,kind,real;
     const int* pos;
@@ -168,13 +189,15 @@ inline void mm(Network& m,bool at,bool bt,int rows,int cols,int common,const flo
 struct Workspace {
     Batch b{};
     float *storage=nullptr,*current=nullptr,*snapshot=nullptr,*first=nullptr,*second=nullptr;
-    int count=0;
+    int count=0,profile=0;
     bool observing=false;
     string basis;
     ~Workspace(){if(storage)cudaFree(storage);}
     void init(Network& m,int kind,const string& root){
         require(!storage,"workspace already open");
         basis=root+"/source/foundation.safetensors";
+        profile=kind;
+        if(kind>6)kind=profile==7?Linear:profile==8?Memory:Sparse;
         count=parameters(kind);b.kind=kind;
         size_t n=Width;
         size_t floats=5*MAX+2*n*D+9*n*R+16;
@@ -210,14 +233,16 @@ struct Workspace {
         mm(m,false,false,R,n,D,b.w+DOWN,b.x,b.z);
         project_forward<<<n,R,0,m.s>>>(b);
         mm(m,false,false,D,n,R,b.w+UP,b.features,b.delta);
-        add_output<<<divup(n*D),256,0,m.s>>>(m.hidden,b.delta,n*D);
+        if(profile>6)bounded_forward<<<n,D,0,m.s>>>(m.hidden,b.x,b.delta);
+        else add_output<<<divup(n*D),256,0,m.s>>>(m.hidden,b.delta,n*D);
         CUDA1(cudaPeekAtLastError());
     }
     void backward(Network& m,const B* grad,int tick,float lr,float* stats){
         int n=m.n;
         require(b.fitting&&b.w==current&&b.n==n,"attempted workspace update on observation weights");
         clear(b.g,count,m.s);
-        convert<<<divup(n*D),256,0,m.s>>>(grad,b.delta,n*D);
+        if(profile>6)bounded_gradient<<<n,D,0,m.s>>>(grad,b.x,b.delta);
+        else convert<<<divup(n*D),256,0,m.s>>>(grad,b.delta,n*D);
         mm(m,false,true,D,R,n,b.delta,b.features,b.g+UP);
         mm(m,true,false,R,n,D,b.w+UP,b.delta,b.grad);
         project_backward<<<n,R,0,m.s>>>(b);
@@ -230,7 +255,7 @@ struct Workspace {
     }
     string header()const{
         std::ostringstream f;
-        f<<"{\"workspace.v5."<<b.kind<<"\":{\"dtype\":\"F32\",\"shape\":["<<count<<"],\"data_offsets\":[0,"<<4*count<<"]}}";
+        f<<"{\"workspace.v5."<<profile<<"\":{\"dtype\":\"F32\",\"shape\":["<<count<<"],\"data_offsets\":[0,"<<4*count<<"]}}";
         auto text=f.str();text.resize(pad(text.size(),8),' ');return text;
     }
     void save(Network& m,const fs::path& dir,Counters meta){
@@ -245,7 +270,7 @@ struct Workspace {
         d.exceptions(std::ios::failbit|std::ios::badbit);
         d<<"{\"step\":"<<meta[0]<<",\"tokens_seen\":"<<meta[2]<<",\"config\":{\"d\":256,\"layers\":8,\"d_ff\":640},"
             <<"\"train_ns\":"<<meta[1]<<",\"targets\":"<<meta[3]<<",\"bag_updates\":"<<meta[4]
-            <<",\"workspace\":"<<b.kind<<",\"rank\":32,\"trained\":"<<count<<",\"passes\":[";
+            <<",\"workspace\":"<<profile<<",\"rank\":32,\"trained\":"<<count<<",\"passes\":[";
         for(int i=0;i<4;i++)d<<(i?",":"")<<counters[i];
         d<<"],\"expert_passes\":["<<counters[4]<<","<<counters[5]<<"],\"padding\":"<<counters[6]<<",\"padding_passes\":"<<counters[7]<<"}\n";d.close();
     }
@@ -283,7 +308,7 @@ struct Workspace {
 inline std::unique_ptr<Workspace> adapter;
 inline void initialize(Network& m,const string& root){
     auto cfg=read<char>(root+"/source/workspace");
-    require(cfg.size()==2 && cfg[0]>='1' && cfg[0]<='6' && cfg[1]=='\n',"missing or invalid adapter identity");
+    require(cfg.size()==2 && cfg[0]>='1' && cfg[0]<='9' && cfg[1]=='\n',"missing or invalid adapter identity");
     adapter=std::make_unique<Workspace>();adapter->init(m,cfg[0]-'0',root);
 }
 inline Counters restore(Network& m,const string& path,bool from_base){

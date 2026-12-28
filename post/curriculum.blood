@@ -341,6 +341,13 @@ fn v5_stream(root:str,p:SftRecipe,t:Lexicon) -> Collection needs {std.sys.Fs} fa
     for i in 0..d.order.len() {
         d.order[i].domain=if d.order[i].source==0 {2u64}else{0u64}
     }
+    if p.binding {
+        ground_pairs(root,dir,t,mut d)?
+        for i in 0..d.order.len() {
+            if d.order[i].source==2 {d.order[i].domain=0;d.order[i].reserve=0}
+        }
+        bind_options(dir,mut d,p.joint)?
+    }
     v5_examples(dir,false,p.pairwise,mut d)?
     let before=d.order.len()
     add_continuations(root,I_BASE,t,mut d,true)?
@@ -427,7 +434,8 @@ fn inspect5(d:Collection,p:SftRecipe,limit:u64) needs {std.sys.Stdio} fails {Pro
 // A through F use identical packed supervision. A is the full fine-tune
 // named v5-transfer. B-F train only a separately identified residual.
 fn workspace_kind(recipe:str) -> u64 {
-    let v=std.text.strip_suffix(recipe,"-repeat") ?? recipe.clone()
+    let arm=std.text.strip_suffix(recipe,"-repeat") ?? recipe.clone()
+    let v=std.text.strip_suffix(arm,"-slow") ?? arm.clone()
     match v {
         "v5-linear"=>1u64
         "v5-memory"=>2u64
@@ -435,13 +443,16 @@ fn workspace_kind(recipe:str) -> u64 {
         "v5-recur4"=>4u64
         "v5-depth"=>5u64
         "v5-sparse"=>6u64
+        "v5-linear-cap"=>7u64
+        "v5-memory-cap"=>8u64
+        "v5-sparse-cap"=>9u64
         _=>0u64
     }
 }
-fn workspace_count(kind:u64) -> u64 {[0u64,16384,16416,17440,17440,17473,18530][kind]}
+fn workspace_count(kind:u64) -> u64 {[0u64,16384,16416,17440,17440,17473,18530,16384,16416,18530][kind]}
 fn workspace_files(root:str,id:str,kind:u64) needs {std.sys.Fs} fails {Problem} {
     let d="$root/runs/$id"
-    check(run_id(id) && kind>0 && kind<=6 && std.text.trim(plain_text("$d/source/workspace")?)=="$kind","Wrong residual identity")?
+    check(run_id(id) && kind>0 && kind<=9 && std.text.trim(plain_text("$d/source/workspace")?)=="$kind","Wrong residual identity")?
     let base=plain_file("$d/source/foundation.safetensors")?
     let _=plain_file("$d/source/lib/libchcuda.so")?
     check(base.len>1000000000,"Missing frozen foundation")?
