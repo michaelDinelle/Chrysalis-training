@@ -11,8 +11,7 @@ pub service Post {
     fn snapshot(horizon:i32,meta:[u64]) -> i32
     fn average(last:bool) -> i32
     fn backup(meta:[u64]) -> i32
-    fn diagnostics() -> i32
-    fn suite(mut out:[f64]) -> i32
+    fn suite(prefix:[u8],losses:[f32],mut out:[f64]) -> i32
     fn refresh(part:i32,mut out:[f64]) -> i32
     fn hits(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32
     fn rollout(ids:[i32],cu:[i32],seeds:[i32],mut out:[i32],mut entropy:[f32],mut behavior:[f32]) -> i32
@@ -160,7 +159,10 @@ fn before_observation(out:str,mut st:TuneState,next:u64,pending:u64,holdout:bool
     needs {Post,std.sys.Clock,std.sys.Fs} fails {Problem,std.sys.IoError} {
     let start=now()
     let saved=st.clone()
-    saved.rolling=.None;saved.validation=.None;saved.evaluation=.None
+    // V1 backs up before sampling. Post-training backs up afterwards.
+    // Only carry the sampled panel when it belongs to this exact update.
+    if pending==0 || st.stage=="base" {saved.rolling=.None}
+    saved.validation=.None;saved.evaluation=.None
     saved.elapsed=start-st.started
     let rewards=if st.stage=="rl" {synced_size("$out/rewards.jsonl")?}else{0u64}
     let record=Restart {state:move saved,log_bytes:synced_size("$out/log.jsonl")?,reward_bytes:rewards,next,pending,holdout}
@@ -213,7 +215,7 @@ fn read_recovery(out:str,expected:TuneState,meta:[u64]) -> Restart
     restart.state.started=now()-s.elapsed
     restart
 }
-fn finish_recovery(root:str,out:str,t:Lexicon,data:[u8],mut st:TuneState,r:Restart)
+fn finish_recovery(out:str,t:Lexicon,data:[u8],mut st:TuneState,r:Restart,mut w:StreamEval,mode:u64)
     needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     // Recover the committed update before retrying its incomplete evaluation.
     if r.pending>0 && st.stage=="base" && st.seen<st.total {
@@ -222,12 +224,16 @@ fn finish_recovery(root:str,out:str,t:Lexicon,data:[u8],mut st:TuneState,r:Resta
             check(Post.snapshot(mark.to_i32(),counters_of(st))==0,"Milestone recovery failed")?
         }
     }
-    if r.holdout || r.pending>0 {
-        check(Post.observe(true)==0,"Unable to isolate a recovered evaluation")?
-        defer {let _=Post.observe(false)}
-        if r.holdout {loss_point(data,out,mut st)?}
-        if r.pending>0 {evaluation_pass(t,"$root/.cache/post",out,false,mut st,r.pending)?}
+    if r.pending>0 && mode>0 && st.rolling.is_none() {
+        // Measure just the sampled holdout before the full checkpoint
+        // rebuilds all 15 windows. Avoid a second initial suite on resume.
+        monitor_update(mut w,t,mut st,1)?
+        if st.rolling is .Some(sample) {
+            let panel=sample.clone();panel.period=mode-1u64
+            st.rolling=.Some(move panel)
+        }
     }
+    if r.holdout || r.pending>0 {evaluate_snapshot(t,out,mut st,r.pending,data,mut w)?}
     tune_log(out,mut st)?
 }
 
@@ -446,13 +452,10 @@ fn inspect_sft(root:str,id:str,name:str) needs {std.sys.Fs,std.sys.Stdio} fails 
     log_line("Replay targets=$anchor mean_loss_share=${effective/p.stop.to_f64()} domains=${json(by_source)}")?
 }
 
-fn supervised(root:str,dir:str,out:str,mut st:TuneState,mode:u64) needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
-    let t=lexicon(root)?
+fn supervised(root:str,out:str,mut st:TuneState,mode:u64,t:Lexicon,validation:[u8],mut panels:StreamEval) needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let plan=sft_recipe(st.recipe)?
     let d=training_stream(root,st.parent,st.recipe,t)?
     let limit=sft_limit(d.order,plan.stop)?
-    let validation=validation_prefix(root)?
-    let panels=live_panels(t,dir,validation.view_of())?
     let next=st.resume_next
     check(st.total==0 || st.total==limit,"SFT cursor changed")?
     st.total=limit
@@ -480,7 +483,7 @@ fn supervised(root:str,dir:str,out:str,mut st:TuneState,mode:u64) needs {Post,st
         st.signal.train_s+=now()-started
         if mode>0 {monitor_update(mut panels,t,mut st,mode)?}
         tune_log(out,mut st)?
-        checkpoint_eval(t,dir,out,mut st,mut next,validation.view_of())?
+        checkpoint_eval(t,out,mut st,mut next,validation,mut panels)?
     }
     check(plan.stop==0 || st.step==plan.stop,"Wrong SFT update count")?
 }
@@ -520,6 +523,7 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     if args.len()==1 && args[0]=="reserve" {estimate_reserve(root_dir()?)?;return}
     if args.len()==1 && args[0]=="dry-run" {rehearse_base(root_dir()?)?;return}
     check(Post.terminal(),"An interactive rental terminal is required")?
+    if args.len()==2 && args[0]=="replay" {replay_evaluation(root_dir()?,args[1])?;return}
     if args.len()==3 && (args[0]=="validate" || args[0]=="measure") {
         inspect_snapshot(root_dir()?,args[1],natural(args[2])?,args[0]=="measure")?
         return
@@ -534,6 +538,7 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     let train=fitted(stage)
     if stage=="base" {st.parent=""}
     check(run_id(st.id) && st.id!=st.parent && (std.sys.Env.var("CH_OUT") ?? "")==out,"Explicit post-training directory required")?
+    if stage!="check" {let _=evaluation_plan(stage,st.recipe,0)?}
     let gpu=guard_generation(root)?
     defer {std.sys.Fs.close(move gpu) ?? ()}
     let lease=lock_gpu(root)?
@@ -557,22 +562,22 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     check(ok==0,"Worker could not initialize weights")?
     defer { let _=Post.close() }
     if stage!="base" || resumed {check(Post.restore(mut counters)==0 && counters[0]>0,"Invalid parent weights")?}
-    if resumed {
-        let r=read_recovery(out,st,counters)?
-        st=r.state.clone()
-        st.resume_next=r.next
-        let validation=validation_prefix(root)?
-        finish_recovery(root,out,lexicon(root)?,validation.view_of(),mut st,r)?
-    }
-    let mode=natural(std.sys.Env.var("CH_OBSERVATIONS") ?? "0")?
-    check(mode<=9,"Unknown observation profile")?
-    if stage=="base" {pretrain_release(root,out,counters,mut st,mode)?}
-    else if stage=="sft" {supervised(root,data,out,mut st,mode)?}
-    else if stage=="rl" {reinforce(root,data,out,mut st,mode)?}
-    else if stage=="dev" || stage=="bench" {
+    if train || stage=="dev" || stage=="bench" {
+        let mode=natural(std.sys.Env.var("CH_OBSERVATIONS") ?? "0")?
+        check(mode<=9,"Unknown observation profile")?
+        let t=lexicon(root)?
         let held=validation_prefix(root)?
-        loss_point(held.view_of(),out,mut st)?
-        evaluation_pass(lexicon(root)?,data,out,stage=="bench",mut st,0)?
+        let panels=evaluation_inputs(t,data,held.view_of(),stage=="bench")?
+        if resumed {
+            let r=read_recovery(out,st,counters)?
+            st=r.state.clone()
+            st.resume_next=r.next
+            finish_recovery(out,t,held.view_of(),mut st,r,mut panels,mode)?
+        }
+        if stage=="base" {pretrain_release(out,counters,mut st,mode,t,held.view_of(),mut panels)?}
+        else if stage=="sft" {supervised(root,out,mut st,mode,t,held.view_of(),mut panels)?}
+        else if stage=="rl" {reinforce(root,data,out,mut st,mode,t,held.view_of(),mut panels)?}
+        else {evaluate_snapshot(t,out,mut st,0,held.view_of(),mut panels)?}
     }
     else if stage=="check" {
         if st.recipe=="dev" || st.recipe=="confirm" {instruction_check(root,lexicon(root)?,st.parent,st.recipe)?}

@@ -30,7 +30,7 @@ fn release_origin(b:Book,id:str) -> u64 {
     NONE
 }
 fn primary_correct(r:Result) -> u64 {
-    if r.task=="arc_challenge" || r.task=="hellaswag" {r.norm}else{r.hits}
+    if normalized_task(r.task) {r.norm}else{r.hits}
 }
 // Post-training only. Share the task definitions with reporting, but
 // read only the last private check. An exact common denominator makes the
@@ -183,9 +183,9 @@ fn validate_scores(scores:Vec<Result>,exam:bool) fails {Problem} {
     for i in 0..8u64 {
         let x:view Result=scores[i]
         check(x.task==SUITE[i] && x.n>0 && x.hits<=x.n && x.norm<=x.n && x.vote4<=x.n && x.vote8<=x.n &&
-            x.pass8<=x.n && (if exam {x.n==EXAM_N[i]}else if i>=2 {x.n==DEV_N[i-2u64]}else{x.n==DEV_MATH[i]}),"Bad comparison coverage")?
+            x.pass8<=x.n && x.n==question_count(i,exam),"Bad comparison coverage")?
         if i<2 {
-            check(x.draws==(if exam {x.n*8u64}else{0u64}),"Wrong number of sampled answers")?
+            check(x.draws==(if exam {x.n*VOTE_DRAWS}else{0u64}),"Wrong number of sampled answers")?
             if exam && i==1 {check(x.vote8<=x.pass8 && x.vote4<=x.pass8,"Vote without a correct draw")?}
         }
     }
@@ -216,7 +216,7 @@ fn valid_post(book:Book,r:PostRecord) fails {Problem} {
     check((exam || s.stage=="dev") && r.scores.len()==8,"Incomplete suite")?
     validate_scores(r.scores,exam)?
     if !r.peer.is_empty() {check(exam,"Peer without a trial")?;validate_scores(r.peer,true)?}
-    check(s.seen==r.scores[0].n+r.scores[1].n && s.samples==s.seen*(if exam {9u64}else{1u64}) &&
+    check(s.seen==r.scores[0].n+r.scores[1].n && s.samples==s.seen*(if exam {VOTE_DRAWS+1u64}else{1u64}) &&
           s.correct==r.scores[0].hits+r.scores[1].hits,"Inconsistent reasoning results")?
 }
 fn collect_post(root:str,id:str) needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
@@ -258,8 +258,31 @@ fn live_post(root:str) -> str needs {std.sys.Fs} {
     let id=std.text.trim(optional_text(path))
     if run_id(id) {id}else{""}
 }
+// Decode recipes once on the host. The view only renders the declared
+// source labels and measured counts. Unknown recipes stay unclassified.
+fn training_mix(s:TuneState) -> TrainingMix {
+    if s.stage=="rl" {
+        if !known_policy(s.recipe) {return TrainingMix {}}
+        let mix=TrainingMix {names:["GSM8K training","MATH training","Instruction practice","Other"]}
+        if s.recipe=="v41-adaptive" {mix.variable=true}
+        else {mix.fixed=if four_draws(s.recipe) {4u64}else{8u64}}
+        mix.objective="Signed policy objective · mixed-reward groups"
+        return mix
+    }
+    if s.stage!="sft" {return TrainingMix {}}
+    let spec=sft_recipe(s.recipe) ?? return TrainingMix {}
+    let last=if spec.continuations {"Fresh continuations"}else if spec.rank {"Answer groups"}else{"Explanations"}
+    let messages=if spec.calibrate {"Chat, QA, pairs & choices"}else if spec.paired {"Chat, QA & pairs"}
+        else if spec.steps || spec.transfer {"Conversation & QA"}else{"Conversation"}
+    let label=if spec.rank || spec.calibrate {"Signed choice updates and response loss"}
+        else if spec.contrast {"Response loss and paired comparisons"}else{"Response tokens only · raw observations"}
+    let variants=if spec.transfer && spec.steps {"Variants, steps & transfer"}else if spec.steps {"Variants & steps"}
+        else if spec.transfer {"Variants & transfer"}else{"Variants"}
+    TrainingMix {names:["Original solutions",move variants,move messages,move last],objective:move label}
+}
 @derive(std.Json)
 struct PostView {
+    follow:Vec<InstructionScore> = [],mix:TrainingMix=TrainingMix {}
     planned:Vec<u64> = [],paused:bool=false,
     config:std.json.Value = .Null,schedule:Schedule=Schedule {},cuts:Vec<u64> = []
     traceFrom:u64=0,traceCount:u64=0,
@@ -340,15 +363,6 @@ fn recovery_step(root:str,id:str) -> u64 needs {std.sys.Fs} {
     if (std.sys.Fs.read_at(f,656,4,mut b) ?? 0u64)!=4 {return 0}
     std.bytes.load_u32_le(b.view_of(),0).to_u64()
 }
-@derive(std.Json)
-struct TaskPlan {task:str,dev:u64,official:u64}
-fn task_plan() -> Vec<TaskPlan> {
-    let tasks:Vec<TaskPlan> = []
-    for i in 0..8u64 {
-        tasks.push(TaskPlan {task:SUITE[i].clone(),dev:if i<2 {DEV_MATH[i]}else{DEV_N[i-2u64]},official:EXAM_N[i]})
-    }
-    tasks
-}
 // The last lock owner can be between processes at a verified recovery
 // boundary. Keep that same trace in view without claiming the GPU is live.
 fn visible_stage(root:str) -> str needs {std.sys.Fs} {
@@ -375,11 +389,12 @@ fn post_view(root:str,b:Book,view:str) -> Vec<PostView> needs {std.sys.Fs} {
         let key=identity("$root/runs/$id")
         let paired:Vec<f64> = []
         for r in p.peer {paired.push(observed(r))}
-        list.push(PostView {state:p.state.clone(),scores:p.scores.clone(),paired:move paired,checks:p.checks.clone(),validation:p.validation.clone(),wiki:p.wiki.clone(),frozen:p.frozen.clone(),name:id.clone(),title:"Chrysalis · ${p.state.stage}",
+        list.push(PostView {state:p.state.clone(),follow:p.follow.clone(),scores:p.scores.clone(),paired:move paired,checks:p.checks.clone(),validation:p.validation.clone(),wiki:p.wiki.clone(),frozen:p.frozen.clone(),name:id.clone(),title:"Chrysalis · ${p.state.stage}",
             rate:p.rate,deletionKey:if key!="" {key.clone()}else{b.key.clone()}})
     }
     for i in 0..list.len() {
         let s=list[i].state.clone()
+        list[i].mix=training_mix(s)
         let selected=if view==RELEASE {i==0}else{view==s.id}
         if view=="history" || (!selected && s.stage!="base") {continue}
         if s.stage=="bench" {
@@ -571,7 +586,7 @@ fn validate_point(p:PostRecord,q:Probe) fails {Problem} {
     for i in 0..8u64 {
         let r:view Result=q.scores[i]
         check(r.task==SUITE[i] && r.n>0 && r.hits<=r.n && r.norm<=r.n && r.draws==0 &&
-            (if i<2 {r.n==DEV_MATH[i]}else{r.n==DEV_N[i-2u64]}),"Incomplete development task")?
+            r.n==question_count(i,false),"Incomplete development task")?
     }
 }
 fn read_point(mut b:Book,r:Row,v:Vec<str>) fails {Problem} {

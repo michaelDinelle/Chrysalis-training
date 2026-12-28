@@ -10,7 +10,7 @@ fn problems(t:Lexicon,file:str,exam:bool) -> Vec<ProblemSet> needs {std.sys.Fs} 
         if name!="gsm8k" && name!="math500" {continue}
         let key=canonical(if exam {field(v,"a")}else{math_gold(v)})
         let prompt=encode_text(t,math_prompt(field(v,"q")))
-        check(key!="" && prompt.len()>1 && prompt.len()+512u64<=2048,"Missing key or oversized prompt in $file")?
+        check(key!="" && prompt.len()>1 && prompt.len()+MATH_LIMIT<=2048,"Missing key or oversized prompt in $file")?
         data.push(ProblemSet{task:move name,prompt:move prompt,key:move key})
     }
     check(!data.is_empty(),"No reasoning questions")?
@@ -90,17 +90,17 @@ fn grade_math(mut r:Result,guesses:Vec<str>,key:str) -> bool fails {Problem} {
     }
     false
 }
-fn measure_math(t:Lexicon,data:Vec<ProblemSet>,exam:bool,out:str,mut st:TuneState,mut probe:Probe,f:std.os.Fd)
+fn measure_math(t:Lexicon,mut w:StreamEval,exam:bool,out:str,mut st:TuneState,mut probe:Probe,f:std.os.Fd)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     probe.scores=[Result {task:"gsm8k"},Result {task:"math500"}]
-    for count in [1u64,8u64] {
-        if count==8 && !exam {break}
+    for count in [1u64,VOTE_DRAWS] {
+        if count==VOTE_DRAWS && !exam {break}
         let lo:u64=0
-        while lo<data.len() {
-            let hi=minn(data.len(),lo+(if count==1 {48u64}else{16u64}))
-            let draws=generate_batch(data,lo,hi,count,if count==1 {0.0f32}else{0.85f32},512,1701)?
+        while lo<w.math.len() {
+            let hi=minn(w.math.len(),lo+(if count==1 {48u64}else{16u64}))
+            let draws=generate_batch(w.math,lo,hi,count,if count==1 {0.0f32}else{VOTE_TEMPERATURE},MATH_LIMIT,MATH_SALT)?
             for i in lo..hi {
-                let task=data[i].task
+                let task=w.math[i].task
                 let j=if task=="gsm8k" {0u64}else{1u64}
                 let guesses:Vec<str> = []
                 for b in 0..count {
@@ -111,15 +111,16 @@ fn measure_math(t:Lexicon,data:Vec<ProblemSet>,exam:bool,out:str,mut st:TuneStat
                     if probe.ordinal==0 {st.samples+=1;st.targets+=r.ids.len()-r.offset}
                     evidence_line(f,"{\"task\":\"$task\",\"i\":$i,\"draws\":$count,\"index\":$b,\"response\":${json(text)},\"answer\":${json(key)}}")?
                 }
-                let won=grade_math(mut probe.scores[j],guesses,data[i].key)?
+                let won=grade_math(mut probe.scores[j],guesses,w.math[i].key)?
+                if count==1 && probe.ordinal>0 {update_math(mut w,i,won,probe.step)}
                 if count==1 && probe.ordinal==0 {st.seen+=1;if won {st.correct+=1}}
             }
             lo=hi;if probe.ordinal==0 {st.step+=1}
-            probe_tick(out,mut st,mut probe,if count==1 {"Greedy math"}else{"Eight samples"},lo,data.len())?
+            probe_tick(out,mut st,mut probe,if count==1 {"Greedy math"}else{"Eight samples"},lo,w.math.len())?
         }
     }
     for j in 0..2u64 {
-        check(probe.scores[j].n>0 && (if exam {probe.scores[j].n==EXAM_N[j] && probe.scores[j].draws==probe.scores[j].n*8u64}else{probe.scores[j].n==DEV_MATH[j]}),"Incomplete generation suite")?
+        check(probe.scores[j].n>0 && probe.scores[j].n==question_count(j,exam) && probe.scores[j].draws==(if exam {probe.scores[j].n*VOTE_DRAWS}else{0u64}),"Incomplete generation suite")?
     }
 }
 // One on-policy REINFORCE update per packed group of prompts. This is
@@ -179,7 +180,15 @@ fn parent_scores(paths:Vec<Draw>) -> Vec<f32> needs {Post} fails {Problem} {
 // in place of three groups of four. It cannot inspect the current rewards.
 // Every wave has the same prompts, maximum packed size and total number
 // of draws as the uniform control, with exploration for every request.
+fn count_draws(mut bins:Vec<u64>,size:u64) fails {Problem} {
+    if bins.is_empty() {bins=[0u64,0u64,0u64]}
+    check(bins.len()==3 && (size==2 || size==4 || size==8),"Unexpected rollout group size")?
+    bins[if size==2 {0u64}else if size==4 {1u64}else{2u64}]+=1
+}
 fn four_draws(recipe:str) -> bool {recipe=="v41-fixed" || recipe=="v41-adaptive"}
+fn known_policy(recipe:str) -> bool {
+    four_draws(recipe) || recipe=="loo8" || recipe=="long8" || recipe=="focused8"
+}
 fn instruction_task(q:ProblemSet) -> bool {q.family!=NONE}
 fn policy_examples(t:Lexicon,dir:str,recipe:str) -> Vec<ProblemSet> needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     let math=problems(t,"$dir/rl.clean",false)?
@@ -394,21 +403,24 @@ fn training_order(root:str,s:TuneState,total:u64) -> Vec<u64> needs {std.sys.Fs}
     ids
 }
 
-fn reinforce(root:str,dir:str,out:str,mut st:TuneState,mode:u64)
+fn reinforce(root:str,dir:str,out:str,mut st:TuneState,mode:u64,t:Lexicon,validation:[u8],mut panels:StreamEval)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
-    let t=lexicon(root)?
     let training=policy_examples(t,dir,st.recipe)?
     let order=training_order(root,st,training.len())?
     let q:Vec<ProblemSet> = []
     for j in order {q.push(training[j].clone())}
     let salt=policy_salt(st.recipe)
-    let validation=validation_prefix(root)?
-    let panels=live_panels(t,dir,validation.view_of())?
     let variable=four_draws(st.recipe)
     let history=Allocation {}
     if variable && st.seen>0 {
         let past=st.clone();past.finished=true
-        for v in training_outcomes(root,past)? {register_group(mut history,q[v.prompt],v.wins,v.n)}
+        let restored:Vec<u64> = []
+        for v in training_outcomes(root,past)? {
+            register_group(mut history,q[v.prompt],v.wins,v.n)
+            count_draws(mut restored,v.n)?
+        }
+        check(st.signal.draws_by_size.is_empty() || restored==st.signal.draws_by_size,"Wrong saved rollout counts")?
+        st.signal.draws_by_size=move restored
     }
     let f=std.sys.Fs.open("$out/rewards.jsonl",if st.seen>0 {.Append}else{.CreateNew})?
     defer {std.sys.Fs.close(move f) ?? ()}
@@ -468,7 +480,10 @@ fn reinforce(root:str,dir:str,out:str,mut st:TuneState,mode:u64)
             }
             start+=k
             evidence_line(f,json(receipt))?
-            if variable {register_group(mut history,q[i],wins,k)}
+            if variable {
+                register_group(mut history,q[i],wins,k)
+                count_draws(mut st.signal.draws_by_size,k)?
+            }
             st.samples+=k;st.correct+=wins;st.seen+=1
             st.signal.wins[wins*8u64/k]+=1;st.signal.sources[bucket]+=1
             if !request {st.signal.by_task[bucket]+=k;st.signal.passed[bucket]+=wins}
@@ -484,7 +499,7 @@ fn reinforce(root:str,dir:str,out:str,mut st:TuneState,mode:u64)
         }
         if mode>0 {monitor_update(mut panels,t,mut st,mode)?}
         tune_log(out,mut st)?
-        checkpoint_eval(t,dir,out,mut st,mut next,validation.view_of())?
+        checkpoint_eval(t,out,mut st,mut next,validation,mut panels)?
     }
     std.sys.Fs.sync(f,.Stable)?
     check(st.groups>0 && st.step>0,"No mixed-reward group. Refusing to label unchanged weights as RL.")?

@@ -265,6 +265,7 @@ Run each step explicitly in an interactive terminal. Pass the emitted run ID to 
 | Start one continuous V1 run on screened inputs | `bash post/run.sh base scratch v1 20000000000` |
 | Resume an interrupted stage from its committed state | `bash post/run.sh resume RUN_ID` |
 | Check a saved result against the live measurement | `bash post/run.sh validate MODEL_ID final` or replace `final` with a mark in millions, e.g. `250m` |
+| Replay a saved final checkpoint and compare its private evidence without writing any scores | `bash post/run.sh replay MODEL_ID` |
 | Fill missing measurements on an already saved checkpoint | `bash post/run.sh measure MODEL_ID 100m` or the corresponding snapshot key |
 | Compare packed and interactive scores | `bash post/run.sh check BASE_ID parity` |
 | Supervised fine-tuning | `bash post/run.sh sft BASE_ID broad` |

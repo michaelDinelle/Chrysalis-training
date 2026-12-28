@@ -130,10 +130,8 @@ fn base_ready(root:str,out:str,recipe:str) -> u64 needs {std.sys.Fs,std.sys.Env}
     }
     if prod {TEXT_BUDGET}else{V1_HOUR}
 }
-fn pretrain_release(root:str,out:str,counts:[u64],mut st:TuneState,mode:u64)
+fn pretrain_release(out:str,counts:[u64],mut st:TuneState,mode:u64,tok:Lexicon,data:[u8],mut panels:StreamEval)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
-    let data=validation_prefix(root)?
-    let tok=lexicon(root)?
     let prod=st.recipe==V1_TEXT
     let duration=if prod {1.0}else{release_seconds(st.total).to_f64()}
     st.step=counts[0];st.slots=counts[2];st.targets=counts[3]
@@ -143,7 +141,6 @@ fn pretrain_release(root:str,out:str,counts:[u64],mut st:TuneState,mode:u64)
     }
     let next=st.resume_next
     st.signal.label="V1"
-    let panels=live_panels(tok,"$root/.cache/post",data.view_of())?
     tune_log(out,mut st)?
     let info=[0.0f64;7]
     let anchor=now()
@@ -195,12 +192,7 @@ fn pretrain_release(root:str,out:str,counts:[u64],mut st:TuneState,mode:u64)
         }
         let start=now()
         if mode>0 {monitor_update(mut panels,tok,mut st,mode)?}
-        if hold {
-            check(Post.observe(true)==0,"Cannot isolate V1 validation")?
-            defer {let _=Post.observe(false)}
-            loss_point(data.view_of(),out,mut st)?
-            if crossed>0 {evaluation_pass(tok,"$root/.cache/post",out,false,mut st,crossed)?}
-        }
+        if hold {evaluate_snapshot(tok,out,mut st,crossed,data,mut panels)?}
         let end=now()
         anchor+=end-start
         tune_log(out,mut st)?

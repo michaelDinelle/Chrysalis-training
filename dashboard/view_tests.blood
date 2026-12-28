@@ -337,3 +337,45 @@ test "production forecasts use actual phase lengths and exclude warm-up from bot
     assert remaining_train(p,e.root())==0.0
     assert remaining_train(a.root(),b.root())==0.0
 }
+
+test "policy evidence shows true draws, mixed rates, instruction practice and no fictitious counts" {
+    for (meta,n,expected) in [("4",8u64,5u64),("8",16u64,9u64)] {
+        let data=std.json.Doc.parse("{\"mix\":{\"fixed\":$meta,\"names\":[\"GSM8K\",\"MATH\",\"Instruction practice\",\"Other\"]}}")?
+        let state=std.json.Doc.parse("{\"stage\":\"rl\",\"seen\":2,\"samples\":$n,\"groups\":1,\"signal\":{\"sources\":[1,0,1,0],\"wins\":[1,0,0,0,1,0,0,0,0]}}")?
+        let bars=reward_hist(data.root(),state.root())
+        assert std.text.contains(bars,"$n draws") && std.text.contains(bars,"$meta per prompt")
+        assert std.text.split(bars,"<small>").len()==expected+1u64
+        let detail=sample_details(data.root(),state.root())
+        assert std.text.contains(detail,"Instruction practice") && !std.text.contains(detail,"Other")
+    }
+    let data=std.json.Doc.parse(r#"{"mix":{"variable":true,"names":["GSM8K","MATH","Practice","Other"]}}"#)?
+    let state=std.json.Doc.parse(r#"{"stage":"rl","seen":4,"samples":16,"signal":{"sources":[1,0,1,0],"wins":[1,1,0,0,1,0,0,0,1],"draws_by_size":[2,1,1]}}"#)?
+    let bars=reward_hist(data.root(),state.root())
+    assert std.text.contains(bars,"16 draws") && std.text.contains(bars,"Variable allocation") && std.text.contains(bars,"2 × 2 · 1 × 4 · 1 × 8")
+    assert std.text.contains(bars,"12.5%") && std.text.contains(sample_details(data.root(),state.root()),"incomplete")
+    let bad=std.json.Doc.parse(r#"{"seen":4,"samples":16,"signal":{"wins":[1,1,0,0,1,0,0,0,1],"draws_by_size":[0,0,4]}}"#)?
+    assert std.text.contains(reward_hist(data.root(),bad.root()),"disagree")
+}
+
+test "paired scores carry their own split, denominators, family names and stopping evidence" {
+    let data=std.json.Doc.parse(r#"{"follow":[{"split":"dev","hits":[2,0,0,0,0,0,0,0],"pairs":[1,0,0,0,0,0,0,0]},{"split":"confirm","hits":[1,0,0,0,0,0,0,0],"pairs":[0,0,0,0,0,0,0,0],"cut":6}]}"#)?
+    let table=instruction_details(data.root())
+    assert std.text.contains(table,"Development · 2/512 requests · 1/256 pairs")
+    assert std.text.contains(table,"Confirmation · 1/512 requests · 0/256 pairs")
+    assert std.text.contains(table,"6 clipped")
+    for family in DEV_FAMILIES {assert std.text.contains(table,family)}
+    for family in TEST_FAMILIES {assert std.text.contains(table,family)}
+    let blank=std.json.Doc.parse(r#"{"follow":[]}"#)?
+    assert instruction_details(blank.root())==""
+}
+
+test "a live refresh and a full checkpoint are distinct even at the same update" {
+    let v=Rolling {bpb:0.65,nats:1.5,tick:0,first:1,oldest:1,pinned:1,generated:405,changed:ALL_LIVE,anchor:.Some(1u64)}
+    let p=StagePoint {step:1,rolling:.Some(v.clone())}
+    assert measurement_kind(p)=="Full live window · update 1"
+    p.step=2
+    assert std.text.contains(measurement_kind(p),"mixed snapshots")
+    v.anchor=.Some(2u64);v.oldest=2;v.complete=true
+    p.rolling=.Some(v.clone())
+    assert measurement_kind(p)=="Full checkpoint · update 2"
+}

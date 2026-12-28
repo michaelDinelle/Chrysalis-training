@@ -163,12 +163,8 @@ fn check_value(q:std.json.DocNode,i:u64) -> f64 {
     let .Some(x)=rows.at(i) else {return NULL}
     let n=num(x,"n")
     if n<=0.0 {return NULL}
-    100.0*num(x,if i==2 || i==6 {"norm"}else{"hits"})/n
+    100.0*num(x,if normalized_task(SUITE[i]) {"norm"}else{"hits"})/n
 }
-const WATCH_NAMES:[str;15]=["GSM8K","MATH","ARC-Challenge","SciQ","ARC-Easy","WinoGrande","HellaSwag","PIQA","WikiText-103 loss","WikiText-103 token accuracy","CORE","MMLU BPB","GSM8K BPB","MATH BPB","HumanEval BPB"]
-const DISPLAY_ORDER:[u64;15]=[10u64,0,1,2,3,4,5,6,7,8,9,11,12,13,14]
-fn metric_unit(i:u64) -> str {if i==8 {"nats / token"}else if i==10 {"centered"}else if i>10 {"BPB"}else{"%"}}
-fn metric_digits(i:u64) -> u64 {if i>=10 {5u64}else if i==8 {3u64}else{2u64}}
 // The x-axis counts completed checks along one parent chain. An unrelated
 // branch, a partial tally, or a frozen public result cannot enter this plot.
 struct DevMark {x:u64,name:str,values:[f64;15]=[NULL;15]}
@@ -246,6 +242,13 @@ fn dev_history(state:std.json.DocNode) -> DevHistory {
     }
     h
 }
+fn measurement_kind(r:StagePoint) -> str {
+    if r.rolling is .Some(v) {
+        if v.complete {return "Full checkpoint · update ${r.step}"}
+        if v.anchor==.Some(r.step) {return "Full live window · update ${r.step}"}
+    }
+    "Latest answer per item · mixed snapshots"
+}
 fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<StagePoint>,opt:Options) {
     let h=dev_history(state)
     let n=h.marks.len()
@@ -256,7 +259,7 @@ fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<S
     let live=if !rows.is_empty() && rows[rows.len()-1u64].rolling is .Some(t) {t.dev.len()>=10}else{false}
     let online=live && !opt.snapshots
     let owner=if id!="" {"${text(s,"recipe")} · ${short_id(id)} · "}else{""}
-    let proposal=if online {"$owner Latest answer per item · mixed snapshots"}else{"$owner$sub"}
+    let proposal=if online {"${owner}${measurement_kind(rows[rows.len()-1u64])}"}else{"$owner$sub"}
     page.body.push("<div class='section evalhead'><h2>Development evaluations</h2><span class='caption'>${esc(proposal)}</span>")
     if live {
         page.body.push("<div class='seg push'>${button("stage-live","Live window",online)}${button("stage-checks","Checkpoints",!online)}</div>")
@@ -289,7 +292,7 @@ fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<S
                 if ok(q.values[i]) {line.data.push(Pt{x:q.x.to_f64(),y:q.values[i]})}
             }
         }
-        let note=if i<2 {"Greedy accuracy"}else if i==2 || i==6 {"Length-normalized accuracy"}else if i==10 {"22 tasks · higher is better"}else if i==8 || i>10 {"Lower is better"}else{"Accuracy"}
+        let note=if i<2 {"Greedy accuracy"}else if i<8 && normalized_task(SUITE[i]) {"Length-normalized accuracy"}else if i==10 {"$CORE_TASKS tasks · higher is better"}else if i==8 || i>10 {"Lower is better"}else{"Accuracy"}
         if i<8 && state.get("taskPlan") is .Some(plan) && plan.at(i) is .Some(task) && num(task,"dev")>0.0 {
             note.push(" · ${group(num(task,"dev"))} questions")
         }
@@ -307,7 +310,11 @@ fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<S
     }
     page.body.push("</section>")
     if online && rows[rows.len()-1u64].rolling is .Some(last) {
-        page.body.push("<p class='foot'>Each point replaces measured examples. Every ${group(last.period.to_f64())} reports we refresh a group of complete CORE questions, a reference packet, 1/256 of the choice set and 1/64 of WikiText. Each math answer uses one fixed model. The oldest is from update ${group(last.oldest.to_f64())}. The table shows full checkpoint evaluations.</p>")
+        let current=rows[rows.len()-1u64].step
+        let detail=if last.complete {"All development measurements were refreshed together at update $current."}
+            else if last.anchor is .Some(anchor) {"Last complete refresh at update $anchor. ${last.math_current} of ${DEV_MATH[0]+DEV_MATH[1]} math answers are from update $current."}
+            else {"Historical live window with no recorded full refresh marker."}
+        page.body.push("<p class='foot'>$detail Oldest math answer · update ${group(last.oldest.to_f64())}. Each point uses measured examples. The table shows full checkpoint evaluations.</p>")
     }
     check_table(mut page,h)
 }
@@ -335,27 +342,31 @@ fn evaluation_feed(mut page:Page,s:std.json.DocNode) {
     page.body.push("</div><p class='foot'>Partial counts · points appear only after the complete check.</p></section>")
 }
 
-fn sample_details(s:std.json.DocNode) -> str {
+fn sample_details(p:std.json.DocNode,s:std.json.DocNode) -> str {
     let .Some(a)=s.get("signal") else {return ""}
-    let rl=field(s,"stage")=="rl"
+    let .Some(labels)=p.get("mix") else {return ""}
+    let .Some(names)=labels.get("names") else {return ""}
     let .Some(weights)=a.get("sources") else {return ""}
+    let rl=field(s,"stage")=="rl"
     let seen=num(s,"seen")
-    if !(seen>0.0) || weights.len()!=4 {return ""}
-    let names=if rl {["GSM8K training","MATH training","",""]}else{["Original solutions","Variants","Conversation & QA",if field(s,"recipe")=="mixed" || field(s,"recipe")=="joint" || std.text.starts_with(field(s,"recipe"),"v4-") {"Fresh continuations"}else if field(s,"recipe")=="rank" {"Answer groups"}else{"Explanations"}]}
+    if !(seen>0.0) || weights.len()!=names.len() || names.len()!=4 {return ""}
     let colors=["#ec6799","#5da4f9","#4bcbad","#b098fd"]
     let parts=""
     let stats=""
-    let n=if rl {2u64}else{4u64}
     let sum=0.0
-    for i in 0..n {
-        let .Some(x)=weights.at(i) else {continue}
-        let value=x.as_f64() ?? 0.0
+    for i in 0..names.len() {
+        let .Some(x)=weights.at(i) else {return ""}
+        let .Some(label)=names.at(i) else {return ""}
+        let name=label.as_str() ?? return ""
+        let value=x.as_f64() ?? return ""
+        if value<0.0 {return ""}
+        if value==0.0 && rl && i>=2 {continue}
         sum+=value
         let pct=percentage(value,seen)
         parts.push("<span style='width:$pct;background:${colors[i]}'></span>")
-        stats.push("<div class='mixentry'><i class='source-dot' style='background:${colors[i]}'></i><span>${esc(names[i])}</span><b>${group(value)}</b><code>$pct</code></div>")
+        stats.push("<div class='mixentry'><i class='source-dot' style='background:${colors[i]}'></i><span>${esc(name)}</span><b>${group(value)}</b><code>$pct</code></div>")
     }
-    if sum!=seen {return ""}
+    if sum!=seen {return "<p class='foot'>Source counts are incomplete for this update.</p>"}
     let title=if rl {"Sampled prompts"}else{"Supervised examples"}
     let out="<section class='panel'><div class='heading'><h3>$title</h3><span class='caption push'>${group(seen)} total</span></div><div class='streammix'>$parts</div>$stats"
     if rl {
@@ -364,21 +375,78 @@ fn sample_details(s:std.json.DocNode) -> str {
     out.push("</section>")
     out
 }
-fn reward_hist(s:std.json.DocNode) -> str {
+fn reward_hist(p:std.json.DocNode,s:std.json.DocNode) -> str {
     let .Some(a)=s.get("signal") else {return ""}
+    let .Some(mix)=p.get("mix") else {return ""}
     let .Some(w)=a.get("wins") else {return ""}
     let n=num(s,"seen")
-    if !(n>0.0) || w.len()!=9 {return ""}
-    let out="<section class='panel'><div class='heading'><h3>Successes per prompt</h3><span class='caption push'>8 attempts each</span></div><div class='rewardbins'>"
+    let total=num(s,"samples")
+    if !(n>0.0) || !(total>0.0) || w.len()!=9 {return ""}
+    let variable=flag(mix,"variable")
+    let k=num(mix,"fixed")
+    let fixed_size= !variable && (k==4.0 || k==8.0) && n*k==total
+    if !variable && !fixed_size {return "<p class='foot'>Rollout size differs from the training recipe.</p>"}
+    let columns=if fixed_size {k.to_u64()+1u64}else{9u64}
+    let title=if fixed_size {"Successes per prompt"}else{"Success rate per prompt"}
+    let caption=if fixed_size {"${group(k)} per prompt"}else{"Variable allocation"}
+    let bars=""
+    let sum=0.0
     for j in 0..9u64 {
-        let .Some(x)=w.at(j) else {continue}
-        let value=x.as_f64() ?? 0.0
+        let .Some(x)=w.at(j) else {return ""}
+        let value=x.as_f64() ?? return ""
+        if value<0.0 {return ""}
+        sum+=value
+        let skip=columns==5 && j%2u64==1
+        if skip && value!=0.0 {return "<p class='foot'>Inconsistent reward counts.</p>"}
+        if skip {continue}
         let cls=if j==0 || j==8 {"flat"}else{"mixed"}
         let pct=percentage(value,n)
-        out.push("<div class='$cls' title='${group(value)} prompts · $pct'><code>${group(value)}</code><div><i style='height:$pct'></i></div><small>$j</small></div>")
+        let label=if fixed_size {"${j*(columns-1u64)/8u64}"}else{"${short(j.to_f64()*12.5,3)}%"}
+        bars.push("<div class='$cls' title='${group(value)} prompts · $pct'><code>${group(value)}</code><div><i style='height:$pct'></i></div><small>$label</small></div>")
     }
-    out.push("</div><p class='foot'>Only groups with 1–7 successes give a relative learning signal.</p></section>")
-    out
+    if sum!=n {return "<p class='foot'>Reward counts are incomplete for this update.</p>"}
+    let details=""
+    if variable && a.get("draws_by_size") is .Some(d) && d.len()==3 {
+        let parts:Vec<str> = []
+        let prompts=0.0;let draws=0.0
+        let size=[2u64,4u64,8u64]
+        for i in 0..3u64 {
+            let .Some(x)=d.at(i) else {return ""}
+            let count=x.as_f64() ?? return ""
+            if count<0.0 {return ""}
+            prompts+=count;draws+=count*size[i].to_f64()
+            parts.push("${group(count)} × ${size[i]}")
+        }
+        if prompts==n && draws==total {details.push("Prompts × draws · ${std.text.join(parts," · ")}. ")}
+        else {details.push("Group sizes disagree with the totals. ")}
+    } else if variable {details.push("Group sizes unavailable. ")}
+    details.push("Only prompts with both a success and a failure supply relative credit.")
+    "<section class='panel'><div class='heading'><h3>$title</h3><span class='caption push'>${group(total)} draws · $caption</span></div><div class='rewardbins' style='grid-template-columns:repeat($columns,minmax(0,1fr))'>$bars</div><p class='foot'>$details</p></section>"
+}
+fn instruction_details(p:std.json.DocNode) -> str {
+    let .Some(records)=p.get("follow") else {return ""}
+    if records.len()==0 {return ""}
+    let title:Vec<str> = []
+    let tables=""
+    let it=records.elems()
+    while it.next(records) is .Some(row) {
+        let m=std.json.decode_bytes<InstructionScore>(row.raw_bytes()) ?? return ""
+        let held=m.split=="confirm"
+        if (!held && m.split!="dev") || m.hits.len()!=8 || m.pairs.len()!=8 {return ""}
+        let names=if held {TEST_FAMILIES}else{DEV_FAMILIES}
+        let split=if held {"Confirmation"}else{"Development"}
+        let hits=0u64;let pairs=0u64
+        let body=""
+        for i in 0..names.len() {
+            hits+=m.hits[i];pairs+=m.pairs[i]
+            body.push("<tr><td>${esc(names[i])}</td><td>${m.hits[i]} / ${PAIRS*2u64}</td><td>${m.pairs[i]} / $PAIRS</td></tr>")
+        }
+        let all=PAIRS*names.len()
+        title.push("<span>$split · $hits/${all*2u64} requests · $pairs/$all pairs</span>")
+        tables.push("<div><h3>$split</h3><div class='scroll'><table><thead><tr><th>Family</th><th>Requests</th><th>Pairs</th></tr></thead><tbody>$body<tr><td>Overall</td><td>${percentage(hits.to_f64(),2.0*all.to_f64())}</td><td>${percentage(pairs.to_f64(),all.to_f64())}</td></tr></tbody></table></div>")
+        tables.push("<p class='foot'>${m.cut} clipped · ${m.role} extra role markers · ${fixed(m.elapsed,2)} s</p></div>")
+    }
+    "<details class='panel portalplan checktable instructions'><summary>Instruction following ${std.text.join(title," ")}</summary><p>Final checkpoint · private requests. Both answers must be correct for a pair to pass.</p><div class='grid watchlog'>$tables</div></details>"
 }
 fn recent(ts:Vec<StagePoint>,s:std.json.DocNode) -> str {
     let a=ts.len()
@@ -414,7 +482,7 @@ fn validation_chart(past:std.json.DocNode,mut page:Page,p:std.json.DocNode,s:std
     if s.get("signal") is .Some(signals) {phases(mut plot,signals,PINK)}
     overlays(past,mut plot,o,"validation")
     let empty=if field(s,"stage")=="sft" || field(s,"stage")=="rl" {"First full holdout at 25% of examples"}else{"Awaiting the first complete holdout pass."}
-    card(mut page,move plot,"BPB","Full holdout · 640 rows · 20 sources","<b class='devmetric push'>$value</b>",empty,false)
+    card(mut page,move plot,"BPB","Full holdout · $HOLDOUT_ROWS rows · $HOLDOUT_SOURCES sources","<b class='devmetric push'>$value</b>",empty,false)
 }
 fn check_table(mut page:Page,h:DevHistory) {
     let t="<section class='panel results checktable'><div class='heading'><h3>Development results by checkpoint</h3><span class='caption push'>CORE centered · task accuracy in % · Wiki loss in nats</span></div><div class='scroll'><table><thead><tr><th>Checkpoint</th>"
@@ -437,7 +505,8 @@ fn stage_metrics(mut page:Page,state:std.json.DocNode,p:std.json.DocNode,s:std.j
     let time=if opt.stage_axis=="slots" {"positions"}else if opt.stage_axis=="step" {"updates"}else{"minutes"}
     let title=if rl {"Training loss · policy"}else{"Training loss"}
     let unit=if base {"nats / position"}else{"nats / target"}
-    let sub=if rl {"Signed policy objective · mixed-reward groups"}else if base && is_v1(field(s,"recipe")) {"Logged objective · see the measured phase below"}else if base {"Next token · full vocabulary · raw observations"}else if field(s,"recipe")=="rank" {"Signed choice updates and response loss"}else{"Response tokens only · raw observations"}
+    let note=if p.get("mix") is .Some(m) {text(m,"objective")}else{""}
+    let sub=if note!="" {note}else if base && is_v1(field(s,"recipe")) {"Logged objective · see the measured phase below"}else if base {"Next token · full vocabulary · raw observations"}else{"Raw observations"}
     page.body.push("<div class='section watchtitle'><h2>${if flag(p,"paused") {"Paused experiment"}else{stage_name(key)}}</h2><span>${text(s,"recipe")} · ${short_id(field(s,"id"))}</span>${stage_controls(past,state,opt)}</div>")
     if opt.compare_error {page.body.push("<p class='caution'>Saved comparison unavailable. Retry using Compare.</p>")}
     else if opt.comparison!="" {
@@ -452,6 +521,7 @@ fn stage_metrics(mut page:Page,state:std.json.DocNode,p:std.json.DocNode,s:std.j
     page.body.push("</div>")
     page.body.push(stage_stats(p,s,num(p,"rate"),flag(p,"paused")))
     dev_charts(mut page,state,s,rows,opt)
+    page.body.push(instruction_details(p))
     let more=if rl {"Rollout & optimizer metrics"}else{"Training metrics"}
     let toggle=if rl {button("stage-more",if opt.expand_rl {"Fewer metrics"}else{"All rollout metrics"},opt.expand_rl)}else{""}
     page.body.push("<div class='section'><h2>$more</h2><span>By $time · raw observations</span><div class='push'>$toggle</div></div><div class='grid watch-grid'>")
@@ -481,7 +551,7 @@ fn stage_metrics(mut page:Page,state:std.json.DocNode,p:std.json.DocNode,s:std.j
         }
     }
     page.body.push("</div>")
-    let mix=if base {""}else{sample_details(s)}
+    let mix=if base {""}else{sample_details(p,s)}
     let feed=recent(rows,s)
     if mix!="" || feed!="" {
         if rl {page.body.push("<section class='panel watchmore'><h3>Activity & data sources</h3>")}
@@ -489,7 +559,7 @@ fn stage_metrics(mut page:Page,state:std.json.DocNode,p:std.json.DocNode,s:std.j
         let saved=num(p,"backup")
         if base && saved>0.0 {page.body.push("<p class='foot'>Latest recovery checkpoint · update ${group(saved)}</p>")}
         page.body.push("<div class='grid watchlog'>$feed$mix</div>")
-        if rl {page.body.push(reward_hist(s));page.body.push("</section>")}else{page.body.push("</details>")}
+        if rl {page.body.push(reward_hist(p,s));page.body.push("</section>")}else{page.body.push("</details>")}
     }
 }
 fn language_row(p:std.json.DocNode) -> str {
@@ -516,7 +586,7 @@ fn extra_results(p:std.json.DocNode) -> str {
 
 fn eval_schedule(state:std.json.DocNode,s:std.json.DocNode) -> str {
     let .Some(list)=state.get("taskPlan") else {return ""}
-    if list.len()!=8 {return ""}
+    if list.len()<SUITE.len() {return ""}
     let stage=field(s,"stage")
     let title=if stage=="base" {"Evaluation schedule"}
               else if stage=="bench" {"Frozen evaluation protocol"}

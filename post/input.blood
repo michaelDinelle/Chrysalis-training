@@ -2,7 +2,6 @@ namespace lab
 
 // Math examples, held-out prompts and SFT examples share one format. The
 // label is appended AFTER encoding the prompt, never to generation inputs.
-fn math_prompt(q:str) -> str { "Question: $q\nAnswer:" }
 fn boxed(s:str) -> str {
     let key="\\boxed{"
     let at=std.text.rfind(s,key) ?? NONE
@@ -39,8 +38,7 @@ fn instruction(v:std.json.DocNode) -> (str,str) {
             return (math_prompt(q)," $a\n#### $gold")
         }
         "short"|"context"=>return (q," $a")
-        "chat"=>return ("User: $q\nAssistant:"," $a")
-        "explain"=>return ("User: $q\nAssistant:"," $a")
+        "chat"|"explain"=>return (chat_turn(q)," $a")
         _=>return ("","")
     }
 }

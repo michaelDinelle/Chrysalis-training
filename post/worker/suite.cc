@@ -120,18 +120,58 @@ struct Window {
     }
 };
 thread_local Window live;
+// A checkpoint already measured the holdout for per-source reporting.
+// The cached scores live only within this pass on the same pinned model.
+// Compare every CVE3 byte (including targets and spans) before reusing them.
+struct Pass {
+    Window next;
+    const unsigned char* prefix=nullptr;
+    const float* loss=nullptr;
+    size_t bytes=0,remaining=0;
+    void reuse(const uint16_t* x,const int* rows,int t,float* out){
+        const auto* start=reinterpret_cast<const unsigned char*>(x)-16;
+        uint32_t spans;std::memcpy(&spans,start+12,4);
+        require(spans>0&&spans<=16384);
+        if(!next.left)start-=24;
+        auto end=reinterpret_cast<const unsigned char*>(rows+t+spans*3);
+        size_t size=end-start;
+        require(size<=bytes&&size_t(t)<=remaining&&!std::memcmp(prefix,start,size));
+        std::copy_n(loss,t,out);
+        prefix+=size;bytes-=size;loss+=t;remaining-=t;
+    }
+};
 int score(void* ctx,const uint16_t* x,int n,const int* cu,int k,const int* rows,
-          const uint16_t* y,int t,bool exact,float* out){
-    int rc=ch_measure(x,n,cu,k,rows,y,t,exact,out);
-    if(!rc)static_cast<Window*>(ctx)->packet(x,n,cu,k,rows,y,t,out);
-    return rc;
+          const uint16_t* y,int t,bool exact,float* out) try {
+    auto& pass=*static_cast<Pass*>(ctx);
+    auto& next=pass.next;
+    const int group=next.current+(!next.left);
+    if(pass.prefix&&group<20){
+        require(!exact);
+        pass.reuse(x,rows,t,out);
+    }else{
+        require(!pass.bytes&&!pass.remaining);
+        int rc=ch_measure(x,n,cu,k,rows,y,t,exact,out);
+        if(rc)return rc;
+    }
+    next.packet(x,n,cu,k,rows,y,t,out);
+    return 0;
+}catch(...){
+    // Keep failures inside the callback so run_eval can unmap the pack.
+    return -1;
 }
 }
-extern "C" int ch_suite(double out[6]){
+extern "C" int ch_suite(const unsigned char* prefix,int bytes,const float* loss,int count,double out[6]){
     try{
         const char* path=std::getenv("CH_EVAL");if(!path)return -1;
-        Window next;
-        int rc=run_eval(path,score,&next,out);if(rc)return rc;
+        Pass pass;
+        require(bytes>=0&&count>=0&&(bytes==0)==(count==0));
+        if(bytes){
+            require(prefix&&loss);
+            pass.prefix=prefix;pass.loss=loss;pass.bytes=bytes;pass.remaining=count;
+        }
+        int rc=run_eval(path,score,&pass,out);if(rc)return rc;
+        require(!pass.bytes&&!pass.remaining);
+        auto& next=pass.next;
         next.prepare(out);
         next.cursor=live.cursor;next.bpb=live.bpb;
         for(int i=0;i<4;i++)next.at[i]=live.at[i];

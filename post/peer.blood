@@ -29,7 +29,7 @@ fn suite_index(name:str) -> u64 fails {Problem} {
 fn peer_questions(root:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let counts=[0u64;8]
     let i=0u64
-    for line in json_lines("$root/.cache/post/exam.jsonl")? {
+    for line in json_lines("$root/.cache/post/${problem_source(true,true)}")? {
         let doc=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Unreadable comparison split"}
         let k=suite_index(field(doc.root(),"task"))?
         check((k<2)==(i<EXAM_N[0]+EXAM_N[1]),"Wrong generation order")?
@@ -67,7 +67,7 @@ fn grade_item(mut x:Result,row:std.json.DocNode,pred:PeerOutput) fails {Problem}
 // Called only from a completed frozen comparison. Bind every response to its
 // label-free request and recheck the exact denominators on each evidence audit.
 fn grade_peer(root:str,dir:str) -> Vec<Result> needs {std.sys.Fs} fails {Problem} {
-    let exam=json_lines("$root/.cache/post/exam.jsonl")?
+    let exam=json_lines("$root/.cache/post/${problem_source(true,true)}")?
     let requests=json_lines("$dir/peer-input.jsonl")?
     let outputs=json_lines("$dir/peer.jsonl")?
     check(exam.len()==outputs.len() && exam.len()==requests.len(),"Incomplete peer predictions")?
@@ -107,7 +107,7 @@ struct ChoiceAnswer {task:str,i:u64,nll:Vec<f64>,prediction:u64,normalized:u64}
 // Replay every prediction with the same grader, in the original dataset order.
 // Generation emits greedy then eight samples. Choices are batched by task.
 fn verify_answers(root:str,dir:str,saved:Vec<Result>) needs {std.sys.Fs} fails {Problem} {
-    let exam=json_lines("$root/.cache/post/exam.jsonl")?
+    let exam=json_lines("$root/.cache/post/${problem_source(true,true)}")?
     let evidence=json_lines("$dir/answers.jsonl")?
     let math=EXAM_N[0]+EXAM_N[1]
     let start=[0u64;8]
@@ -156,8 +156,8 @@ fn development_hits(root:str,dir:str,item:Probe) -> Vec<Vec<bool>> needs {std.sy
     let values=Vec.filled(8u64,Vec.new<bool>())
     let input="$root/.cache/post"
     let proofs=json_lines("$dir/dev-${item.ordinal}.jsonl")?
-    let math=json_lines("$input/dev.clean")?
-    let choices=json_lines("$input/choice-dev.jsonl")?
+    let math=json_lines("$input/${problem_source(false,true)}")?
+    let choices=json_lines("$input/${problem_source(false,false)}")?
     check(proofs.len()==math.len()+choices.len(),"Partial development evidence")?
     let scores:Vec<Result> = []
     for task in SUITE {scores.push(Result {task:task.clone()})}

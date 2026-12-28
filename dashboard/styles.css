@@ -394,6 +394,11 @@ header .shell>.clock{white-space:nowrap}
 .checktable{margin:14px 0}
 .checktable .scroll{overflow:auto}
 .checktable th,.checktable td{white-space:nowrap}
+.instructions summary span{display:inline-block;margin-left:1.2em;font-variant-numeric:tabular-nums}
+.instructions .watchlog>div{min-width:0}
+.instructions th,.instructions td{padding:7px 9px}
+.instructions h3,.instructions td:last-child{color:var(--ink)}
+@media(max-width:680px){.instructions summary span{display:block;margin:4px 0 0}.instructions .watchlog{grid-template-columns:minmax(0,1fr)}.instructions td,.instructions th{font-size:11px;padding:7px 4px}}
 .evalhead .caption{background:color-mix(in srgb,var(--bg) 85%,transparent);padding:3px 7px;border-radius:6px}
 
 .against{gap:6px}

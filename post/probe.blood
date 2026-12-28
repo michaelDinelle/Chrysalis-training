@@ -1,9 +1,10 @@
 namespace lab
 
 // Cumulative counters let readers derive rates between two actual reports.
-// The four input classes are originals, variants, conversation and explanation.
+// The selected recipe's TrainingMix identifies the source buckets.
 @derive(std.Json)
 struct Signals {
+    draws_by_size:Vec<u64> = []
     sources:Vec<u64> = [0u64,0u64,0u64,0u64],wins:Vec<u64> = [0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64],by_task:Vec<u64> = [0u64,0u64],passed:Vec<u64> = [0u64,0u64]
     ref_s:f64=0.0,drift:f64=0.0,traced:u64=0,grouped:u64=0,gen:u64=0,context:u64=0,cut:u64=0,parsed:u64=0,entropy:f64=0.0
     gen_s:f64=0.0,train_s:f64=0.0,eval_s:f64=0.0
@@ -57,9 +58,9 @@ fn wiki_order(n:u64) -> Vec<u64> {
     for i in buffer {out.push(i)}
     out
 }
-const WIKI_SLOTS:u64=131072
+const WIKI_INPUT:str="wiki-dev.jsonl"
 fn wiki_tokens(t:Lexicon,dir:str) -> Vec<u16> needs {std.sys.Fs} fails {Problem} {
-    let lines=json_lines("$dir/wiki-dev.jsonl")?
+    let lines=json_lines("$dir/$WIKI_INPUT")?
     check(lines.len()==3760,"Wrong WikiText-103 validation split")?
     let words:Vec<u16> = []
     for i in wiki_order(lines.len()) {
@@ -88,27 +89,45 @@ fn wiki_packet(words:[u16]) -> ChoiceBatch fails {Problem} {
     }
     b
 }
-fn language_batch(b:ChoiceBatch) -> Language needs {Post} fails {Problem} {
-    let value=Language {}
+// Keep the frozen likelihood and exact-hit algorithms. Joint CUDA mode
+// normalizes the copy distribution differently. Reuse the two outputs to
+// refresh the live slices without re-packing or re-scoring the checkpoint.
+fn language_parts(b:ChoiceBatch) -> Vec<Language> needs {Post} fails {Problem} {
     let n=b.rows.len()
+    check(n>0 && b.ids.len()%2048u64==0,"Invalid language packet")?
+    let parts=Vec.filled(b.ids.len()/2048u64,Language {})
     let x=Vec.filled(n,0.0f32)
     check(Post.score(b.ids.view_of(),b.cu.view_of(),b.rows.view_of(),b.labels.view_of(),mut x.slice_mut(0,n))==0,"Language loss failed")?
-    for y in x {check(y.is_finite() && y>=0.0f32,"Invalid language loss")?;value.nll+=y.to_f64()}
-    check(Post.hits(b.ids.view_of(),b.cu.view_of(),b.rows.view_of(),b.labels.view_of(),mut x.slice_mut(0,n))==0,"Language accuracy failed")?
-    for y in x {check(y==0.0f32 || y==1.0f32,"Invalid token hit")?;value.hits+=y.to_u64()}
-    value.tokens+=n
-    value
-}
-fn language_check(t:Lexicon,dir:str) -> Language needs {Post,std.sys.Fs} fails {Problem} {
-    let tokens=wiki_tokens(t,dir)?
-    let value=Language {}
-    for k in 0..8u64 {
-        let b=wiki_packet(tokens.slice(k*TUNE_BATCH,(k+1u64)*TUNE_BATCH+1u64))?
-        let x=language_batch(b)?
-        value.tokens+=x.tokens;value.hits+=x.hits;value.nll+=x.nll
+    for j in 0..n {
+        let k=b.rows[j].to_u64()/2048u64
+        check(k<parts.len() && x[j].is_finite() && x[j]>=0.0f32,"Invalid language loss")?
+        parts[k].nll+=x[j].to_f64();parts[k].tokens+=1
     }
-    check(value.tokens>0,"No unmasked targets")?
+    check(Post.hits(b.ids.view_of(),b.cu.view_of(),b.rows.view_of(),b.labels.view_of(),mut x.slice_mut(0,n))==0,"Language accuracy failed")?
+    for j in 0..n {
+        check(x[j]==0.0f32 || x[j]==1.0f32,"Invalid token hit")?
+        parts[b.rows[j].to_u64()/2048u64].hits+=x[j].to_u64()
+    }
+    parts
+}
+fn language_batch(b:ChoiceBatch) -> Language needs {Post} fails {Problem} {
+    let parts=language_parts(b)?
+    check(parts.len()==1,"Expected one live language slice")?
+    parts[0].clone()
+}
+fn language_check(mut w:StreamEval) -> Language needs {Post} fails {Problem} {
+    let value=Language {}
+    let slices:Vec<Language> = []
+    for b in w.full_wiki {
+        let parts=language_parts(b)?
+        for x in parts {
+            value.tokens+=x.tokens;value.hits+=x.hits;value.nll+=x.nll
+            slices.push(x.clone())
+        }
+    }
+    check(slices.len()==WIKI_SLOTS/2048u64 && value.tokens>0,"Incomplete language observations")?
     value.nll/=value.tokens.to_f64()
+    w.wiki=move slices
     value
 }
 
@@ -122,10 +141,66 @@ fn probe_tick(out:str,mut st:TuneState,mut q:Probe,task:str,n:u64,total:u64)
     tune_log(out,mut st)?
     st.evaluation=.None
 }
-fn measure_suite(mut q:Probe) -> f64 needs {Post,std.sys.Clock} fails {Problem} {
+
+// Stages own their clocks. This is the only path that decides what one
+// observation may read and how complete results reach the training log.
+enum EvalScope { Holdout, Checkpoint, Development, Release }
+struct EvaluationPlan {scope:EvalScope,ordinal:u64}
+fn evaluation_plan(stage:str,recipe:str,ordinal:u64) -> EvaluationPlan fails {Problem} {
+    if fitted(stage) {
+        if stage=="base" {check(is_v1(recipe),"Unsupported pretraining protocol")?}
+        if stage=="sft" {let _=sft_recipe(recipe)?}
+        if stage=="rl" {check(known_policy(recipe),"Unsupported policy recipe")?}
+        check(ordinal<=checks_for(recipe),"Checkpoint outside this schedule")?
+        return EvaluationPlan {scope:if ordinal==0 {.Holdout}else{.Checkpoint},ordinal}
+    }
+    check(ordinal==0 && (stage=="dev" || stage=="bench"),"Unknown evaluation stage")?
+    check((stage=="bench" && recipe=="frozen") || (stage=="dev" && recipe=="greedy"),"Wrong evaluation split")?
+    EvaluationPlan {scope:if stage=="bench" {.Release}else{.Development},ordinal}
+}
+@derive(std.Json)
+struct TaskPlan {
+    protocol:str="post-v1",input:str,official_input:str=""
+    task:str,name:str,kind:str,unit:str,score:str,dev:u64,official:u64
+    limit:u64=0,attempts:u64=0,tools:bool=false
+    seed:u64=0,extra_draws:u64=0,extra_temperature:f64=0.0,denominator:str="questions"
+}
+fn problem_source(exam:bool,math:bool) -> str {
+    if exam {"exam.jsonl"}else if math {"dev.clean"}else{"choice-dev.jsonl"}
+}
+fn task_plan() -> Vec<TaskPlan> {
+    let tasks:Vec<TaskPlan> = []
+    for i in 0..SUITE.len() {
+        let math=i<DEV_MATH.len()
+        tasks.push(TaskPlan {task:SUITE[i].clone(),name:WATCH_NAMES[i].clone(),
+            input:problem_source(false,math),official_input:problem_source(true,math),
+            kind:if math {"generation"}else{"likelihood"},unit:metric_unit(i),
+            score:if math {"greedy"}else if normalized_task(SUITE[i]) {"character-normalized"}else{"raw"},
+            dev:question_count(i,false),official:question_count(i,true),
+            limit:if math {MATH_LIMIT}else{0u64},attempts:if math {1u64}else{0u64},
+            seed:if math {MATH_SALT}else{0u64},extra_draws:if math {VOTE_DRAWS}else{0u64},
+            extra_temperature:if math {VOTE_TEMPERATURE.to_f64()}else{0.0}})
+    }
+    let keys=["wiki_nll","wiki_acc","core","mmlu_bpb","gsm8k_bpb","math_bpb","humaneval_bpb"]
+    let sizes=[WIKI_SLOTS,WIKI_SLOTS,CORE_ITEMS,1000u64,500,500,164]
+    for j in 0..keys.len() {
+        let i=SUITE.len()+j
+        tasks.push(TaskPlan {task:keys[j].clone(),name:WATCH_NAMES[i].clone(),kind:"likelihood",
+            input:if j<2 {WIKI_INPUT}else{"data/eval.bin"},protocol:if j<2 {"post-v1"}else{"CVE3"},
+            unit:metric_unit(i),score:if j==0 {"mean-nll"}else if j==1 {"top-1"}else if j==2 {"chance-adjusted"}else{"reference-bpb"},
+            dev:sizes[j],official:0,
+            denominator:if j<2 {"input slots"}else if j==2 {"questions"}else{"reference continuations"}})
+    }
+    tasks.push(TaskPlan {task:"val_bpb",name:"Validation loss",kind:"likelihood",unit:"BPB",
+        input:"data/eval.bin",protocol:"CVE3",score:"equal-source",dev:HOLDOUT_ROWS,official:0,denominator:"rows"})
+    tasks.push(TaskPlan {task:"follow",name:"Instruction following",kind:"generation",unit:"%",
+        input:"paired requests",protocol:"v41-pairs",score:"complete-pairs",dev:2u64*PAIRS*DEV_FAMILIES.len(),official:0,limit:PAIR_LIMIT,attempts:1,seed:PAIR_SALT,denominator:"requests"})
+    tasks
+}
+fn measure_suite(mut q:Probe,prefix:[u8],losses:[f32]) -> f64 needs {Post,std.sys.Clock} fails {Problem} {
     let start=now()
     let values=[0.0f64;6]
-    check(q.diagnostics.is_empty() && Post.suite(mut values)==0,"Checkpoint evaluation failed")?
+    check(q.diagnostics.is_empty() && Post.suite(prefix,losses,mut values)==0,"Checkpoint evaluation failed")?
     for i in 0..6u64 {
         check(finite(values[i]) && (i==1 || values[i]>0.0),"Incomplete checkpoint metrics")?
         if i>0 {q.diagnostics.push(values[i])}
@@ -133,40 +208,55 @@ fn measure_suite(mut q:Probe) -> f64 needs {Post,std.sys.Clock} fails {Problem} 
     q.diagnostic_s=now()-start
     values[0]
 }
-fn evaluation_pass(t:Lexicon,dir:str,out:str,exam:bool,mut st:TuneState,ordinal:u64)
-    needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {Problem,std.sys.IoError} {
-    check(!exam || (st.stage=="bench" && ordinal==0),"Official split is reserved for frozen weights")?
+
+// Token losses stay scoped to this snapshot. No re-use across snapshots,
+// updates, input packs, public grades or restarts.
+fn evaluate_snapshot(t:Lexicon,out:str,mut st:TuneState,ordinal:u64,data:[u8],mut w:StreamEval)
+    needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let plan=evaluation_plan(st.stage,st.recipe,ordinal)?
+    let train=fitted(st.stage)
+    if train {check(Post.observe(true)==0,"Cannot isolate evaluation")?}
+    defer {if train {let _=Post.observe(false)}}
+    measure_snapshot(t,out,mut st,plan,data,mut w)?
+}
+fn measure_snapshot(t:Lexicon,out:str,mut st:TuneState,plan:EvaluationPlan,data:[u8],mut w:StreamEval)
+    needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let ordinal=plan.ordinal
+    let exam=plan.scope is .Release
+    check(exam==w.exam && (!exam || (st.stage=="bench" && st.recipe=="frozen" && ordinal==0)),
+        "Evaluator split does not match the input bundle")?
+    let (v,losses)=loss_point(data,out,mut st)?
+    if plan.scope is .Holdout {return}
     let name=if ordinal==0 {"answers"}else{"dev-$ordinal"}
     let f=std.sys.Fs.open("$out/$name.jsonl",.CreateNew)?
     defer {std.sys.Fs.close(move f) ?? ()}
-    let questions=if exam {"$dir/exam.jsonl"}else{"$dir/dev.clean"}
-    let labels=if exam {"$dir/exam.jsonl"}else{"$dir/choice-dev.jsonl"}
-    let data=problems(t,questions,exam)?
-    let q=Probe {ordinal,step:st.step,examples:if st.stage=="base" && st.recipe!=V1_TEXT {st.slots}else{st.seen},slots:st.slots,at:now()-st.started}
-    if ordinal==0 {st.total=data.len()}
+    let q=Probe {ordinal:plan.ordinal,step:st.step,examples:if st.stage=="base" && st.recipe!=V1_TEXT {st.slots}else{st.seen},slots:st.slots,at:now()-st.started}
+    if ordinal==0 {st.total=w.math.len()}
     probe_tick(out,mut st,mut q,"WikiText-103",0,WIKI_SLOTS)?
-    q.wiki=language_check(t,dir)?
-    measure_math(t,data,exam,out,mut st,mut q,f)?
-    choices(t,labels,!exam,mut q,f,out,mut st)?
-    check(q.scores.len()==8,"Incomplete comparison")?
+    q.wiki=language_check(mut w)?
+    measure_math(t,mut w,exam,out,mut st,mut q,f)?
+    choices(mut w,exam,mut q,f,out,mut st)?
+    validate_scores(q.scores,exam)?
     std.sys.Fs.sync(f,.Stable)?
-    if ordinal==0 {
-        std.sys.Fs.write_atomic("$out/measurements",json(q.scores))?
+    if ordinal==0 {std.sys.Fs.write_atomic("$out/measurements",json(q.scores))?}
+    if !(plan.scope is .Development) {
+        probe_tick(out,mut st,mut q,if exam {"Frozen diagnostics"}else{"Checkpoint metrics"},0,6)?
+        let bp=measure_suite(mut q,data,losses.view_of())?
+        check(v.tokens==losses.len() && std.f64.abs(bp-v.bpb)<=1e-12,"Validation reducers disagree")?
         if exam {
-            probe_tick(out,mut st,mut q,"Frozen diagnostics",0,6)?
-            check(Post.diagnostics()==0,"Incomplete final six-metric suite")?
+            let fields:Vec<str> = [compact_number(bp)]
+            for n in q.diagnostics {fields.push(compact_number(n))}
+            fresh_text("$out/scores",std.text.join(fields,"\t"))?
+        }else{
+            rebase_window(mut w,mut st,q)?
         }
-    }
-    if ordinal>0 {
-        probe_tick(out,mut st,mut q,"Checkpoint metrics",0,6)?
-        let _=measure_suite(mut q)?
     }
     q.finished=true
     probe_tick(out,mut st,mut q,"Complete",8,8)?
     st.signal.eval_s+=q.elapsed
     log_line(json(q.scores))?
 }
-fn checkpoint_eval(t:Lexicon,dir:str,out:str,mut st:TuneState,mut next:u64,validation:[u8])
+fn checkpoint_eval(t:Lexicon,out:str,mut st:TuneState,mut next:u64,validation:[u8],mut w:StreamEval)
     needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     if st.step==0 {return}
     let due=next<=4 && st.seen*4u64>=next*st.total
@@ -174,12 +264,7 @@ fn checkpoint_eval(t:Lexicon,dir:str,out:str,mut st:TuneState,mut next:u64,valid
         before_observation(out,mut st,if due {next+1u64}else{next},if due {next}else{0u64},due)?
     }
     if !due {return}
-    // A synchronous barrier at the first whole minibatch crossing each
-    // quarter. No held-out gradient, sampling change, update or cooldown.
-    check(Post.observe(true)==0,"Snapshot initialization failed")?
-    defer {let _=Post.observe(false)}
-    if validation.len()>0 {loss_point(validation,out,mut st)?}
-    evaluation_pass(t,dir,out,false,mut st,next)?
+    evaluate_snapshot(t,out,mut st,next,validation,mut w)?
     next+=1
 }
 

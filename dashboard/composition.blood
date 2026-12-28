@@ -198,7 +198,7 @@ fn release_data(mut page:Page,state:std.json.DocNode,opt:Options) {
     page.body.push(question_notice(state,"release"))
     if key=="sft" || key=="rl" {
         page.body.push("<div class='section'><h2>Examples seen</h2><span>${stage_name(key)} · ${short_id(field(s,"id"))}</span></div>")
-        let mix=sample_details(s)
+        let mix=sample_details(p,s)
         if mix!="" {page.body.push("<section class='panel'>$mix</section>")}
         else {page.body.push("<p class='empty'>No measured source counts yet.</p>")}
     } else if key=="base" {

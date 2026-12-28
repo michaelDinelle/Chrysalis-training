@@ -2,7 +2,7 @@
 # Explicit operations only. No stage submits a successor or a public score.
 set -euo pipefail
 cd "$(dirname "$0")"/..
-usage() { echo 'usage: bash post/run.sh base scratch v1 20000000000 | resume ID | validate|measure ID 100m|...|final | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
+usage() { echo 'usage: bash post/run.sh base scratch v1 20000000000 | resume ID | replay ID | validate|measure ID 100m|...|final | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
 [[ -t 0 && -t 1 && $# -ge 2 ]] || usage
 stage=$1 parent=$2 recipe=${3:-}
 token_recipe() { sed 's/^CH_SECONDS=3600$/CH_TARGETS=20000000000/' post/base.env; }
@@ -17,6 +17,16 @@ if [[ $stage != base ]];then [[ $parent =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ ]] |
 restore_parent() {
     if [[ -s runs/$1/final/model.safetensors.delta && ! -f runs/$1/final/model.safetensors ]];then ./lab restore-post "$1";fi
 }
+if [[ $stage == replay ]];then
+    [[ $# == 2 && -s runs/$parent/final/model.safetensors && ! -L runs/$parent &&
+       ! -L runs/$parent/final && ! -L runs/$parent/final/model.safetensors ]]
+    verify_worker
+    cmp "runs/$parent/source/lib/libchcuda.so" lib/v1/libchcuda.so
+    bash post/production.sh check-post
+    exec env -i PATH=/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin LC_ALL=C.UTF-8 HOME="$HOME" \
+      LD_LIBRARY_PATH="$PWD/lib/v1:/usr/local/cuda/lib64" CH_RESUME="$PWD/runs/$parent" CH_OUT="$PWD/.cache" \
+      CH_EVAL="$PWD/data/eval.bin" .cache/app/tune replay "$parent"
+fi
 rate=$(./lab rate)
 test -n "$rate"
 recover=0

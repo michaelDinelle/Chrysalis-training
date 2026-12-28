@@ -225,7 +225,7 @@ fn public_table(b:Book) -> str {
         let score=observed(release.scores[i])
         let ref=if paired {observed(release.peer[i])}else{NAN}
         let shown=if finite(ref) {"${fix(ref,2)}%"}else{"—"}
-        let tag=if i<2 {"Greedy"}else if i==2 || i==6 {"Length-normalized"}else{"Raw"}
+        let tag=if i<2 {"Greedy"}else if normalized_task(SUITE[i]) {"Length-normalized"}else{"Raw"}
         out.push("| ${PUBLIC_TASKS[i]} | $tag | ${fix(score,2)}% | $shown | ${shared_delta(score,ref)} | ${fix(published_number(i),2)}% |\n")
     }
     out.push("\n| Multiple attempts | Chrysalis 1 | SI 1 rerun | SI 1 published |\n| --- | ---: | ---: | ---: |\n")

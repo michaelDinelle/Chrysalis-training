@@ -2,10 +2,6 @@ namespace lab
 
 // Frozen, post-training measurements are deliberately separate from
 // validation BPB and the matched pretraining trajectories.
-const SUITE:[str;8]=["gsm8k","math500","arc_challenge","sciq","arc_easy","winogrande","hellaswag","piqa"]
-const EXAM_N:[u64;8]=[1319u64,500,1172,1000,2376,1267,10042,1838]
-const DEV_MATH:[u64;2]=[224u64,181u64]
-const DEV_N:[u64;6]=[299u64,1000,570,1024,1024,1024]
 @derive(std.Json)
 struct Result {
     task:str,n:u64=0,hits:u64=0,norm:u64=0,vote4:u64=0,vote8:u64=0,pass8:u64=0,draws:u64=0
@@ -61,63 +57,104 @@ fn pack_choice(t:Lexicon,row:std.json.DocNode,mut b:ChoiceBatch) fails {Problem}
 fn evidence_line(f:std.os.Fd,s:str) needs {std.sys.Fs} fails {std.sys.IoError} {
     std.sys.Fs.write_all(f,"$s\n")?
 }
-fn grade_options(mut r:Result,loss:[f64],lengths:[u64],gold:u64) -> (u64,u64) fails {Problem} {
+fn rank_options(loss:[f64],lengths:[u64],gold:u64) -> (u64,u64) fails {Problem} {
     check(loss.len()>=2 && gold<loss.len() && lengths.len()==loss.len(),"Incomplete options")?
     let scaled:Vec<f64> = []
     for j in 0..loss.len() {
         check(finite(loss[j]) && loss[j]>=0.0 && lengths[j]>0,"Invalid conditional negative log likelihood")?
         scaled.push(loss[j]/lengths[j].to_f64())
     }
-    let raw=first_min(loss)
-    let norm=first_min(scaled.view_of())
-    if raw==gold {r.hits+=1}
-    if norm==gold {r.norm+=1}
-    r.n+=1
+    (first_min(loss),first_min(scaled.view_of()))
+}
+fn grade_options(mut r:Result,loss:[f64],lengths:[u64],gold:u64) -> (u64,u64) fails {Problem} {
+    let (raw,norm)=rank_options(loss,lengths,gold)?
+    let _=count_choice(mut r,ChoicePrediction {raw,normalized:norm,nll:[]},gold)
     (raw,norm)
 }
-fn choice_results(b:ChoiceBatch,mut r:Result,f:std.os.Fd) needs {Post,std.sys.Fs} fails {Problem,std.sys.IoError} {
-    if b.answers.is_empty() {return}
-    let n=b.rows.len()
-    let loss=Vec.filled(n,0.0f32)
-    check(b.ids.len()<=TUNE_BATCH && n>0 && Post.score(b.ids.view_of(),b.cu.view_of(),b.rows.view_of(),b.labels.view_of(),mut loss.slice_mut(0,n))==0,"CUDA choice scoring failed")?
-    let i:u64=0
-    let begin:u64=0
-    for j in 0..b.options.len() {
-        let raw:Vec<f64> = []
-        for v in begin..b.options[j] {
-            let sum=0.0
-            while i<b.stops[v] {sum+=loss[i].to_f64();i+=1}
-            raw.push(sum)
+// Pack once per split. Keep the original row order and packet boundaries
+// for formal evaluation. Live slices use item index modulo 256 per task.
+fn prepare_choices(t:Lexicon,path:str,exam:bool,mut w:StreamEval) needs {std.sys.Fs} fails {Problem} {
+    for _ in 0..6u64 {w.full_choices.push(ChoiceSlice {})}
+    if !exam {for _ in 0..256u64 {w.science.push(ChoiceSlice {})}}
+    let counts=[0u64;6]
+    for line in json_lines(path)? {
+        let doc=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Invalid choice row"}
+        let row=doc.root()
+        let task=suite_index(field(row,"task"))?
+        if task<2 {check(exam,"Generation task in private choice set")?;continue}
+        let .Some(options)=row.get("choices") else {fail .Invalid {msg:"No answer options"}}
+        let key=task-2u64
+        queue_choice(t,row,options.len(),key,mut w.full_choices[key])?
+        if !exam {
+            queue_choice(t,row,options.len(),key,mut w.science[counts[key]%w.science.len()])?
         }
-        let index=r.n
-        let (match_raw,match_norm)=grade_options(mut r,raw.view_of(),b.lengths.slice(begin,b.options[j]),b.answers[j])?
-        evidence_line(f,"{\"task\":\"${r.task}\",\"i\":${index},\"prediction\":$match_raw,\"normalized\":$match_norm,\"nll\":${json(raw)}}")?
-        begin=b.options[j]
+        counts[key]+=1
+    }
+    for key in 0..6u64 {
+        let task=key+2u64
+        check(counts[key]==question_count(task,exam),"Wrong choice coverage")?
+        if !exam {w.totals[task].n=counts[key]}
     }
 }
-fn choices(t:Lexicon,path:str,dev:bool,mut q:Probe,f:std.os.Fd,out:str,mut st:TuneState) needs {Post,std.sys.Fs,std.sys.Stdio,std.sys.Clock} fails {Problem,std.sys.IoError} {
-    let lines=json_lines(path)?
-    for task in 2..8u64 {
-        let b=ChoiceBatch {}
-        let r=Result {task:SUITE[task].clone()}
-        let expected=if dev {DEV_N[task-2u64]}else{EXAM_N[task]}
-        let last:u64=0
-        q.scores.push(r.clone())
-        for line in lines {
-            let doc=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Invalid choice row"}
-            let row=doc.root()
-            if field(row,"task")!=r.task {continue}
-            let .Some(opts)=row.get("choices") else {fail .Invalid {msg:"No answer options"}}
-            let count=opts.len()
-            if b.ids.len()+2048u64*count>TUNE_BATCH {
-                choice_results(b,mut r,f)?
-                if r.n-last>=256 {last=r.n;q.scores[task]=r.clone();probe_tick(out,mut st,mut q,SUITE[task],last,expected)?}
-                b=ChoiceBatch {}
-            }
-            pack_choice(t,row,mut b)?
+fn queue_choice(t:Lexicon,row:std.json.DocNode,n:u64,key:u64,mut s:ChoiceSlice) fails {Problem} {
+    let k=s.packets.len()
+    if k==0 || s.packets[k-1u64].ids.len()+2048u64*n>TUNE_BATCH {s.packets.push(ChoiceBatch {})}
+    pack_choice(t,row,mut s.packets[s.packets.len()-1u64])?
+    s.tasks.push(key)
+}
+struct ChoicePrediction {raw:u64,normalized:u64,nll:Vec<f64>}
+fn score_choices(b:ChoiceBatch) -> Vec<ChoicePrediction> needs {Post} fails {Problem} {
+    let n=b.rows.len()
+    let loss=Vec.filled(n,0.0f32)
+    check(b.ids.len()<=TUNE_BATCH && n>0 && b.options.len()==b.answers.len() &&
+        Post.score(b.ids.view_of(),b.cu.view_of(),b.rows.view_of(),b.labels.view_of(),mut loss.slice_mut(0,n))==0,
+        "CUDA choice scoring failed")?
+    let index=0u64;let begin=0u64
+    let predictions:Vec<ChoicePrediction> = []
+    for j in 0..b.options.len() {
+        let raw:Vec<f64> = []
+        check(begin<b.options[j] && b.options[j]<=b.stops.len() && b.lengths.len()==b.stops.len(),"Broken option offsets")?
+        for v in begin..b.options[j] {
+            check(b.stops[v]>index && b.stops[v]<=n,"Broken choice span")?
+            let sum=0.0
+            while index<b.stops[v] {sum+=loss[index].to_f64();index+=1}
+            raw.push(sum)
         }
-        choice_results(b,mut r,f)?
-        check(r.n==(if dev {DEV_N[task-2u64]}else{EXAM_N[task]}),"Wrong sample count on ${r.task}")?
+        let (a,z)=rank_options(raw.view_of(),b.lengths.slice(begin,b.options[j]),b.answers[j])?
+        predictions.push(ChoicePrediction {raw:a,normalized:z,nll:move raw})
+        begin=b.options[j]
+    }
+    check(index==n && begin==b.stops.len(),"Unconsumed choice measurements")?
+    predictions
+}
+fn count_choice(mut r:Result,p:ChoicePrediction,gold:u64) -> bool {
+    r.n+=1
+    if p.raw==gold {r.hits+=1}
+    if p.normalized==gold {r.norm+=1}
+    (if normalized_task(r.task) {p.normalized}else{p.raw})==gold
+}
+fn choices(mut w:StreamEval,exam:bool,mut q:Probe,f:std.os.Fd,out:str,mut st:TuneState) needs {Post,std.sys.Fs,std.sys.Stdio,std.sys.Clock} fails {Problem,std.sys.IoError} {
+    if !exam {for j in 0..w.science.len() {w.science[j].hits=[0u64;6]}}
+    for task in 2..SUITE.len() {
+        let key=task-2u64
+        let r=Result {task:SUITE[task].clone()}
+        let expected=question_count(task,exam)
+        let last=0u64
+        q.scores.push(r.clone())
+        for packet in w.full_choices[key].packets {
+            let measured=score_choices(packet)?
+            for j in 0..measured.len() {
+                let p:view ChoicePrediction=measured[j]
+                let i=r.n
+                let won=count_choice(mut r,p,packet.answers[j])
+                if won && !exam {w.science[i%w.science.len()].hits[key]+=1}
+                evidence_line(f,"{\"task\":\"${r.task}\",\"i\":$i,\"prediction\":${p.raw},\"normalized\":${p.normalized},\"nll\":${json(p.nll)}}")?
+            }
+            if r.n-last>=256 && r.n<expected {
+                last=r.n;q.scores[task]=r.clone();probe_tick(out,mut st,mut q,SUITE[task],last,expected)?
+            }
+        }
+        check(r.n==expected,"Wrong sample count on ${r.task}")?
         log_line(json(r))?
         q.scores[task]=move r
         probe_tick(out,mut st,mut q,SUITE[task],expected,expected)?

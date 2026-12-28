@@ -164,12 +164,13 @@ fn stage_stats(p:std.json.DocNode,s:std.json.DocNode,r:f64,paused:bool) -> str {
 }
 fn stage_scores(mut page:Page,list:std.json.DocNode,exam:bool,p:std.json.DocNode) {
     if list.len()!=8 {return}
-    let names=["GSM8K",if exam {"MATH-500"}else{"MATH"},"ARC-Challenge","SciQ","ARC-Easy","WinoGrande","HellaSwag","PIQA"]
+    let names=WATCH_NAMES.clone()
+    if exam {names[1]="MATH-500"}
     let label=if exam {"Official evaluation"}else{"Development split"}
     page.body.push("<div class='section'><h2>$label</h2><span>Higher is better</span></div><div class='scorecards'>")
     for i in 0..8u64 {
         let .Some(r)=list.at(i) else {continue}
-        let scaled=i==2 || i==6
+        let scaled=normalized_task(SUITE[i])
         let k=if scaled {"norm"}else{"hits"}
         let h=num(r,k);let n=num(r,"n")
         let unit=if i<2 {"greedy"}else if scaled {"normalized"}else{"accuracy"}
@@ -316,6 +317,7 @@ fn post_detail(mut page:Page,state:std.json.DocNode,opt:Options) {
     if stages.at(0) is .Some(p) && p.get("state") is .Some(s) {
         evaluation_feed(mut page,s)
         dev_charts(mut page,state,s,[],opt)
+        page.body.push(instruction_details(p))
         if field(s,"stage")=="bench" && flag(s,"finished") && p.get("scores") is .Some(scores){
             stage_scores(mut page,scores,true,p)
             page.body.push(language_row(p));page.body.push(extra_results(p))

@@ -123,8 +123,8 @@ fn section_pick(p:Play,second:bool) -> str {
     result
 }
 fn formatted_prompt(p:Play) -> str {
-    if p.format=="question" {"Question: ${p.prompt}\nAnswer:"}
-    else if p.format=="chat" {"User: ${p.prompt}\nAssistant:"}
+    if p.format=="question" {math_prompt(p.prompt)}
+    else if p.format=="chat" {chat_turn(p.prompt)}
     else {p.prompt.clone()}
 }
 

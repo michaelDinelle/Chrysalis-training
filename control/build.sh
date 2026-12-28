@@ -69,6 +69,12 @@ if [[ ! -f .loaded-tune ]];then blood_cmd load .;touch .loaded-tune;fi
 if [[ ${1:-} == test ]];then
     export CH_TEST_INPUTS="${CH_TEST_INPUTS:-$root}"
     if [[ -s "$root/.cache/nanochat-d6/src/scripts/clocked.py" ]];then export CH_TEST_ARCHIVES="$root";fi
+    if [[ -s "$CH_TEST_INPUTS/data/eval.bin" ]];then
+        g++ -std=c++17 -O2 -I"$root/native" -x c++ "$root/post/worker/suite_test.cc" \
+            "$root/native/eval.cu" -x none pkg/tune/lib/suite.o -o suite-test
+        CH_EVAL="$CH_TEST_INPUTS/data/eval.bin" ./suite-test
+        echo "CVE3 holdout reuse, rejection and live recovery passed"
+    fi
     blood_cmd test pkg/lab/ pkg/board/ pkg/packing/ --engine native --timeout 90
     exit
 fi

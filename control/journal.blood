@@ -4,6 +4,7 @@ namespace lab
 // authority over saved scores. Replacement, truncation and recovery all
 // force clients to discard an abandoned prefix.
 struct Journal {
+    sizes:Vec<u64> = [],sizes_loaded:bool=false
     owner:str="",offset:u64=0,stamp:i64=0,epoch:u64=0
     last:Option<TuneState> = .None, previous:Option<TuneState> = .None
     points:Vec<StagePoint> = [],observations:Vec<Validation> = [],checks:Vec<Probe> = []
@@ -27,7 +28,21 @@ fn append_trace(mut t:Journal,owner:str,id:str,chunk:str) fails {Problem} {
             continue
         }
         if r.evaluation is .Some(q) {
-            if q.finished && q.ordinal>0 && q.ordinal==t.checks.len()+1u64 {t.checks.push(q.clone())}
+            if q.finished && q.ordinal>0 && q.ordinal==t.checks.len()+1u64 {
+                t.checks.push(q.clone())
+                // A completed checkpoint replaces the last mixed reading at
+                // the same update. Invalidate cursors already sent that point.
+                if r.rolling is .Some(v) && v.complete && !t.points.is_empty() {
+                    let i=t.points.len()-1u64
+                    if t.points[i].step==q.step && t.points[i].positions==q.slots && t.points[i].seen==r.seen {
+                        check(v.anchor==.Some(q.step) && v.oldest==q.step && v.dev.len()==WATCH_NAMES.len() &&
+                            v.changed==ALL_LIVE && r.step==q.step && r.slots==q.slots,
+                            "Misaligned checkpoint observation")?
+                        t.points[i].rolling=.Some(v.clone())
+                        t.epoch+=1
+                    }
+                }
+            }
             continue
         }
         if r.finished {continue}
@@ -56,6 +71,38 @@ fn trace_page(t:Journal,after:str) -> TracePage {
     if start>n {start=0}
     TracePage {token:"$key$n",fromIndex:start,points:t.points.slice(start,n),
         observations:t.observations.clone(),checks:t.checks.clone(),last:t.last.clone()}
+}
+// Earlier variable-allocation logs stored successes in eighths. They
+// cannot reveal group sizes. Read the verified receipts once per selected
+// trace and require agreement with the canonical prompt and draw totals.
+fn recorded_sizes(root:str,s:TuneState) -> Vec<u64> needs {std.sys.Fs} fails {Problem} {
+    let bins:Vec<u64> = []
+    let total=0u64;let correct=0u64;let mixed=0u64
+    let rows=json_lines("$root/runs/${s.id}/rewards.jsonl")?
+    check(rows.len()==s.seen,"Wrong number of recorded policy groups")?
+    for i in 0..rows.len() {
+        let doc=std.json.Doc.parse(rows[i]) ?? fail .Invalid {msg:"Invalid reward evidence"}
+        let row=doc.root()
+        let k=uint(row,"n")
+        let .Some(h)=row.get("wins") else {fail .Invalid {msg:"Missing reward count"}}
+        let wins=h.as_u64() ?? fail .Invalid {msg:"Invalid reward count"}
+        let attempts=row.get("attempts") ?? fail .Invalid {msg:"Missing policy attempts"}
+        check(field(row,"actor")==s.id && field(row,"parent")==s.parent && num(row,"prompt")==i.to_f64() && wins<=k &&
+            attempts.is_array() && attempts.len()==k,"Misaligned rollout receipt")?
+        count_draws(mut bins,k)?
+        let actual=0u64
+        let items=attempts.elems()
+        while items.next(attempts) is .Some(item) {
+            let .Some(v)=item.get("reward") else {fail .Invalid {msg:"Missing attempt reward"}}
+            let hit=v.as_bool() ?? fail .Invalid {msg:"Invalid reward type"}
+            if hit {actual+=1}
+        }
+        check(wins==actual,"Wrong per-prompt reward count")?
+        total+=k;correct+=wins
+        if wins>0 && wins<k {mixed+=1}
+    }
+    check(total==s.samples && correct==s.correct && mixed==s.groups,"Mismatched policy counts")?
+    bins
 }
 fn trace_packet(root:str,mut board:Board,queue:std.sync.Shared<std.sync.Mutex<Queue>>,after:str)
     -> str needs {std.sys.Fs} fails {Problem} {
@@ -97,7 +144,24 @@ fn trace_packet(root:str,mut board:Board,queue:std.sync.Shared<std.sync.Mutex<Qu
     }
     let frame=std.sync.Shared.with_mutex(queue,{q=>trace_page(q.trace,after)})
     if board.post[j].state.finished {
-        if frame.last is .Some(last) && last.finished {board.post[j].state.signal=last.signal.clone()}
+        if frame.last is .Some(last) && last.finished {
+            let saved=board.post[j].state.clone()
+            check(last.id==saved.id && last.step==saved.step && last.seen==saved.seen &&
+                last.samples==saved.samples && last.recipe==saved.recipe,"Wrong terminal telemetry")?
+            board.post[j].state.signal=last.signal.clone()
+            if board.post[j].mix.variable && last.signal.draws_by_size.is_empty() {
+                let loaded=std.sync.Shared.with_mutex(queue,{q=>q.trace.sizes_loaded})
+                if !loaded {
+                    let bins=recorded_sizes(root,saved) ?? Vec.new<u64>()
+                    std.sync.Shared.with_mutex(queue,{mut q=>
+                        if q.trace.owner==key {q.trace.sizes=bins.clone();q.trace.sizes_loaded=true}
+                    })
+                }
+                board.post[j].state.signal.draws_by_size=std.sync.Shared.with_mutex(queue,{q=>
+                    if q.trace.owner==key {q.trace.sizes.clone()}else{Vec.new<u64>()}
+                })
+            }
+        }
     } else {
         if frame.last is .Some(last) {board.post[j].state=last.clone()}
         board.post[j].checks=move frame.checks
@@ -132,4 +196,33 @@ test "a returning reader gets only new updates, and a recovery clears the abando
     assert start_trace(mut t,"owner",8,4)==0
     assert trace_page(t,reset.token).points.is_empty()
     assert try {append_trace(mut t,"owner",id,"partial")?;false} catch {_=>true}
+}
+
+test "complete observations replace the mixed point only for the matching snapshot and invalidate the client cursor" {
+    let t=Journal {owner:"x"}
+    let id="20300102T000001Z-123456"
+    let s=TuneState {id:id.clone(),parent:"",stage:"sft",recipe:"broad",started:1.0,
+        elapsed:2.0,step:21,seen:250,total:1000,slots:512}
+    let r=Rolling {bpb:0.6,nats:1.5,tick:20,first:1,pinned:18,oldest:1,changed:1,generated:405,
+        dev:Vec.filled(15u64,1.0f64)}
+    s.rolling=.Some(r.clone())
+    append_trace(mut t,"x",id,"${json(s)}\n")?
+    let a=trace_page(t,"")
+    assert a.points.len()==1
+    s.evaluation=.Some(Probe {ordinal:1,step:s.step,examples:250,slots:s.slots,at:2.0,finished:true})
+    let legacy=t.clone()
+    append_trace(mut legacy,"x",id,"${json(s)}\n")?
+    assert trace_page(legacy,a.token).points.is_empty() && legacy.checks.len()==1
+    r.complete=true;r.oldest=s.step;r.pinned=s.step;r.changed=ALL_LIVE;r.math_current=405
+    r.dev[1]=42.0
+    s.rolling=.Some(r.clone())
+    let broken=t.clone()
+    assert try {append_trace(mut broken,"x",id,"${json(s)}\n")?;false} catch {_=>true}
+    r.anchor=.Some(s.step);s.rolling=.Some(r.clone())
+    append_trace(mut t,"x",id,"${json(s)}\n")?
+    let b=trace_page(t,a.token)
+    assert b.fromIndex==0 && b.points.len()==1 && b.checks.len()==1
+    assert b.points[0].rolling is .Some(v) && v.complete && v.dev[1]==42.0
+    append_trace(mut t,"x",id,"${json(s)}\n")?
+    assert trace_page(t,b.token).points.is_empty() && t.checks.len()==1
 }

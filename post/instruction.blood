@@ -2,13 +2,9 @@ namespace lab
 
 // Independent prompts, no history shared across test items. Neither generator
 // supplies training instructions, preference alternatives or RL questions.
-const DEV_FAMILIES:[str;8]=["register","calendar","catalog","routing","membership","stock","editor","invariance"]
-const TEST_FAMILIES:[str;8]=["museum","rotation","logbook","forecast","exceptions","shopping","transcription","revision"]
-const PAIRS:u64=32
 const I_CONTROL:str="20261228T020734Z-3523db"
 const I_BASE:str="20261227T173012Z-95b8eb"
 struct RequestPair {one:str,two:str,a:str,b:str}
-fn chat_turn(s:str) -> str {"User: $s\nAssistant:"}
 fn ask_pair(q:str,a:str,r:str,b:str) -> RequestPair {
     RequestPair {one:chat_turn(q),two:chat_turn(r),a:a.clone(),b:b.clone()}
 }
@@ -139,10 +135,6 @@ fn follows(text:str,goal:str) -> bool {
 }
 
 @derive(std.Json)
-struct InstructionScore {
-    split:str,elapsed:f64=0.0,hits:Vec<u64> = [],pairs:Vec<u64> = [],cut:u64=0,role:u64=0
-}
-@derive(std.Json)
 struct Response {model:str,family:str,prompt:str,tokens:Vec<u16>}
 fn instruction_summary(q:InstructionScore) -> str {
     let parts:Vec<str> = []
@@ -207,14 +199,14 @@ fn read_responses(t:Lexicon,path:str,id:str,split:str) -> InstructionScore needs
             let row=std.json.decode<Response>(evidence[k*PAIRS*2u64+j]) ?? fail .Invalid {msg:"Malformed response"}
             let n=row.tokens.len()
             let prompt=decoded(t,questions[j].prompt.view_of(),true)
-            check(row.model==id && row.family==names[k] && row.prompt==prompt && n>0 && n<=64,"Wrong instruction packet")?
+            check(row.model==id && row.family==names[k] && row.prompt==prompt && n>0 && n<=PAIR_LIMIT,"Wrong instruction packet")?
             let done=row.tokens[n-1u64]<=1
             let text=decoded(t,row.tokens.view_of(),true)
             let ok=done && follows(text,questions[j].key)
             for l in 0..n {
                 if row.tokens[l]<16 && l+1u64<n {ok=false}
             }
-            if !done {check(n==64,"Incomplete response")?;tally.cut+=1}
+            if !done {check(n==PAIR_LIMIT,"Incomplete response")?;tally.cut+=1}
             if std.text.contains(text,"User:") || std.text.contains(text,"Assistant:") {tally.role+=1}
             if ok {h+=1}
             if j%2u64==1 && ok && previous {p+=1}
@@ -305,7 +297,7 @@ fn instruction_check(root:str,t:Lexicon,id:str,split:str) needs {Post,std.sys.Fs
         let names=if split=="confirm" {TEST_FAMILIES}else{DEV_FAMILIES}
         for k in 0..8u64 {
             let queries=private_requests(t,split=="confirm",k)
-            let paths=generate_batch(queries,0,queries.len(),1,0.0f32,64,20261)?
+            let paths=generate_batch(queries,0,queries.len(),1,0.0f32,PAIR_LIMIT,PAIR_SALT)?
             for j in 0..paths.len() {
                 let p:view Draw=paths[j]
                 let entry=Response {model:id.clone(),family:names[k].clone(),

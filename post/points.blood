@@ -1,5 +1,38 @@
 namespace lab
 
+// The same metric identities and reducers are compiled into the native
+// reader and the WebAssembly client. Preserve the legacy wire ordering.
+const SUITE:[str;8]=["gsm8k","math500","arc_challenge","sciq","arc_easy","winogrande","hellaswag","piqa"]
+const EXAM_N:[u64;8]=[1319u64,500,1172,1000,2376,1267,10042,1838]
+const DEV_MATH:[u64;2]=[224u64,181u64]
+const DEV_N:[u64;6]=[299u64,1000,570,1024,1024,1024]
+const WATCH_NAMES:[str;15]=["GSM8K","MATH","ARC-Challenge","SciQ","ARC-Easy","WinoGrande","HellaSwag","PIQA","WikiText-103 loss","WikiText-103 token accuracy","CORE","MMLU BPB","GSM8K BPB","MATH BPB","HumanEval BPB"]
+const DISPLAY_ORDER:[u64;15]=[10u64,0,1,2,3,4,5,6,7,8,9,11,12,13,14]
+fn metric_unit(i:u64) -> str {if i==8 {"nats / token"}else if i==10 {"centered"}else if i>10 {"BPB"}else{"%"}}
+fn metric_digits(i:u64) -> u64 {if i>=10 {5u64}else if i==8 {3u64}else{2u64}}
+const WIKI_SLOTS:u64=131072
+const CORE_TASKS:u64=22
+const CORE_ITEMS:u64=91037
+const HOLDOUT_SOURCES:u64=20
+const HOLDOUT_ROWS:u64=640
+const ALL_LIVE:u64=32767
+
+fn normalized_task(name:str) -> bool {name=="arc_challenge" || name=="hellaswag"}
+fn question_count(i:u64,official:bool) -> u64 {
+    if official {EXAM_N[i]}else if i<DEV_MATH.len() {DEV_MATH[i]}else{DEV_N[i-DEV_MATH.len()]}
+}
+const MATH_LIMIT:u64=512
+const VOTE_DRAWS:u64=8
+const VOTE_TEMPERATURE:f32=0.85f32
+fn math_prompt(q:str) -> str {"Question: $q\nAnswer:"}
+fn chat_turn(s:str) -> str {"User: $s\nAssistant:"}
+const MATH_SALT:u64=1701
+const PAIR_LIMIT:u64=64
+const PAIR_SALT:u64=20261
+const DEV_FAMILIES:[str;8]=["register","calendar","catalog","routing","membership","stock","editor","invariance"]
+const TEST_FAMILIES:[str;8]=["museum","rotation","logbook","forecast","exceptions","shopping","transcription","revision"]
+const PAIRS:u64=32
+
 // The completed base row stores the timed budget in microseconds. Keep
 // research H unchanged and scale only the release's observation times.
 const V1_HOUR:u64=3600000000
@@ -23,6 +56,8 @@ struct StagePoint {
 struct Rolling {
     bpb:f64,nats:f64,tick:u64,first:u64,pinned:u64,oldest:u64,changed:u64,generated:u64
     period:u64=0,spent:f64=0.0,cost:f64=0.0,dev:Vec<f64> = []
+    // Absent on old logs. A rebase replaces every item at this update.
+    complete:bool=false,anchor:Option<u64> = .None, math_current:u64=0
 }
 
 // Shared by the release controller, evidence reader and browser. Time is
@@ -51,4 +86,14 @@ fn crossed_mark(previous:u64,next:u64) -> u64 {
         if previous<token_mark(i) && next>=token_mark(i) {return i+1u64}
     }
     0
+}
+
+@derive(std.Json)
+struct InstructionScore {
+    split:str,elapsed:f64=0.0,hits:Vec<u64> = [],pairs:Vec<u64> = [],cut:u64=0,role:u64=0
+}
+
+@derive(std.Json)
+struct TrainingMix {
+    names:Vec<str> = [],fixed:u64=0,variable:bool=false,objective:str=""
 }

@@ -251,10 +251,23 @@ layer ReadOnlyFixture:Post {
     fn snapshot(horizon:i32,meta:[u64]) -> i32 {-1}
     fn average(last:bool) -> i32 {-1}
     fn backup(meta:[u64]) -> i32 {if meta.len()==5 && meta[0]>0 {0i32}else{-1i32}}
-    fn diagnostics() -> i32 {-1}
     fn refresh(part:i32,mut out:[f64]) -> i32 {10i32+part}
-    fn suite(mut out:[f64]) -> i32 {
+    fn suite(prefix:[u8],losses:[f32],mut out:[f64]) -> i32 {
         for i in 0..6u64 {out[i]=if i==1 {0.125}else{1.0}}
+        if prefix.len()>0 {
+            let batch=validation_batches(prefix) ?? return -1
+            let point=Validation {step:1,slots:1,at:1.0}
+            let j=0u64
+            for i in 0..batch.len() {
+                let size=batch[i].rows.len()
+                batch[i].nats=size.to_f64()*3.0
+                j+=size
+            }
+            if j!=losses.len() {return -1}
+            for x in losses {if x!=3.0f32 {return -1}}
+            reduce_holdout(batch,mut point) ?? return -1
+            out[0]=point.bpb
+        }
         0
     }
     fn hits(ids:[u16],cu:[i32],rows:[i32],labels:[u16],mut loss:[f32]) -> i32 {for i in 0..loss.len() {loss[i]=0.0f32};0}
@@ -282,11 +295,20 @@ test "all development checks complete without a weight update or an official ans
             let s=TuneState {id:rid(1),parent:rid(0),stage:"sft",recipe:"broad",started:now()-1.0,
                 step:200,slots:1200000,targets:810000,seen:499,total:2000}
             let next=1u64
+            let held=validation_prefix(root)?
+            let panels=live_panels(t,"$root/.cache/post",held.view_of())?
             tune_log(path,mut s)?
-            checkpoint_eval(t,"$root/.cache/post",path,mut s,mut next,[])?
+            checkpoint_eval(t,path,mut s,mut next,held.view_of(),mut panels)?
             assert next==1
+            // The mixed slice contains an outdated pass and an in-flight
+            // decode. Neither may survive the complete check at step 200.
+            let warm=score_slice(mut panels,t,10,4)?
+            update_math(mut panels,0,true,10)
+            panels.sample.push(Draw {ids:[0u16,24u16],offset:1})
+            panels.generated=1
+            s.rolling=.Some(score_slice(mut panels,t,200,0)?)
             s.seen=500
-            checkpoint_eval(t,"$root/.cache/post",path,mut s,mut next,[])?
+            checkpoint_eval(t,path,mut s,mut next,held.view_of(),mut panels)?
             let marker=std.json.decode<Restart>(plain_text("$path/recovery.next")?)?
             assert marker.state.step==200 && marker.pending==1 && marker.next==2 && marker.log_bytes>0
             let records=eval_events(path)?
@@ -297,7 +319,29 @@ test "all development checks complete without a weight update or an official ans
             assert p.wiki.nll==3.0 && p.wiki.hits==0 && p.wiki.tokens>100000
             assert s.step==200 && s.seen==500 && s.targets==810000 && s.samples==0
             assert !has("$path/measurements") && !has("$path/scores")
-            assert try {evaluation_pass(t,"$root/.cache/post",path,true,mut s,1)?;false} catch {_=>true}
+            let .Some(full)=s.rolling.clone() else {assert false;return}
+            assert full.complete && full.oldest==200 && full.pinned==200 && full.anchor==.Some(200u64)
+            assert full.changed==ALL_LIVE && full.dev==warm.dev && full.math_current==405 && full.generated==810
+            assert panels.sample.is_empty() && panels.generated==0 && !panels.outcomes[0]
+            for step in panels.stamps {assert step==200}
+            panels.stamps[0]=199
+            assert try {rebase_window(mut panels,mut s,p)?;false} catch {_=>true}
+            // Recover an interrupted check at its saved update with no
+            // optimizer, no extra sweep and no access to official answers.
+            let scratch="$path/restart"
+            make_path(scratch)?
+            let retry=marker.state.clone()
+            retry.rolling=.None
+            let clean=live_panels(t,"$root/.cache/post",held.view_of())?
+            finish_recovery(scratch,t,held.view_of(),mut retry,marker,mut clean,5)?
+            assert retry.step==200 && retry.seen==500 && retry.targets==s.targets
+            assert eval_events(scratch)?.len()==1 && clean.reviewed==405
+            let .Some(refreshed)=retry.rolling else {assert false;return}
+            assert refreshed.period==4 && refreshed.complete && refreshed.dev==full.dev
+            assert refreshed.math_current==405 && refreshed.oldest==200 && refreshed.bpb==full.bpb
+            let sealed=evaluation_plan("bench","frozen",0)?
+            assert try {measure_snapshot(t,path,mut retry,sealed,held.view_of(),mut clean)?;false} catch {_=>true}
+            assert !has("$path/answers.jsonl") && !has("$path/scores")
         }
     }
 }
@@ -441,7 +485,7 @@ test "validation uses only the complete frozen validation prefix and all twenty 
         if std.sys.Env.var("CH_POST_DATA") is .Some(root) {
             let data=validation_prefix(root)?
             let v=Validation {step:37,slots:262144,at:5.0}
-            heldout(data.view_of(),mut v)?
+            let _=heldout(data.view_of(),mut v)?
             assert v.tokens>1000000 && v.bytes>v.tokens && v.nats==3.0
             assert v.per_source.len()==20 && v.bpb>0.0 && v.bpb<3.0
         }
@@ -456,7 +500,7 @@ test "a rotating sweep preserves full denominators and counts a completed sequen
             let w=live_panels(t,"$root/.cache/post",raw.view_of())?
             let first=score_slice(mut w,t,10,1)?
             let exact=Validation {step:10,slots:1,at:10.0}
-            heldout(raw.view_of(),mut exact)?
+            let _=heldout(raw.view_of(),mut exact)?
             assert first.bpb>0.0 && first.nats==3.0 && first.dev.len()==15 && first.dev[10]==0.125 && first.changed==32767
             assert first.dev[8]==3.0 && first.dev[9]==0.0 && first.generated==405
             let next=score_slice(mut w,t,12,1)?
@@ -1176,4 +1220,101 @@ test "emphasis preserves ordinary credit, promotion gates and the full training 
     s.change=7
     assert supervised_weight(standard,s)*3.0f32==supervised_weight(strong,s)
     assert supervised_weight(standard,s)==supervised_weight(ranked,s)
+}
+
+test "one protocol covers ten text milestones, four post-training checks and disjoint frozen splits" {
+    assert evaluation_plan("base",V1_TEXT,10)?.scope is .Checkpoint
+    assert evaluation_plan("base","v1",4)?.scope is .Checkpoint
+    assert evaluation_plan("sft","v41-wide-u1503",0)?.scope is .Holdout
+    assert evaluation_plan("rl","v41-fixed",4)?.scope is .Checkpoint
+    assert evaluation_plan("dev","greedy",0)?.scope is .Development
+    assert evaluation_plan("bench","frozen",0)?.scope is .Release
+    assert try {let _=evaluation_plan("base",V1_TEXT,11)?;false} catch {_=>true}
+    assert try {let _=evaluation_plan("sft","broad",5)?;false} catch {_=>true}
+    assert try {let _=evaluation_plan("rl","broad",2)?;false} catch {_=>true}
+    assert try {let _=evaluation_plan("bench","frozen",1)?;false} catch {_=>true}
+    assert try {let _=evaluation_plan("dev","frozen",0)?;false} catch {_=>true}
+    assert try {let _=evaluation_plan("bench","greedy",0)?;false} catch {_=>true}
+    assert try {let _=evaluation_plan("unknown","frozen",0)?;false} catch {_=>true}
+    let tasks=task_plan()
+    assert tasks.len()==17
+    let questions=0u64
+    for i in 0..tasks.len() {
+        let entry:view TaskPlan=tasks[i]
+        for j in 0..i {assert tasks[j].task!=entry.task}
+        if i<15 {assert entry.name==WATCH_NAMES[i] && entry.unit==metric_unit(i)}
+        if i>=8 {assert entry.official==0;continue}
+        assert entry.task==SUITE[i] && entry.official==EXAM_N[i]
+        if i<2 {
+            assert entry.limit==512 && entry.seed==1701 && entry.attempts==1 && entry.extra_draws==8
+        }else {
+            assert (entry.score=="character-normalized")==(i==2 || i==6)
+        }
+        questions+=entry.dev
+    }
+    assert questions==5346 && tasks[10].dev==91037 && tasks[15].dev==640 && tasks[16].dev==512
+}
+
+test "rollout budgets and displayed sources come from the model recipe" {
+    let s=TuneState {id:rid(2),parent:rid(1),stage:"rl",recipe:"v41-fixed",started:1.0}
+    let m=training_mix(s)
+    assert !m.variable && m.fixed==4 && m.names[2]=="Instruction practice"
+    s.recipe="v41-adaptive"
+    assert training_mix(s).variable && training_mix(s).fixed==0
+    s.recipe="long8"
+    assert training_mix(s).fixed==8
+    s.recipe="unknown"
+    assert training_mix(s).names.is_empty()
+    s.stage="sft";s.recipe="v41-combine-u1503"
+    assert training_mix(s).names[3]=="Fresh continuations"
+    s.recipe="broad"
+    assert training_mix(s).names[3]=="Explanations"
+    let bins:Vec<u64> = []
+    for take in [8u64,4u64,2u64,8u64] {count_draws(mut bins,take)?}
+    assert bins==[1u64,1u64,2u64]
+    assert try {count_draws(mut bins,3)?;false} catch {_=>true}
+}
+
+test "variable receipts require a matching policy, parent, order and reward evidence" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("draws")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let root=std.r#test.TempDir.path(td)
+        let s=TuneState {id:rid(2),parent:rid(1),stage:"rl",recipe:"v41-adaptive",started:1.0,
+            samples:2,seen:1,correct:1,groups:1}
+        make_path("$root/runs/${s.id}")?
+        let path="$root/runs/${s.id}/rewards.jsonl"
+        let a="{\"actor\":\"${s.id}\",\"parent\":\"${s.parent}\",\"n\":2,\"attempts\":[{\"reward\":true},{\"reward\":false}],"
+        for tail in ["\"prompt\":0,\"wins\":0","\"wins\":1","\"prompt\":1,\"wins\":1"] {
+            fresh_text(path,"$a$tail}\n")?
+            assert try {let _=recorded_sizes(root,s)?;false} catch {_=>true}
+            std.sys.Fs.remove(path)?
+        }
+        fresh_text(path,"${a}\"prompt\":0,\"wins\":1}\n")?
+        assert recorded_sizes(root,s)?==[1u64,0u64,0u64]
+        s.parent=rid(4)
+        assert try {let _=recorded_sizes(root,s)?;false} catch {_=>true}
+        s.parent=rid(1);s.samples=4
+        assert try {let _=recorded_sizes(root,s)?;false} catch {_=>true}
+    }
+}
+
+test "a private replay preserves the exact decision and bounds even non-winning option drift" {
+    let a=ChoiceAnswer {task:"arc_easy",i:71,nll:[3.0f64,4.0],prediction:0,normalized:0}
+    let b=a.clone()
+    assert option_drift(a,b)?==0.0
+    b.nll[1]+=0.00000095367431640625
+    assert option_drift(a,b)?>0.0
+    b.normalized=1
+    assert try {let _=option_drift(a,b)?;false} catch {_=>true}
+    b.normalized=0;b.i+=1
+    assert try {let _=option_drift(a,b)?;false} catch {_=>true}
+    b.i=a.i;b.nll[1]+=0.001
+    assert try {let _=option_drift(a,b)?;false} catch {_=>true}
+    // Reproduced on a frozen V4.1 SFT option by the original scorer.
+    a.nll[1]=17.37445640563965
+    b.nll[1]=a.nll[1]+1.9073486328125e-6
+    assert option_drift(a,b)?>1e-6
+    b.nll[1]+=1.9073486328125e-6
+    assert try {let _=option_drift(a,b)?;false} catch {_=>true}
 }

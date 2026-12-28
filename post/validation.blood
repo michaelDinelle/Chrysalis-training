@@ -75,10 +75,10 @@ fn validation_batches(data:[u8]) -> Vec<ValidationBatch> fails {Problem} {
     check(at==data.len() && parts.len()==80,"Wrong holdout packet count")?
     parts
 }
-fn refresh_validation(mut part:ValidationBatch) needs {Post} fails {Problem} {
+fn refresh_validation(mut part:ValidationBatch,mut loss:[f32]) needs {Post} fails {Problem} {
     let nt=part.rows.len()
-    let loss=Vec.filled(nt,0.0f32)
-    check(Post.score(part.x.view_of(),part.cu.view_of(),part.rows.view_of(),part.y.view_of(),mut loss.slice_mut(0,nt))==0,"Validation forward pass failed")?
+    check(loss.len()==nt,"Validation output extent changed")?
+    check(Post.score(part.x.view_of(),part.cu.view_of(),part.rows.view_of(),part.y.view_of(),mut loss)==0,"Validation forward pass failed")?
     let k=0u64
     part.nats=0.0
     for end in part.ends {
@@ -109,21 +109,32 @@ fn reduce_holdout(parts:Vec<ValidationBatch>,mut v:Validation) fails {Problem} {
     check(v.tokens>0,"No scored positions")?
     v.bpb/=20.0;v.nats/=v.tokens.to_f64()
 }
-fn heldout(data:[u8],mut v:Validation) needs {Post} fails {Problem} {
+fn heldout(data:[u8],mut v:Validation) -> Vec<f32> needs {Post} fails {Problem} {
     let parts=validation_batches(data)?
-    for i in 0..parts.len() {refresh_validation(mut parts[i])?}
+    let total=0u64
+    for p in parts {total+=p.rows.len()}
+    let scores=Vec.filled(total,0.0f32)
+    let at=0u64
+    for i in 0..parts.len() {
+        let end=at+parts[i].rows.len()
+        refresh_validation(mut parts[i],mut scores.slice_mut(at,end))?
+        at=end
+    }
     reduce_holdout(parts,mut v)?
+    check(total==v.tokens,"Incomplete holdout scores")?
+    scores
 }
-fn loss_point(data:[u8],out:str,mut st:TuneState)
-    needs {Post,std.sys.Clock,std.sys.Stdio,std.sys.Fs} fails {Problem,std.sys.IoError} {
+fn loss_point(data:[u8],out:str,mut st:TuneState) -> (Validation,Vec<f32>)
+    needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let t=now()
     let v=Validation {step:st.step,slots:st.slots,at:if st.stage=="base" {st.signal.train_s}else{t-st.started}}
-    heldout(data,mut v)?
+    let scores=heldout(data,mut v)?
     v.duration=now()-t
     st.signal.eval_s+=v.duration
-    st.validation=.Some(move v)
+    st.validation=.Some(v.clone())
     tune_log(out,mut st)?
     st.validation=.None
+    (move v,move scores)
 }
 
 // Re-read an actual saved horizon with the same evaluator and compare it
@@ -201,7 +212,7 @@ fn inspect_snapshot(root:str,id:str,h:u64,measure:bool)
     }
     let v=Validation {step:meta[0],slots:meta[2],at:expected.at}
     let t=now()
-    heldout(input.view_of(),mut v)?
+    let losses=heldout(input.view_of(),mut v)?
     v.duration=now()-t
     let gap=std.f64.abs(v.bpb-expected.bpb)
     log_line("$id update ${v.step} · saved ${v.bpb} BPB · recorded ${expected.bpb} BPB · delta $gap")?
@@ -217,7 +228,7 @@ fn inspect_snapshot(root:str,id:str,h:u64,measure:bool)
     if !book.post[k].checks[point].diagnostics.is_empty() {return}
     if !has("$path/scores") {
         let q=book.post[k].checks[point].clone()
-        let bp=measure_suite(mut q)?
+        let bp=measure_suite(mut q,input.view_of(),losses.view_of())?
         check(std.f64.abs(bp-expected.bpb)<=1e-6,"Full evaluator disagrees with saved checkpoint")?
         let fields:Vec<str> = [compact_number(bp)]
         for n in q.diagnostics {fields.push(compact_number(n))}
@@ -232,4 +243,94 @@ fn inspect_snapshot(root:str,id:str,h:u64,measure:bool)
     attach_observation(path,mut book.post[k].checks[point],scores)?
     install(root,book,"")?
     log_line("Recorded $id · update ${v.step} · ${json(book.post[k].checks[point].diagnostics)}")?
+}
+
+// The CUDA reducer can differ at the last FP32 bit on identical replays.
+// Never relax the prediction, item identity or generated-text checks.
+fn option_drift(a:ChoiceAnswer,b:ChoiceAnswer) -> f64 fails {Problem} {
+    check(a.task==b.task && a.i==b.i && a.prediction==b.prediction && a.normalized==b.normalized &&
+        a.nll.len()==b.nll.len() && a.nll.len()>=2,"Choice prediction or item changed")?
+    let peak=0.0
+    for i in 0..a.nll.len() {
+        let gap=std.f64.abs(a.nll[i]-b.nll[i])
+        // Each option sums positive FP32 losses. One FP32 spacing can
+        // exceed 1e-6 above 16 nats, including on the original evaluator.
+        // Keep the absolute floor and allow one FP32 epsilon at scale.
+        let scale=if a.nll[i]>b.nll[i] {a.nll[i]}else{b.nll[i]}
+        check(a.nll[i]>=0.0 && b.nll[i]>=0.0 && finite(gap) &&
+            (gap<=1e-6 || gap<=scale*1.1920928955078125e-7),"Choice likelihood drift exceeds replay tolerance")?
+        if peak<gap {peak=gap}
+    }
+    peak
+}
+
+// Regrade an already measured private checkpoint in a disposable directory.
+// Reads model state in inference mode and never writes the ledger or a run.
+fn replay_evaluation(root:str,id:str)
+    needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.sys.Process} fails {Problem,std.sys.IoError} {
+    check(run_id(id),"Invalid replay ID")?
+    let dir="$root/runs/$id"
+    let tmp="$root/.cache/replay-${std.sys.Process.pid()}"
+    check((std.sys.Env.var("CH_RESUME") ?? "")==dir && (std.sys.Env.var("CH_AT") ?? "")=="" &&
+          (std.sys.Env.var("CH_OUT") ?? "")=="$root/.cache","Replay requires the original final weights")?
+    let guard=guard_generation(root)?
+    defer {std.sys.Fs.close(move guard) ?? ()}
+    let lease=lock_gpu(root)?
+    defer {std.sys.Fs.close(move lease) ?? ()}
+    let book=ledger(root)?
+    let start=now()
+    let i=tune_index(book,id)
+    check(i!=NONE,"Missing replay owner")?
+    let p:view PostRecord=book.post[i]
+    let mark=checks_for(p.state.recipe)
+    check(fitted(p.state.stage) && p.checks.len()==mark && p.checks[mark-1u64].diagnostics.len()==5,
+        "Require a complete recorded private checkpoint")?
+    let expected=replay_point(p,0)?
+    let _=plain_file("$dir/final/model.safetensors")?
+    std.sys.Fs.create_dir_mode(tmp,448u32)?
+    defer {std.sys.Fs.remove_tree(tmp) ?? ()}
+    let state=p.state.clone()
+    let counters=[0u64;5]
+    check(Post.open(false)==0,"Cannot open read-only model")?
+    defer {let _=Post.close()}
+    check(Post.restore(mut counters)==0 && counters[0]==expected.step && counters[2]==expected.slots,"Replay counters differ")?
+    let t=lexicon(root)?
+    let data=validation_prefix(root)?
+    let w=live_panels(t,"$root/.cache/post",data.view_of())?
+    state.started=now();state.finished=false;state.signal.eval_s=0.0
+    let plan=evaluation_plan(state.stage,state.recipe,mark)?
+    measure_snapshot(t,tmp,mut state,plan,data.view_of(),mut w)?
+    let fresh=eval_events(tmp)?
+    check(fresh.len()==1,"Expected one replay observation")?
+    let q:view Probe=fresh[0]
+    let prev:view Probe=p.checks[mark-1u64]
+    check(q.step==prev.step && q.slots==prev.slots && q.examples==prev.examples && q.ordinal==prev.ordinal &&
+        q.diagnostics.len()==5 && q.wiki.hits==prev.wiki.hits && q.wiki.tokens==prev.wiki.tokens &&
+        std.f64.abs(q.wiki.nll-prev.wiki.nll)<=1e-6,"Replayed checkpoint identity or language scores changed")?
+    for k in 0..5u64 {
+        check(std.f64.abs(q.diagnostics[k]-prev.diagnostics[k])<=1e-6,"Replayed diagnostic changed")?
+    }
+    let original=json_lines("$dir/dev-$mark.jsonl")?
+    let observed=json_lines("$tmp/dev-$mark.jsonl")?
+    check(original.len()==observed.len(),"A replay response is missing")?
+    let changed=0u64;let maximum=0.0
+    for j in 0..original.len() {
+        if original[j]==observed[j] {continue}
+        check(j>=DEV_MATH[0]+DEV_MATH[1],"The generated response changed at example $j")?
+        let a=std.json.decode<ChoiceAnswer>(original[j]) ?? fail .Invalid {msg:"Invalid original choice"}
+        let b=std.json.decode<ChoiceAnswer>(observed[j]) ?? fail .Invalid {msg:"Invalid replay choice"}
+        let drift=option_drift(a,b)?
+        if drift>0.0 {changed+=1}
+        if maximum<drift {maximum=drift}
+    }
+    let old=development_hits(root,dir,prev)?
+    let actual=development_hits(root,tmp,q)?
+    check(old==actual && post_counts(q.scores)==post_counts(prev.scores),"Individual development decisions changed")?
+    let points=json_lines("$tmp/log.jsonl")?
+    let first=std.json.decode<TuneState>(points[0]) ?? fail .Invalid {msg:"Missing replay validation"}
+    let .Some(held)=first.validation else {fail .Invalid {msg:"Missing validation result"}}
+    check(held.tokens==expected.tokens && std.f64.abs(held.bpb-expected.bpb)<=1e-6 &&
+          book.key==ledger(root)?.key,"Replayed validation changed or ledger moved")?
+    log_line("Evidence · ${original.len()} decisions · $changed changed option records · max NLL gap $maximum · setup ${fix(state.started-start,3)} s · holdout ${fix(held.duration,3)} s · diagnostics ${fix(q.diagnostic_s,3)} s · total ${fix(now()-start,3)} s")?
+    log_line("Private replay matched $id · update ${q.step} · ${held.bpb} BPB · 15 development metrics · ${fix(state.signal.eval_s,3)} seconds")?
 }
