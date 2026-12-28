@@ -250,15 +250,18 @@ Run `bash post/run.sh check MODEL_ID dev` once for the control and each complete
 <details>
 <summary><strong>V5 · Measuring transfer</strong></summary>
 
-V5 is a private post-training experiment. The published release and the pretraining comparisons above keep their original identities. The fixed control is V4.1 `20261228T055319Z-946419`. All experimental models trace back to the same screened 20B base.
+**V4.1 retained.** We completed 25 private post-training trials on the same screened 20B base. Preference training made the largest first-attempt gain, concentrated in a few task families. Each candidate missed at least one requirement for preserving existing skills and improving broadly. The independent confirmation set remains unopened. The public comparison above still describes the frozen Chrysalis 1 release.
+
+The fixed private control is V4.1 `20261228T055319Z-946419`. The [experiment table](results.tsv) records four full checkpoint checks and a separate transfer measurement for each completed treatment.
 
 [Transfer tasks](post/capability.blood) cover grounding, constraints, dialogue, reasoning, code and simulated tools. Each split has 384 paired situations across 12 families. The primary score counts requests completed on the first greedy attempt out of 768. A pair succeeds only when both requests pass. Coverage with two extra samples is a separate diagnostic. Code scores require the correct behavior for all 65 inputs in a bounded integer expression language. Tool tasks allow one scoped simulated read and test the answer after the observation. These measures do not establish repository-level coding ability or human preference.
 
-The [curriculum](post/curriculum.blood) combines procedurally generated practice, the existing screened QA and training sources, unused continuation data, and reviewed English replies from the [OpenAssistant/oasst1 training split](https://huggingface.co/datasets/OpenAssistant/oasst1/tree/fdf72ae0827c1cda404aff25b6603abec9e3399b) under [Apache 2.0](https://huggingface.co/datasets/OpenAssistant/oasst1/blob/fdf72ae0827c1cda404aff25b6603abec9e3399b/LICENSE). Run `bash post/prepare-v5.sh` to regenerate and compare the practice packs and `./lab screen-transfer` for an exact token overlap check. The latter cannot exclude paraphrases.
+The [curriculum](post/curriculum.blood) combines procedurally generated practice, the existing screened QA and training sources, unused continuation data, and reviewed English replies from the [OpenAssistant/oasst1 training split](https://huggingface.co/datasets/OpenAssistant/oasst1/tree/fdf72ae0827c1cda404aff25b6603abec9e3399b) under [Apache 2.0](https://huggingface.co/datasets/OpenAssistant/oasst1/blob/fdf72ae0827c1cda404aff25b6603abec9e3399b/LICENSE). Run `bash post/prepare-v5.sh` to regenerate and compare the practice packs and `./lab screen-transfer` for an exact token overlap check. The scan covers the packed inputs and training requests created at runtime. It cannot exclude paraphrases.
 
 | Inspection | Command |
 | --- | --- |
-| Read all measured transfer results and family uncertainty | `./lab v5-report` |
+| Read development results and paired family uncertainty | `./lab v5-report` |
+| Replay all private development responses and compare original versus swapped answer likelihoods | `bash post/run.sh contrast5 RUN_ID` |
 | Inspect verified reward groups and attributed time | `./lab v5-policy RUN_ID` |
 | Check the private development choice | `./lab candidate BASE_ID v5` |
 | Check the independent decision after confirmation | `./lab candidate BASE_ID v5-confirmed` |
@@ -269,9 +272,11 @@ A challenger must improve total first attempts and complete pairs, improve first
 
 [Paired training](post/assignment.blood) compares independent preferences with a joint assignment. Every situation supplies two distinct requests and two different answers. Both treatments score the same four sequences with the same masks. The joint margin measures how strongly the correct assignment is preferred to swapping the answers.
 
+The optional `contrast5` check first requires a byte-for-byte replay of all 2,304 development attempts. On 256 pairs with distinct canonical answers it compares the likelihood of both answers under both requests, including the stop token. This tests whether a model can distinguish the answers when both are supplied for scoring. These comparisons never award task credit or influence model selection.
+
 For a separate qualitative review, `bash post/prepare-review.sh` screens prompt-only [OpenAssistant validation data](https://huggingface.co/datasets/OpenAssistant/oasst1/tree/fdf72ae0827c1cda404aff25b6603abec9e3399b/data). After fitting, `bash post/run.sh blind5 MODEL_ID` captures ungraded generations for each of two frozen models. `./lab blind-pairs CANDIDATE_ID SEED` pairs that candidate with V4.1. Give the reviewer only the anonymous text and keep the answer key separate. These outputs have no role in model ranking.
 
-The [workspace variants](post/worker/workspace.cuh) train a small residual over a frozen model. They require a verified variant library, the original captured foundation and the adapter tensors together. The same forward pass is used for inference and scoring. The native baseline stays available unchanged. Build on the verified V1 checkout with `bash post/workspace.sh tests` and explicitly verify the generated module against its frozen parent using `bash post/workspace.sh verify 20261228T051416Z-f5b4fc`. Timing uses 41 measured next-token calls after six warm-ups on synthetic inputs, reporting initialization separately. This check measures throughput only.
+The [compact variants](post/worker/workspace.cuh) either train a small residual over a frozen model or update selected V1 parameters in place. The latter leave embeddings, routed experts, routers, memory tables and readout fixed. Both require the verified library, the captured foundation and the small checkpoint together. The same forward pass is used for inference and scoring. The native baseline stays available unchanged. Build on the verified V1 checkout with `bash post/workspace.sh tests` and explicitly verify the generated module against its frozen parent using `bash post/workspace.sh verify 20261228T051416Z-f5b4fc`. Timing uses 41 measured next-token calls after six warm-ups on synthetic inputs, reporting initialization separately. This check measures throughput only.
 
 </details>
 

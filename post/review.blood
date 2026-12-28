@@ -10,6 +10,11 @@ fn review_input(root:str) -> Vec<str> needs {std.sys.Fs} fails {Problem} {
     for s in a {prompts.push(std.json.decode<str>(s) ?? fail .Invalid {msg:"Unreadable review prompt"})}
     prompts
 }
+fn lock_review(path:str,selected:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    if !has(path) {fresh_text(path,selected)?}
+    let _=plain_file(path)?
+    check(exact_text(path)?==selected,"Review panel changed")?
+}
 fn screen_review(root:str) needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {Problem,std.sys.IoError} {
     let t=lexicon(root)?
     let dir="$root/.cache/v5/review"
@@ -40,13 +45,12 @@ fn screen_review(root:str) needs {std.sys.Fs,std.sys.Stdio,std.sys.Process} fail
     check(n==REVIEW_N,"Insufficient independent review prompts")?
     scan_holdouts(root,idx)?
     let path="$dir/locked.jsonl"
-    if has(path) {check(plain_text(path)?==selected,"Review panel changed")?}
-    else{fresh_text(path,selected)?}
+    lock_review(path,selected)?
     log_line("Locked $n independent human-authored requests for ungraded review")?
 }
 @derive(std.Json)
 struct ReviewText {text:str,finished:bool}
-fn review_responses(root:str,id:str) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+fn review_responses(root:str,id:str,diagnose:bool) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let dir="$root/runs/$id"
     check(run_id(id) && (std.sys.Env.var("CH_RESUME") ?? "")==dir && (std.sys.Env.var("CH_AT") ?? "")=="","Wrong review model")?
     let guard=guard_generation(root)?
@@ -55,15 +59,25 @@ fn review_responses(root:str,id:str) needs {Post,std.sys.Env,std.sys.Fs,std.sys.
     defer {std.sys.Fs.close(move lease) ?? ()}
     let b=ledger(root)?
     let i=tune_index(b,id)
-    check(i<b.post.len() && (id==V5_CONTROL || v5_fit(b.post[i])) && cap_complete(b.post[i]),"Need a verified V5 comparison model")?
+    check(i<b.post.len() && release_origin(b,id)==tune_index(b,I_BASE),"Missing screened review owner")?
+    if diagnose {
+        // Base and post-training owners have different snapshot schedules.
+        // Read their own receipts. Never admit a base to the promotion ladder.
+        let x:view PostRecord=b.post[i]
+        check(x.state.finished && x.checks.len()==checks_for(x.state.recipe) && !x.caps.is_empty() &&
+            x.caps[0].split=="dev" && x.caps[0].by_family.len()==CAP_DEV.len(),"Missing transfer observations")?
+    }else{
+        check((id==V5_CONTROL || v5_fit(b.post[i])) && cap_complete(b.post[i]),"Need a verified comparison model")?
+    }
     let ref=replay_point(b.post[i],0)?
     let t=lexicon(root)?
-    let q:Vec<ProblemSet> = []
-    for text in review_input(root)? {q.push(ProblemSet {task:"review",key:"",prompt:encode_text(t,chat_turn(text))})}
     let meta=[0u64;5]
     check(Post.open(false)==0,"Cannot load review model")?
     defer {let _=Post.close()}
     check(Post.restore(mut meta)==0 && meta[0]==ref.step && meta[2]==ref.slots,"Mismatched review weights")?
+    if diagnose {diagnose5(root,t,b.post[i])?;return}
+    let q:Vec<ProblemSet> = []
+    for text in review_input(root)? {q.push(ProblemSet {task:"review",key:"",prompt:encode_text(t,chat_turn(text))})}
     let gen=generate_batch(q,0,q.len(),1,0.0f32,256,8784563)?
     let result:Vec<ReviewText> = []
     for x in gen {result.push(ReviewText {text:sequence(t,x),finished:x.done})}
@@ -90,4 +104,81 @@ fn blind_pairs(root:str,id:str,seed:u64) needs {std.sys.Fs,std.sys.Stdio,std.sys
     fresh_text("$folder/$id.key",key)?
     fresh_text("$folder/$id.txt",form)?
     log_line("Prepared ${x.len()} blinded pairs. This export has no human ratings.")?
+}
+
+// Read-only analysis of the already measured development pairs. The two
+// answers are scored under both requests. Whole-response log probabilities
+// include EOS. Neither a choice nor a score enters the recorded generations.
+fn comparable5(a:TaskGoal,b:TaskGoal) -> bool {
+    (a.kind is .Text || a.kind is .Shape) && (b.kind is .Text || b.kind is .Shape) &&
+    a.target!="" && b.target!="" && a.target!=b.target && !follows(a.target,b.target) && !follows(b.target,a.target)
+}
+fn contrast_packet(t:Lexicon,k:u64) -> ChoiceBatch fails {Problem} {
+    let packet=ChoiceBatch {}
+    for i in 0..CAP_N {
+        let a=cap_goal(false,k,i,false);let b=cap_goal(false,k,i,true)
+        if !comparable5(a,b) {continue}
+        for q in [a.prompt.clone(),b.prompt.clone()] {
+            let prefix=encode_text(t,q)
+            for answer in [a.target.clone(),b.target.clone()] {
+                let y=encode_text(t," $answer")
+                check(prefix.len()>1 && y.len()>1 && y.len()<=CAP_LIMIT && prefix.len()+y.len()<=2048,"Bad contrast lengths")?
+                for v in prefix {packet.ids.push(v)}
+                for j in 1..y.len()+1u64 {
+                    packet.rows.push((packet.ids.len()-1u64).to_i32())
+                    let id=if j==y.len() {0u16}else{y[j]}
+                    packet.labels.push(id)
+                    if j<y.len() {packet.ids.push(id)}
+                }
+                packet.lengths.push(y.len())
+                packet.stops.push(packet.rows.len());packet.cu.push(packet.ids.len().to_i32())
+            }
+            packet.options.push(packet.stops.len());packet.answers.push(if q==a.prompt {0u64}else{1u64})
+        }
+    }
+    check(packet.ids.len()<=TUNE_BATCH && (packet.answers.is_empty() || packet.answers.len()==CAP_N*2u64),
+        "Contrast must cover complete, eligible families")?
+    packet
+}
+struct Contrast5 {
+    pairs:u64=0,both:u64=0,assigned:u64=0,ties:u64=0,strict:u64=0,greedy:u64=0,tokens:u64=0,nats:f64=0.0
+}
+fn contrast_count(mut c:Contrast5,x:[f64],y:[f64]) fails {Problem} {
+    check(x.len()==2 && y.len()==2,"Missing answer comparison")?
+    for v in [x[0],x[1],y[0],y[1]] {check(finite(v)&&v>=0.0,"Bad answer score")?}
+    c.pairs+=1
+    if x[0]<x[1] && y[1]<y[0] {c.both+=1}
+    let right=x[0]+y[1];let swapped=x[1]+y[0]
+    if right<swapped {c.assigned+=1}else if right==swapped {c.ties+=1}
+    c.nats+=right
+}
+fn diagnose5(root:str,t:Lexicon,p:PostRecord) needs {Post,std.sys.Fs,std.sys.Stdio,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let id=p.state.id
+    let original="$root/runs/$id/cap5-dev.jsonl"
+    let c=cap_tally(t,original,id,"dev")?
+    check(cap_description(c)==cap_description(p.caps[0]),"The original predictions do not match results.tsv")?
+    // Prove that these weights reproduce the original greedy, sampled
+    // and interactive transcripts. Never replace missing evidence.
+    let tmp="$root/.cache/replay-cap5-${std.sys.Process.pid()}"
+    let f=std.sys.Fs.open(tmp,.CreateNew)?
+    defer {std.sys.Fs.remove(tmp) ?? ()}
+    defer {std.sys.Fs.close(move f) ?? ()}
+    for k in 0..CAP_DEV.len() {cap_draws(t,false,k,id,f)?}
+    std.sys.Fs.sync(f,.Stable)?
+    check(equal_file(tmp,original)?,"Fresh capability replay changed one or more predictions")?
+    let z=Contrast5 {}
+    for k in 0..CAP_DEV.len() {
+        let b=contrast_packet(t,k)?
+        if b.answers.is_empty() {continue}
+        let scores=score_choices(b)?
+        check(scores.len()==CAP_N*2u64,"Missing contrast scores")?
+        for i in 0..CAP_N {
+            let x=i*2u64
+            contrast_count(mut z,scores[x].nll.view_of(),scores[x+1u64].nll.view_of())?
+            z.tokens+=b.lengths[2u64*x]+b.lengths[2u64*x+3u64]
+        }
+        z.strict+=c.by_family[k].hit;z.greedy+=c.by_family[k].pairs
+    }
+    check(z.pairs>0 && z.tokens>0,"No comparisons")?
+    log_line("$id dev · exact replay · ${z.pairs} pairs · generated ${z.strict} singles ${z.greedy} pairs · both correct answers preferred ${z.both} · joint assignment ${z.assigned} ties ${z.ties} · canonical answer nats/token ${fix(z.nats/z.tokens.to_f64(),6)}")?
 }

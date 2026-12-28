@@ -124,9 +124,6 @@ fn confirmed5(b:Book) -> u64 fails {Problem} {
 fn report5(b:Book) needs {std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let c=tune_index(b,V5_CONTROL)
     let best=pick5(b,false)?
-    let denom=dev_total(b.post[c].checks[3])
-    let ref=0.0
-    for v in b.post[c].checks[3].scores {ref+=12.5*primary_correct(v).to_f64()/v.n.to_f64()}
     for p in b.post {
         if !cap_complete(p) {continue}
         for j in 0..p.caps.len() {
@@ -135,9 +132,12 @@ fn report5(b:Book) needs {std.sys.Stdio} fails {Problem,std.sys.IoError} {
             let base:view CapScore=b.post[c].caps[j]
             let (areas,drop)=breadth(q,base)
             let (lo,hi)=cap_interval(base,q)
-            let macro_score=dev_total(p.checks[3]).to_f64()*ref/denom.to_f64()
+            let macro_score=0.0
+            for v in p.checks[3].scores {macro_score+=12.5*primary_correct(v).to_f64()/v.n.to_f64()}
             log_line("${p.state.id} ${p.state.recipe} ${q.split} strict=${cap_hits(q)}/768 pair=${cap_pairs(q)}/384 areas=$areas/6 worst_drop=$drop bpb=${p.validation[3].bpb} retention=${fix(macro_score,4)}% delta95=[${fix(lo,2)},${fix(hi,2)}]pp")?
         }
     }
-    log_line("Private dev leader ${b.post[best].state.id} · confirmation closed to fitting=${!v5_open(b)}")?
+    let state=if best==c {"incumbent retained"}else{"development candidate"}
+    let hold=if v5_open(b) {"confirmation unopened"}else{"confirmation opened, fitting locked"}
+    log_line("Private dev choice ${b.post[best].state.id} · $state · $hold")?
 }

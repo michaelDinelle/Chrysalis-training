@@ -57,7 +57,7 @@ int main(){
     int* pos=nullptr;
     CUDA1(cudaMallocManaged(&pos,rows5*sizeof(int)));
     std::copy_n(offsets,rows5,pos);b.pos=pos;
-    CUDA1(cudaMallocManaged(&b.counters,8*sizeof(unsigned long long)));
+    CUDA1(cudaMallocManaged(&b.counters,10*sizeof(unsigned long long)));
     auto mem=[](int n){float* p=nullptr;CUDA1(cudaMallocManaged(&p,n*sizeof(float)));return p;};
     b.w=mem(MAX);b.g=mem(MAX);b.z=mem(nr);b.grad=mem(nr);b.states=mem(4*nr);b.features=mem(nr);b.dz=mem(nr);b.dc=mem(nr);
     std::mt19937 r(87231);std::normal_distribution<float> randn;
@@ -95,6 +95,18 @@ int main(){
         }
         std::cout<<"max_abs_cap_gradient="<<err<<" relative_change_bf16="<<sqrt(after/before)<<std::endl;
         require(err<1.e-6 && after>0. && sqrt(after/before)<.044,"incorrect norm cap");
+    }
+    {
+        float v=b.w[ROUTER+channels];
+        b.counters[8]=1;b.counters[9]=19;
+        route_feedback<<<1,1>>>(b.w,b.counters);CUDA1(cudaDeviceSynchronize());
+        require(std::abs((b.w[ROUTER+channels]-v)+.018f)<1.e-6,"wrong sign on expert load feedback");
+        b.counters[8]=19;b.counters[9]=1;
+        route_feedback<<<1,1>>>(b.w,b.counters);CUDA1(cudaDeviceSynchronize());
+        require(std::abs(b.w[ROUTER+channels]-v)<1.e-6,"asymmetric expert feedback");
+        b.counters[8]=b.counters[9]=0;
+        route_feedback<<<1,1>>>(b.w,b.counters);CUDA1(cudaDeviceSynchronize());
+        require(std::abs(b.w[ROUTER+channels]-v)<1.e-6,"empty packet changed router");
     }
     for(int k=1;k<=6;k++){
         b.kind=k;

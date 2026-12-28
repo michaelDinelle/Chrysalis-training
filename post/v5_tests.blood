@@ -298,14 +298,15 @@ test "a workspace without its captured frozen weights cannot appear as available
         let d="$root/runs/$id"
         make_path("$d/source/lib")?;make_path("$d/final")?
         fresh_text("$d/source/workspace","5\n")?
+        fresh_text("$d/source/stage","sft $V5_WIDE v5-depth\n")?
         fresh_text("$d/source/lib/libchcuda.so","fixture")?
         fresh_text("$d/final/meta.json",r#"{"workspace":5,"rank":32,"trained":17473}"#)?
         fresh_text("$d/final/model.safetensors","partial")?
         let r=Row {run:id.clone(),recipe:"v5-depth",engine:"native",protocol:RELEASE,checkpoint:"runs/$id/final"}
         assert try {let _=checkpoint_path(root,r)?;false} catch {_=>true}
         fresh_text("$d/source/foundation.safetensors","short")?
-        assert try {workspace_files(root,id,5)?;false} catch {_=>true}
-        assert try {workspace_files(root,id,6)?;false} catch {_=>true}
+        assert try {workspace_files(root,id,"v5-depth")?;false} catch {_=>true}
+        assert try {workspace_files(root,id,"v5-sparse")?;false} catch {_=>true}
     }
 }
 
@@ -370,4 +371,109 @@ test "bounded residual identity is distinct even with equal tensor counts" {
         assert c.workspace==k && raw.workspace<7 && workspace_count(raw.workspace)==workspace_count(c.workspace)
         assert c.seed==raw.seed && c.stop==raw.stop && c.peak==raw.peak
     }
+}
+
+test "balancing modifies only sparse routing, preserving its parameter and update budget" {
+    let x=sft_recipe("v5-balance")?
+    let y=sft_recipe("v5-balance-cap")?
+    let z=sft_recipe("v5-sparse")?
+    assert x.workspace==10 && y.workspace==11 && z.workspace==6
+    assert x.peak==z.peak && x.stop==z.stop && x.seed==z.seed && y.peak==x.peak
+    assert workspace_count(x.workspace)==workspace_count(y.workspace) && workspace_count(z.workspace)==workspace_count(x.workspace)
+}
+
+test "the launcher, checkpoint reader and trainer share one parent and geometry specification" {
+    assert v5_config("v5-pref")?=="0 $I_BASE 0"
+    assert v5_config("v5-transfer")?=="0 $V5_WIDE 0"
+    assert v5_config("v5-depth-repeat")?=="5 $V5_WIDE 0"
+    assert v5_config("v5-memory-cap")?=="8 $V5_WIDE 0"
+    assert v5_config("v5-fusion-memory")?=="8 $V5_CONTROL 1"
+    assert v5_config("v5-fusion-repeat")?=="11 $V5_CONTROL 1"
+    assert v5_config("v5-pair")?=="0 $V5_CONTROL 1"
+    assert try {let _=v5_config("v5-unregistered")?;false} catch {_=>true}
+    assert try {let _=v5_config("v5-fusion-slow")?;false} catch {_=>true}
+}
+
+test "selective V1 post-training holds the full assignment recipe fixed" {
+    let full=sft_recipe("v5-assign")?
+    for (name,kind,count) in [("upper",12u64,1961488u64),("shared",13u64,8255320u64)] {
+        let x=sft_recipe("v5-$name")?
+        assert x.workspace==kind && workspace_count(kind)==count
+        assert x.binding && x.joint && x.pairwise && x.retain
+        assert x.seed==full.seed && x.peak==full.peak && x.stop==full.stop
+        assert v5_config("v5-$name")?=="$kind $V5_CONTROL 1"
+        assert v5_config("v5-$name-repeat")?=="$kind $V5_CONTROL 1"
+        assert try {let _=sft_recipe("v5-$name-slow")?;false} catch {_=>true}
+    }
+}
+
+test "contrast distinguishes preference for one answer from request sensitivity" {
+    let v=Contrast5 {}
+    contrast_count(mut v,[1.0,3.0],[1.0,3.0])?
+    assert v.both==0 && v.ties==1 && v.assigned==0
+    contrast_count(mut v,[1.0,5.0],[1.0,2.0])?
+    assert v.both==0 && v.ties==1 && v.assigned==1
+    contrast_count(mut v,[1.0,5.0],[4.0,2.0])?
+    assert v.both==1 && v.assigned==2 && v.pairs==3
+    assert !comparable5(direct("who","x"),direct("why","x"))
+    assert !comparable5(direct("where","x"),read_goal("q","f(1)","ok","a"))
+    assert try {contrast_count(mut v,[1.0],[-1.0,3.0])?;false} catch {_=>true}
+}
+test "contrast uses only complete development families, scoring every answer through EOS" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) {
+            let t=lexicon(root)?
+            let n=0u64
+            for k in 0..CAP_DEV.len() {
+                let b=contrast_packet(t,k)?
+                if b.answers.is_empty() {continue}
+                assert b.cu.len()==1u64+4u64*CAP_N && b.options.len()==2u64*CAP_N
+                assert b.labels.len()==b.rows.len() && b.stops.len()==4u64*CAP_N
+                for j in 0..b.stops.len() {
+                    let end=b.stops[j]-1u64
+                    assert b.labels[end]==0 && b.rows[end]+1==b.cu[j+1u64]
+                    assert b.answers[j/2u64]==j/2u64%2u64
+                }
+                n+=b.answers.len()/2u64
+            }
+            assert n==256
+        }
+    }
+}
+
+test "the same newline-terminated anonymous review panel stays locked across repeat screens" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("blind-panel")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let root=std.r#test.TempDir.path(td)
+        let path="$root/locked.jsonl"
+        let panel="\"one\"\n\"two\"\n"
+        lock_review(path,panel)?
+        let before=plain_file(path)?
+        lock_review(path,panel)?
+        assert try {lock_review(path,"\"two\"\n\"one\"\n")?;false} catch {_=>true}
+        assert try {lock_review(path,std.text.trim(panel))?;false} catch {_=>true}
+        assert plain_file(path)?.inode==before.inode && exact_text(path)?==panel
+    }
+}
+
+test "equal-sized branches cannot impersonate one another or acquire undeclared repeats" {
+    assert workspace_source("v5-fusion","sft $V5_CONTROL v5-fusion","11")?==11
+    assert workspace_source("v5-balance-cap","sft $V5_WIDE v5-balance-cap","11")?==11
+    assert try {let _=workspace_source("v5-fusion","sft $V5_WIDE v5-fusion","11")?;false} catch {_=>true}
+    assert try {let _=workspace_source("v5-fusion","sft $V5_CONTROL v5-balance-cap","11")?;false} catch {_=>true}
+    for tag in ["v5-linear-repeat-repeat","v5-shared-repeat-repeat","v5-balance-slow","v5-fusion-memory-slow"] {
+        assert try {let _=v5_config(tag)?;false} catch {_=>true}
+    }
+}
+
+test "the objective belongs to the supervised recipe, independently of trainable geometry" {
+    let s=TuneState {id:rid(3),parent:rid(2),stage:"sft",recipe:"v5-acquire",started:1.0}
+    assert training_mix(s).objective=="Domain-weighted SFT"
+    s.recipe="v5-pref";assert training_mix(s).objective=="SFT + preferences"
+    s.recipe="v5-pair";assert training_mix(s).objective=="SFT + preferences"
+    s.recipe="v5-assign";assert training_mix(s).objective=="SFT + joint assignment"
+    s.recipe="v5-fusion";assert training_mix(s).objective=="SFT + joint assignment · 18530 adapter weights"
+    s.recipe="v5-upper";assert training_mix(s).objective=="SFT + joint assignment · 1961488 shared weights"
+    s.recipe="v5-unregistered";assert training_mix(s).objective==""
 }

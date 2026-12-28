@@ -435,30 +435,52 @@ fn inspect5(d:Collection,p:SftRecipe,limit:u64) needs {std.sys.Stdio} fails {Pro
 // named v5-transfer. B-F train only a separately identified residual.
 fn workspace_kind(recipe:str) -> u64 {
     let arm=std.text.strip_suffix(recipe,"-repeat") ?? recipe.clone()
-    let v=std.text.strip_suffix(arm,"-slow") ?? arm.clone()
-    match v {
-        "v5-linear"=>1u64
-        "v5-memory"=>2u64
-        "v5-recur2"=>3u64
-        "v5-recur4"=>4u64
-        "v5-depth"=>5u64
-        "v5-sparse"=>6u64
+    match arm {
+        "v5-linear"|"v5-linear-slow"=>1u64
+        "v5-memory"|"v5-memory-slow"=>2u64
+        "v5-recur2"|"v5-recur2-slow"=>3u64
+        "v5-recur4"|"v5-recur4-slow"=>4u64
+        "v5-depth"|"v5-depth-slow"=>5u64
+        "v5-sparse"|"v5-sparse-slow"=>6u64
         "v5-linear-cap"=>7u64
         "v5-memory-cap"=>8u64
         "v5-sparse-cap"=>9u64
+        "v5-balance"=>10u64
+        "v5-balance-cap"|"v5-fusion"=>11u64
+        "v5-fusion-memory"=>8u64
+        "v5-upper"=>12u64
+        "v5-shared"=>13u64
         _=>0u64
     }
 }
-fn workspace_count(kind:u64) -> u64 {[0u64,16384,16416,17440,17440,17473,18530,16384,16416,18530][kind]}
-fn workspace_files(root:str,id:str,kind:u64) needs {std.sys.Fs} fails {Problem} {
+fn workspace_count(kind:u64) -> u64 {[0u64,16384,16416,17440,17440,17473,18530,16384,16416,18530,18530,18530,1961488,8255320][kind]}
+fn workspace_source(recipe:str,stage:str,marker:str) -> u64 fails {Problem} {
+    let kind=workspace_kind(recipe)
+    check(kind>0 && kind<=13 && marker=="$kind","Wrong compact checkpoint profile")?
+    let parent=v5_parent(recipe)?
+    check(stage=="sft $parent $recipe","Wrong training branch or frozen parent")?
+    kind
+}
+fn workspace_files(root:str,id:str,recipe:str) needs {std.sys.Fs} fails {Problem} {
+    check(run_id(id),"Invalid compact checkpoint ID")?
     let d="$root/runs/$id"
-    check(run_id(id) && kind>0 && kind<=9 && std.text.trim(plain_text("$d/source/workspace")?)=="$kind","Wrong residual identity")?
+    let kind=workspace_source(recipe,plain_text("$d/source/stage")?,plain_text("$d/source/workspace")?)?
     let base=plain_file("$d/source/foundation.safetensors")?
     let _=plain_file("$d/source/lib/libchcuda.so")?
     check(base.len>1000000000,"Missing frozen foundation")?
     let meta=object(plain_text("$d/final/meta.json")?)
     check(uint(meta.root(),"workspace")==kind && uint(meta.root(),"trained")==workspace_count(kind) &&
-        uint(meta.root(),"rank")==32,"Unrecognized residual geometry")?
+        uint(meta.root(),"rank")==if kind>=12 {0u64}else{32u64},"Unrecognized trainable geometry")?
     let n=plain_file("$d/final/model.safetensors")?.len
     check(n>workspace_count(kind)*4u64 && n<workspace_count(kind)*4u64+4096u64,"Unexpected residual extent")?
+}
+
+fn v5_parent(recipe:str) -> str fails {Problem} {
+    let spec=sft_recipe(recipe)?
+    check(spec.v5,"Require a registered V5 supervised recipe")?
+    if spec.binding {V5_CONTROL}else if spec.workspace>0 || std.text.starts_with(recipe,"v5-transfer") {V5_WIDE}else{I_BASE}
+}
+fn v5_config(recipe:str) -> str fails {Problem} {
+    let p=sft_recipe(recipe)?
+    "${p.workspace} ${v5_parent(recipe)?} ${if p.binding {1u64}else{0u64}}"
 }

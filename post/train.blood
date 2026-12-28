@@ -62,11 +62,14 @@ fn sft_recipe(name:str) -> SftRecipe fails {Problem} {
     if std.text.starts_with(name,"v5-") {
         let rerun=std.text.ends_with(name,"-repeat")
         let arm=std.text.strip_suffix(name,"-repeat") ?? name.clone()
-        let profile=workspace_kind(arm)
-        let bind=arm=="v5-assign" || arm=="v5-pair"
+        let profile=workspace_kind(name)
+        let fusion=arm=="v5-fusion" || arm=="v5-fusion-memory" || profile>=12
+        let bind=arm=="v5-assign" || arm=="v5-pair" || fusion
         check(bind || profile>0 || arm=="v5-acquire" || arm=="v5-pref" || arm=="v5-retain" || arm=="v5-transfer","Unknown V5 experiment")?
-        return SftRecipe {v5:true,binding:bind,joint:arm=="v5-assign",workspace:profile,pairwise:arm=="v5-pref" || bind,retain:arm=="v5-retain" || bind,seed:if rerun {932157u64}else{580031u64},
-            balanced:true,copies:main,peak:if bind {0.000006}else if profile>0 {if std.text.ends_with(arm,"-slow") {0.00012}else{0.0012}}else if arm=="v5-transfer" {0.000012}else{0.000034},continuations:true,cover:true,stop:1503}
+        return SftRecipe {v5:true,binding:bind,joint:arm=="v5-assign" || fusion,workspace:profile,pairwise:arm=="v5-pref" || bind,retain:arm=="v5-retain" || bind,seed:if rerun {932157u64}else{580031u64},
+            balanced:true,copies:main,peak:if profile>0 && profile<12 {if std.text.ends_with(arm,"-slow") {0.00012}else{0.0012}}
+                else if bind {0.000006}else if arm=="v5-transfer" {0.000012}else{0.000034},
+            continuations:true,cover:true,stop:1503}
     }
     if std.text.starts_with(name,"v41-") {
         let wide=name=="v41-wide-u1503" || name=="v41-ground-u1503"
@@ -544,7 +547,9 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     if args.len()==1 && args[0]=="reserve" {estimate_reserve(root_dir()?)?;return}
     if args.len()==1 && args[0]=="dry-run" {rehearse_base(root_dir()?)?;return}
     check(Post.terminal(),"An interactive rental terminal is required")?
-    if args.len()==2 && args[0]=="blind5" {review_responses(root_dir()?,args[1])?;return}
+    if args.len()==2 && (args[0]=="blind5" || args[0]=="contrast5") {
+        review_responses(root_dir()?,args[1],args[0]=="contrast5")?;return
+    }
     if args.len()==3 && args[0]=="cap5" {cap_evaluate(root_dir()?,args[1],args[2])?;return}
     if args.len()==2 && args[0]=="replay" {replay_evaluation(root_dir()?,args[1])?;return}
     if args.len()==3 && (args[0]=="validate" || args[0]=="measure") {

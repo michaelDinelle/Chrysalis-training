@@ -381,12 +381,23 @@ test "a live refresh and a full checkpoint are distinct even at the same update"
 }
 
 test "private transfer scores retain the selected owner, exact attempts and both partitions" {
-    let c=Capability {hit:4,pairs:1,meaning:5,any_hit:10,clipped:2,tokens:640}
+    let c=Capability {hit:4,pairs:1,meaning:5,any_hit:10,clipped:2,repeated:3,tokens:640}
     let r=CapScore {split:"dev",elapsed:1.4,by_family:Vec.filled(12u64,c)}
     let doc=std.json.Doc.parse("{\"caps\":[${std.json.encode<CapScore>(r)}]}")?
     let line=capability_details(doc.root())
     assert std.text.contains(line,"48/768") && std.text.contains(line,"12/384") && std.text.contains(line,"120/768")
+    assert std.text.contains(line,"60/768 passed the content check") && std.text.contains(line,"36/384 pairs gave identical replies")
     assert std.text.contains(line,"Development") && !std.text.contains(line,"Confirmation")
     let empty=std.json.Doc.parse(r#"{"caps":[]}"#)?
     assert capability_details(empty.root())==""
+}
+
+test "the visible objective reads the selected recipe even when the loss curve is smoothed" {
+    let d=std.json.Doc.parse(r#"{"mix":{"objective":"SFT + preferences"}}"#)?
+    let s=std.json.Doc.parse(r#"{"stage":"sft"}"#)?
+    let details=stage_stats(d.root(),s.root(),0.0,false)
+    assert std.text.contains(details,"SFT + preferences")
+    assert !std.text.contains(details,"Response loss")
+    let missing=stage_stats(s.root(),s.root(),0.0,false)
+    assert std.text.contains(missing,"Objective</span><b>—")
 }

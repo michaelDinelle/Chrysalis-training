@@ -148,7 +148,10 @@ fn stage_stats(p:std.json.DocNode,s:std.json.DocNode,r:f64,paused:bool) -> str {
                 }
             }
         } else if key=="rl" {v.push(stage_detail("Mixed reward groups",group(num(s,"groups"))))}
-        else {v.push(stage_detail("Objective","Response loss"))}
+        else {
+            let objective=if p.get("mix") is .Some(m) {text(m,"objective")}else{""}
+            v.push(stage_detail("Objective",if objective=="" {"—"}else{objective.clone()}))
+        }
     } else {
         v.push(stage_detail("Split",if key=="bench" {"Official"}else{"Development"}))
         v.push(stage_detail("Decoding",if key=="bench" {"Greedy + 8 samples"}else{"Greedy"}))

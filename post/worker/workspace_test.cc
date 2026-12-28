@@ -64,12 +64,12 @@ struct Engine {
         std::cout<<"batch="<<batch<<" positions="<<length<<" p50_ms="<<times[20]<<" p95_ms="<<times[38]
             <<" next_tokens_per_s="<<batch*1000./times[20]<<"\n";
     }
-    double train(int i){
+    double train(int i,int profile){
         std::vector<int> x(256),cu{0,128,256};
         std::vector<float> weights(256);
         for(int j=0;j<256;j++){x[j]=j%128==0?0:32+(j*13+i)%919;weights[j]=(j%128<90||j%128==127)?0.f:1.f;}
         double out[2]{};
-        check(!step(x.data(),256,cu.data(),2,weights.data(),i,.001f,out),"synthetic gradient");
+        check(!step(x.data(),256,cu.data(),2,weights.data(),i,profile<=11?.001f:.0001f,out),"synthetic gradient");
         check(std::isfinite(out[0])&&std::isfinite(out[1])&&out[1]>0,"nonfinite or absent gradients");
         return out[1];
     }
@@ -103,7 +103,7 @@ int main(int argc,char** argv){
     base.start(2,root,p);
     auto v=base.read();float reference=base.packet(230,871);
     check(!base.close(),"close frozen");
-    for(int k=1;k<=9;++k){
+    for(int k=1;k<=13;++k){
         auto out=root/std::to_string(k);
         check(fs::create_directories(out/"source"),"temp root must be new");
         fs::create_hard_link(p/"final/model.safetensors",out/"source/foundation.safetensors");
@@ -114,7 +114,7 @@ int main(int argc,char** argv){
         std::cout<<"mode="<<k<<" zero_gap="<<gap<<std::flush;
         check(gap<=2e-6&&std::abs(adapter.packet(230,871)-reference)<2.e-6,"initial distribution differs");
         int before=adapter.pinned(true);
-        double mag=adapter.train(1);
+        double mag=adapter.train(1,k);
         check(adapter.pinned(false)==before,"pinned state changed");
         auto h=adapter.read();const double learned=diff(h,v);
         check(learned>1.e-5,"unchanged logits");
@@ -123,12 +123,12 @@ int main(int argc,char** argv){
         uint64_t meta[]={1,10,256,74,0};
         std::ofstream(out/"recovery.next")<<"synthetic";
         check(!adapter.save(0,meta,5)&&!adapter.save(1,meta,5),"durable save");
-        double updated=adapter.train(2);
+        double updated=adapter.train(2,k);
         auto end=adapter.read();
         check(!adapter.close(),"close");
         adapter.start(6,out,out,1);
         check(diff(adapter.read(),h)<2.e-6,"restore changed probabilities");
-        adapter.train(2);
+        adapter.train(2,k);
         double restart=diff(adapter.read(),end);
         check(restart<2.e-5,"recovered optimizer mismatch");
         check(!adapter.close(),"close");

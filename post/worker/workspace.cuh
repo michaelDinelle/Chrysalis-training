@@ -1,5 +1,5 @@
 #pragma once
-// A frozen-backbone, post-training-only residual. The same forward path
+// Compact post-training branches. The same forward path
 // serves training, validation, diagnostic packets and autoregressive reads.
 #include <sstream>
 #include <iomanip>
@@ -38,7 +38,7 @@ struct Batch {
     const int* pos;
     float *w,*g,*x,*z,*states,*features,*delta,*grad,*dz,*dc;
     unsigned long long* counters;
-    bool fitting;
+    bool fitting,balance;
 };
 __device__ inline float sigmoid5(float x){return 1.f/(1.f+expf(-x));}
 __device__ inline float sum32(float x){
@@ -102,10 +102,23 @@ __global__ void project_forward(Batch b){
     if(b.fitting&&!j){
         if(t<b.real){
             atomicAdd(b.counters+r.times,1ull);
-            if(b.kind==Sparse&&r.times)atomicAdd(b.counters+4+r.expert,static_cast<unsigned long long>(r.times));
+            if(b.kind==Sparse&&r.times){
+                atomicAdd(b.counters+4+r.expert,static_cast<unsigned long long>(r.times));
+                if(b.balance)atomicAdd(b.counters+8+r.expert,static_cast<unsigned long long>(r.times));
+            }
         }else{
             atomicAdd(b.counters+6,1ull);atomicAdd(b.counters+7,1ull+r.times);
         }
+    }
+}
+// Apply feedback once per completed training packet. A busy second
+// expert causes a negative logit shift on the next packet. Never use
+// another document's routing counts inside the forward computation.
+__global__ void route_feedback(float* p,const unsigned long long* counter){
+    float left=float(counter[8]),right=float(counter[9]);
+    if(left+right>0){
+        float x=p[ROUTER+R]+.02f*(left-right)/(left+right);
+        p[ROUTER+R]=fminf(8.f,fmaxf(-8.f,x));
     }
 }
 __global__ void add_output(B* y,const float* delta,int size){
@@ -186,21 +199,67 @@ inline void mm(Network& m,bool at,bool bt,int rows,int cols,int common,const flo
     CUDA1(cublasSgemm(m.blas,at?CUBLAS_OP_T:CUBLAS_OP_N,bt?CUBLAS_OP_T:CUBLAS_OP_N,
         rows,cols,common,&one,a,at?common:rows,b,bt?cols:common,&zero,c,rows));
 }
+// Isolate the placement of learning. The upper and shared variants
+// update existing V1 tensors. They add no inference layers and leave
+// embeddings, lookup tables, routed experts, routers and readouts frozen.
+inline bool selected(const Param& p,int profile){
+    const auto& n=p.name;
+    if(p.rule==Fixed||n.rfind("blocks.",0)!=0||n.find(".mome.")!=string::npos)return false;
+    if(profile==12&&n.rfind("blocks.6.",0)!=0&&n.rfind("blocks.7.",0)!=0)return false;
+    return n.find(".mlp.router.")==string::npos&&n.find(".mlp.w_")==string::npos&&
+           n.find(".mlp.mult_")==string::npos;
+}
+__global__ void occupied(unsigned long long* totals,int used,int all){
+    totals[0]+=used;totals[6]+=all-used;totals[7]+=all-used;
+}
 struct Workspace {
     Batch b{};
     float *storage=nullptr,*current=nullptr,*snapshot=nullptr,*first=nullptr,*second=nullptr;
     int count=0,profile=0;
     bool observing=false;
     string basis;
+    vector<Param*> trained;
+    bool selective()const{return profile>=12;}
+    // Model and moments use the same stable order as Params::schema.
+    // Pack only at a durable boundary. The optimizer runs in place.
+    void transfer(Network& m,bool saving,bool moments_only){
+        if(!selective())return;
+        int offset=0;
+        for(auto* a:trained){
+            auto copy=[&](float* pack,float* live){
+                require(live&&offset+a->n<=count,"missing trained tensor");
+                CUDA1(cudaMemcpyAsync(saving?pack+offset:live,saving?live:pack+offset,4*a->n,cudaMemcpyDeviceToDevice,m.s));
+            };
+            if(moments_only){copy(first,a->m);copy(second,a->v);}
+            else copy(current,a->w);
+            offset+=a->n;
+        }
+        require(offset==count,"partial checkpoint geometry");
+        if(!saving&&!moments_only)m.p.sync(m.s);
+    }
     ~Workspace(){if(storage)cudaFree(storage);}
     void init(Network& m,int kind,const string& root){
         require(!storage,"workspace already open");
         basis=root+"/source/foundation.safetensors";
-        profile=kind;
+        profile=kind;b.balance=kind==10 || kind==11;
+        if(selective()){
+            for(auto* a:m.p.ordered)if(selected(*a,profile)){
+                require(a->w&&!a->narrow&&a->rule!=::first::Memory&&a->groups==1,"invalid block tensor");
+                if(a->row)require(selected(*a->row,profile)&&selected(*a->col,profile),"missing paired scale");
+                trained.push_back(a);count+=a->n;
+            }
+            require((kind==12&&count==1961488)||(kind==13&&count==8255320),"unexpected V1 schema");
+            size_t floats=3*count+16;
+            CUDA1(cudaMalloc(&storage,floats*sizeof(float)));
+            clear(storage,floats,m.s);
+            current=storage;first=current+count;second=first+count;
+            b.counters=reinterpret_cast<unsigned long long*>(second+count);
+            return;
+        }
         if(kind>6)kind=profile==7?Linear:profile==8?Memory:Sparse;
         count=parameters(kind);b.kind=kind;
         size_t n=Width;
-        size_t floats=5*MAX+2*n*D+9*n*R+16;
+        size_t floats=5*MAX+2*n*D+9*n*R+20;
         CUDA1(cudaMalloc(&storage,floats*sizeof(float)));
         clear(storage,floats,m.s);
         auto* p=storage;
@@ -209,7 +268,7 @@ struct Workspace {
         b.x=take(n*D);b.delta=take(n*D);
         b.z=take(n*R);b.states=take(4*n*R);b.features=take(n*R);
         b.grad=take(n*R);b.dz=take(n*R);b.dc=take(n*R);
-        b.counters=reinterpret_cast<unsigned long long*>(take(16));
+        b.counters=reinterpret_cast<unsigned long long*>(take(20));
         require(size_t(p-storage)<=floats,"workspace storage overflow");
         vector<float> init(count,0.f);
         std::mt19937 rng(821703);std::normal_distribution<float> normal;
@@ -223,25 +282,38 @@ struct Workspace {
         upload(current,init.data(),count,m.s);CUDA1(cudaStreamSynchronize(m.s));
     }
     void observe(int k,Stream s){
+        if(selective()){observing=k!=0;return;}
         if(k==2)CUDA1(cudaMemcpyAsync(snapshot,current,count*sizeof(float),cudaMemcpyDeviceToDevice,s));
         observing=k!=0;b.w=k>=2?snapshot:current;
     }
     void forward(Network& m){
         require(storage&&m.n>0&&m.n<=Width,"no active workspace");
         int n=m.n;b.n=n;b.pos=m.pos;b.fitting=m.train&&!observing;
+        if(selective())return;
         convert<<<divup(n*D),256,0,m.s>>>(m.hidden,b.x,n*D);
         mm(m,false,false,R,n,D,b.w+DOWN,b.x,b.z);
+        if(b.fitting&&b.balance)clear(b.counters+8,2,m.s);
         project_forward<<<n,R,0,m.s>>>(b);
         mm(m,false,false,D,n,R,b.w+UP,b.features,b.delta);
-        if(profile>6)bounded_forward<<<n,D,0,m.s>>>(m.hidden,b.x,b.delta);
+        if(profile>6&&profile!=10)bounded_forward<<<n,D,0,m.s>>>(m.hidden,b.x,b.delta);
         else add_output<<<divup(n*D),256,0,m.s>>>(m.hidden,b.delta,n*D);
         CUDA1(cudaPeekAtLastError());
     }
     void backward(Network& m,const B* grad,int tick,float lr,float* stats){
         int n=m.n;
-        require(b.fitting&&b.w==current&&b.n==n,"attempted workspace update on observation weights");
+        require(b.fitting&&b.n==n&&(selective()||b.w==current),"attempted workspace update on observation weights");
+        if(selective()){
+            m.backward(grad);m.tmp.at=0;
+            // Only the selected gradients participate in clipping and Adam.
+            trained.swap(m.p.ordered);
+            try{optimize(m,Rates{tick,1,0,lr,.5f,true},stats);}
+            catch(...){trained.swap(m.p.ordered);throw;}
+            trained.swap(m.p.ordered);
+            occupied<<<1,1,0,m.s>>>(b.counters,b.real,n);
+            CUDA1(cudaPeekAtLastError());return;
+        }
         clear(b.g,count,m.s);
-        if(profile>6)bounded_gradient<<<n,D,0,m.s>>>(grad,b.x,b.delta);
+        if(profile>6&&profile!=10)bounded_gradient<<<n,D,0,m.s>>>(grad,b.x,b.delta);
         else convert<<<divup(n*D),256,0,m.s>>>(grad,b.delta,n*D);
         mm(m,false,true,D,R,n,b.delta,b.features,b.g+UP);
         mm(m,true,false,R,n,D,b.w+UP,b.delta,b.grad);
@@ -251,6 +323,7 @@ struct Workspace {
         magnitude<<<1,256,0,m.s>>>(b.g,count,stats);
         update5<<<divup(count),256,0,m.s>>>(current,first,second,b.g,count,lr,1.f/(1.f-powf(.9f,tick)),
             1.f/(1.f-powf(.98f,tick)),stats);
+        if(b.balance)route_feedback<<<1,1,0,m.s>>>(current,b.counters);
         CUDA1(cudaPeekAtLastError());
     }
     string header()const{
@@ -259,6 +332,7 @@ struct Workspace {
         auto text=f.str();text.resize(pad(text.size(),8),' ');return text;
     }
     void save(Network& m,const fs::path& dir,Counters meta){
+        transfer(m,true,false);
         auto data=download(current,count,m.s);
         for(float x:data)require(std::isfinite(x),"nonfinite adapter");
         auto counters=download(b.counters,8,m.s);
@@ -270,7 +344,7 @@ struct Workspace {
         d.exceptions(std::ios::failbit|std::ios::badbit);
         d<<"{\"step\":"<<meta[0]<<",\"tokens_seen\":"<<meta[2]<<",\"config\":{\"d\":256,\"layers\":8,\"d_ff\":640},"
             <<"\"train_ns\":"<<meta[1]<<",\"targets\":"<<meta[3]<<",\"bag_updates\":"<<meta[4]
-            <<",\"workspace\":"<<profile<<",\"rank\":32,\"trained\":"<<count<<",\"passes\":[";
+            <<",\"workspace\":"<<profile<<",\"rank\":"<<(selective()?0:R)<<",\"trained\":"<<count<<",\"passes\":[";
         for(int i=0;i<4;i++)d<<(i?",":"")<<counters[i];
         d<<"],\"expert_passes\":["<<counters[4]<<","<<counters[5]<<"],\"padding\":"<<counters[6]<<",\"padding_passes\":"<<counters[7]<<"}\n";d.close();
     }
@@ -283,12 +357,13 @@ struct Workspace {
         require(n==text.size()&&!memcmp(bytes.data()+8,text.data(),n),"adapter type or geometry mismatch");
         vector<float> w(count);memcpy(w.data(),bytes.data()+8+n,4*count);
         for(float x:w)require(std::isfinite(x),"invalid workspace tensor");
-        upload(current,w.data(),count,m.s);CUDA1(cudaStreamSynchronize(m.s));
+        upload(current,w.data(),count,m.s);transfer(m,false,false);CUDA1(cudaStreamSynchronize(m.s));
     }
     void moments(Network& m,const fs::path& dir,bool saving){
         const int bytes=2*count*4+8*8;
         vector<char> raw(bytes);
         if(saving){
+            transfer(m,true,true);
             CUDA1(cudaMemcpyAsync(raw.data(),first,count*4,cudaMemcpyDeviceToHost,m.s));
             CUDA1(cudaMemcpyAsync(raw.data()+count*4,second,count*4,cudaMemcpyDeviceToHost,m.s));
             CUDA1(cudaMemcpyAsync(raw.data()+2*count*4,b.counters,64,cudaMemcpyDeviceToHost,m.s));
@@ -301,6 +376,7 @@ struct Workspace {
             CUDA1(cudaMemcpyAsync(first,raw.data(),count*4,cudaMemcpyHostToDevice,m.s));
             CUDA1(cudaMemcpyAsync(second,raw.data()+count*4,count*4,cudaMemcpyHostToDevice,m.s));
             CUDA1(cudaMemcpyAsync(b.counters,raw.data()+2*count*4,64,cudaMemcpyHostToDevice,m.s));
+            transfer(m,false,true);
             CUDA1(cudaStreamSynchronize(m.s));
         }
     }
@@ -308,8 +384,11 @@ struct Workspace {
 inline std::unique_ptr<Workspace> adapter;
 inline void initialize(Network& m,const string& root){
     auto cfg=read<char>(root+"/source/workspace");
-    require(cfg.size()==2 && cfg[0]>='1' && cfg[0]<='9' && cfg[1]=='\n',"missing or invalid adapter identity");
-    adapter=std::make_unique<Workspace>();adapter->init(m,cfg[0]-'0',root);
+    int kind=0;
+    if(cfg.size()==2&&cfg[0]>='1'&&cfg[0]<='9'&&cfg[1]=='\n')kind=cfg[0]-'0';
+    if(cfg.size()==3&&cfg[0]=='1'&&(cfg[1]>='0'&&cfg[1]<='3')&&cfg[2]=='\n')kind=10+cfg[1]-'0';
+    require(kind>0,"missing or invalid adapter identity");
+    adapter=std::make_unique<Workspace>();adapter->init(m,kind,root);
 }
 inline Counters restore(Network& m,const string& path,bool from_base){
     if(from_base)require(fs::equivalent(path+"/model.safetensors",adapter->basis),"wrong frozen parent");

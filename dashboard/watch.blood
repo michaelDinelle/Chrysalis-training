@@ -437,17 +437,19 @@ fn capability_details(p:std.json.DocNode) -> str {
         let score=percentage(cap_hits(q).to_f64(),768.0)
         head.push("<span>$label · $score · ${cap_pairs(q)}/384 pairs</span>")
         let clipped=0u64;let calls=0u64;let bad=0u64;let covered=0u64;let total=0u64
+        let content=0u64;let same=0u64
         body.push("<div><h3>$label</h3><div class='scroll'><table><thead><tr><th>Family</th><th>First</th><th>Pairs</th><th>Any</th></tr></thead><tbody>")
         for j in 0..q.by_family.len() {
             let c:view Capability=q.by_family[j]
             if j%2u64==0 {body.push("<tr><td colspan='4'><strong>${CAP_DOMAINS[j/2u64]}</strong></td></tr>")}
             body.push("<tr><td>${cap_family(held,j)}</td><td>${c.hit}/64</td><td>${c.pairs}/32</td><td>${c.any_hit}/64</td></tr>")
             covered+=c.any_hit;clipped+=c.clipped;calls+=c.calls;bad+=c.invalid;total+=c.tokens
+            content+=c.meaning;same+=c.repeated
         }
         body.push("<tr><td>Overall</td><td>${cap_hits(q)}/768</td><td>${cap_pairs(q)}/384</td><td>$covered/768</td></tr></tbody></table></div>")
-        body.push("<p class='foot'>$calls authorized reads · $bad invalid calls · $clipped clipped first attempts<br>${group(total.to_f64())} generated tokens · ${fixed(q.elapsed,2)} s</p></div>")
+        body.push("<p class='foot'>$content/768 passed the content check · $same/384 pairs gave identical replies<br>$calls authorized reads · $bad invalid call attempts · $clipped reached the token limit<br>${group(total.to_f64())} generated tokens · ${fixed(q.elapsed,2)} s</p></div>")
     }
-    "<details class='panel portalplan checktable instructions'><summary>V5 transfer · ${std.text.join(head," ")}</summary><p>Private final checkpoint · First counts strict greedy successes. Pairs require both requests. Any includes two extra samples. Code covers bounded expressions and tools use simulated records.</p><div class='grid watchlog'>$body</div></details>"
+    "<details class='panel portalplan checktable instructions'><summary>V5 transfer · ${std.text.join(head," ")}</summary><p>Private final checkpoint · First counts strict greedy successes. Pairs require both requests. Any includes two extra samples. The content check allows partial matches on format and writing tasks. Code covers bounded expressions and tools use simulated records.</p><div class='grid watchlog'>$body</div></details>"
 }
 fn instruction_details(p:std.json.DocNode) -> str {
     let .Some(records)=p.get("follow") else {return ""}
@@ -530,7 +532,7 @@ fn stage_metrics(mut page:Page,state:std.json.DocNode,p:std.json.DocNode,s:std.j
     let past=doc.root()
     let time=if opt.stage_axis=="slots" {"positions"}else if opt.stage_axis=="step" {"updates"}else{"minutes"}
     let title=if rl {"Training loss · policy"}else{"Training loss"}
-    let unit=if base {"nats / position"}else{"nats / target"}
+    let unit=if base {"nats / position"}else{"weighted nats"}
     let note=if p.get("mix") is .Some(m) {text(m,"objective")}else{""}
     let sub=if note!="" {note}else if base && is_v1(field(s,"recipe")) {"Logged objective · see the measured phase below"}else if base {"Next token · full vocabulary · raw observations"}else{"Raw observations"}
     page.body.push("<div class='section watchtitle'><h2>${if flag(p,"paused") {"Paused experiment"}else{stage_name(key)}}</h2><span>${text(s,"recipe")} · ${short_id(field(s,"id"))}</span>${stage_controls(past,state,opt)}</div>")

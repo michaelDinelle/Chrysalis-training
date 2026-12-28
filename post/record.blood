@@ -274,8 +274,12 @@ fn training_mix(s:TuneState) -> TrainingMix {
     if s.stage!="sft" {return TrainingMix {}}
     let spec=sft_recipe(s.recipe) ?? return TrainingMix {}
     if spec.v5 {
-        return TrainingMix {names:["Reasoning","Skills, code & tools","Language & QA","Fresh continuations"],
-            objective:if spec.workspace>0 {"Frozen backbone · ${workspace_count(spec.workspace)} learned residual parameters"}else if spec.pairwise {"Complete response preferences and supervised targets"}else{"Domain-balanced response tokens"}}
+        let label=if spec.joint {"SFT + joint assignment"}else if spec.pairwise {"SFT + preferences"}else{"Domain-weighted SFT"}
+        if spec.workspace>0 {
+            let weights=workspace_count(spec.workspace)
+            label.push(if spec.workspace>=12 {" · $weights shared weights"}else{" · $weights adapter weights"})
+        }
+        return TrainingMix {names:["Reasoning","Skills, code & tools","Language & QA","Fresh continuations"],objective:move label}
     }
     let last=if spec.continuations {"Fresh continuations"}else if spec.rank {"Answer groups"}else{"Explanations"}
     let messages=if spec.calibrate {"Chat, QA, pairs & choices"}else if spec.paired {"Chat, QA & pairs"}
@@ -476,8 +480,7 @@ fn post_parent(root:str,st:TuneState) needs {std.sys.Fs,std.sys.Env} fails {Prob
             }
         }
         if st.stage=="sft" && std.text.starts_with(st.recipe,"v5-") {
-            let wide=std.text.starts_with(st.recipe,"v5-transfer") || workspace_kind(st.recipe)>0
-            check(st.parent==(if sft_recipe(st.recipe)?.binding {V5_CONTROL}else if wide {V5_WIDE}else{I_BASE}),"V5 treatment requires its declared parent")?
+            check(st.parent==v5_parent(st.recipe)?,"V5 treatment requires its declared parent")?
         }else if st.stage=="sft" && sft_recipe(st.recipe)?.continuations {
             check(b.post[k].state.stage=="base" && is_v1(b.post[k].state.recipe),"Use the verified V1 base for mixed SFT")?
         }
@@ -512,7 +515,7 @@ fn check_post_files(root:str,p:PostRecord) needs {std.sys.Fs} fails {Problem,std
     let dir="$root/runs/$id"
     let _=plain_file("$dir/source/tune")?
     let _=plain_file("$dir/source/lib/libchcuda.so")?
-    if workspace_kind(st.recipe)>0 {workspace_files(root,st.id,workspace_kind(st.recipe))?}
+    if workspace_kind(st.recipe)>0 {workspace_files(root,st.id,st.recipe)?}
     if fitted(st.stage) {
         let _=checkpoint_path(root,Row {run:id.clone(),engine:"native",protocol:RELEASE,checkpoint:"runs/$id/final"})?
         if st.stage=="rl" {let _=training_outcomes(root,st)?}

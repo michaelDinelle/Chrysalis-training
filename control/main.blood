@@ -82,6 +82,7 @@ fn dispatch(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.s
     if (a=="seal-stock" || a=="verify-stock") && n==1 {verify_stock(home,a=="seal-stock")?;return}
     if a=="peer-questions" && n==1 {peer_questions(home)?;return}
     if (a=="stock" || a=="audit-stock") && n==1 {stock_release(home,a=="audit-stock")?;return}
+    if a=="v5-config" && n==2 {log_line(v5_config(args[1])?)?;return}
     if a=="workspace-kind" && n==2 {log_line("${workspace_kind(args[1])}")?;return}
     if a=="v5-policy" && n==2 {report_policy(home,args[1])?;return}
     if a=="v5-report" && n==1 {report5(ledger(home)?)?;return}
