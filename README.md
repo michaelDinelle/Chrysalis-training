@@ -37,25 +37,54 @@ The charts use published comparison scores. The table also includes our run of S
 
 | Task | Metric | Chrysalis 1 | SI 1 rerun | Gap | SI 1 published |
 | --- | --- | ---: | ---: | ---: | ---: |
-| GSM8K | Greedy | 8.79% | 18.65% | -9.86 pp | 18.95% |
-| MATH-500 | Greedy | 3.00% | 4.00% | -1.00 pp | 4.00% |
-| ARC-Challenge | Length-normalized | 24.66% | 27.47% | -2.82 pp | 27.30% |
-| SciQ | Raw | 89.30% | 79.60% | +9.70 pp | 79.40% |
-| ARC-Easy | Raw | 52.69% | 47.39% | +5.30 pp | 47.52% |
-| WinoGrande | Raw | 50.83% | 50.36% | +0.47 pp | 50.91% |
-| HellaSwag | Length-normalized | 31.07% | 31.81% | -0.74 pp | 31.79% |
-| PIQA | Raw | 61.48% | 59.09% | +2.39 pp | 58.71% |
+| GSM8K | Greedy | 20.32% | 18.65% | +1.67 pp | 18.95% |
+| MATH-500 | Greedy | 7.40% | 4.00% | +3.40 pp | 4.00% |
+| ARC-Challenge | Length-normalized | 27.30% | 27.47% | -0.17 pp | 27.30% |
+| SciQ | Raw | 89.40% | 79.60% | +9.80 pp | 79.40% |
+| ARC-Easy | Raw | 53.66% | 47.39% | +6.27 pp | 47.52% |
+| WinoGrande | Raw | 51.07% | 50.36% | +0.71 pp | 50.91% |
+| HellaSwag | Length-normalized | 33.39% | 31.81% | +1.58 pp | 31.79% |
+| PIQA | Raw | 63.28% | 59.09% | +4.19 pp | 58.71% |
 
 | Multiple attempts | Chrysalis 1 | SI 1 rerun | SI 1 published |
 | --- | ---: | ---: | ---: |
-| GSM8K majority @ 8 | 7.81% | 22.67% | 23.58% |
-| MATH-500 majority @ 4 | 4.40% | 4.20% | 6.80% |
-| MATH-500 majority @ 8 | 5.60% | 5.00% | 7.20% |
-| MATH-500 pass @ 8 | 16.20% | 17.80% | 19.00% |
+| GSM8K majority @ 8 | 22.21% | 22.67% | 23.58% |
+| MATH-500 majority @ 4 | 6.40% | 4.20% | 6.80% |
+| MATH-500 majority @ 8 | 5.80% | 5.00% | 7.20% |
+| MATH-500 pass @ 8 | 22.80% | 17.80% | 19.00% |
 
-[Exact counts](results.tsv) · Evaluation `20261227T115856Z-e5acfd` · Frozen checkpoint `20261227T115306Z-8ec9a3`
+[Exact counts](results.tsv) · Evaluation `20261228T012103Z-65a6fa` · Frozen checkpoint `20261228T010938Z-410b48`
 
-The frozen model follows `base v1` → `sft balanced` → `rl loo8`.
+The frozen model follows `base v1-text` → `sft mixed` → `rl long8` → `rl focused8`.
+
+Pretraining used **20B eligible targets** across 20478689280 raw slots and 8982364160 model positions. Grouped targets share positions. The token budget alone does not establish equal training compute.
+
+<details>
+<summary><strong>Earlier frozen comparisons</strong></summary>
+
+Each comparison uses one checkpoint on all eight tasks. The development curves and public tests use separate splits.
+
+**1 h control** · Evaluation `20261227T115856Z-e5acfd` · Checkpoint `20261227T115306Z-8ec9a3`
+
+| Task | Chrysalis 1 | SI 1 rerun | Gap |
+| --- | ---: | ---: | ---: |
+| GSM8K | 8.79% | 18.65% | -9.86 pp |
+| MATH-500 | 3.00% | 4.00% | -1.00 pp |
+| ARC-Challenge | 24.66% | 27.47% | -2.82 pp |
+| SciQ | 89.30% | 79.60% | +9.70 pp |
+| ARC-Easy | 52.69% | 47.39% | +5.30 pp |
+| WinoGrande | 50.83% | 50.36% | +0.47 pp |
+| HellaSwag | 31.07% | 31.81% | -0.74 pp |
+| PIQA | 61.48% | 59.09% | +2.39 pp |
+
+| Additional samples | Chrysalis 1 | SI 1 rerun |
+| --- | ---: | ---: |
+| GSM8K majority @ 8 | 7.81% | 22.67% |
+| MATH-500 majority @ 4 | 4.40% | 4.20% |
+| MATH-500 majority @ 8 | 5.60% | 5.00% |
+| MATH-500 pass @ 8 | 16.20% | 17.80% |
+
+</details>
 
 <!-- /chrysalis:comparison -->
 
