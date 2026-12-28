@@ -143,6 +143,29 @@ fn dispatch(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.s
         review(home,a,args[1],args.slice(2,n))?
         return
     }
+    if a=="release-study" && n==2 {
+        check_terminal()?
+        let id=args[1].clone()
+        check(run_id(id),"Expected a completed study ID")?
+        let lease=trial_file(home)?
+        defer {std.sys.Fs.close(move lease) ?? ()}
+        std.sys.Fs.lock(lease,.ExclusiveNonBlocking)?
+        let lock=write_lock(home)?
+        defer {std.sys.Fs.close(move lock) ?? ()}
+        let b=ledger(home)?
+        check(independent(b,id) && tune_index(b,id)==NONE && live_post(home)=="","Protected run")?
+        let cfg=object(plain_text("$home/runs/$id/settings.json")?)
+        let tr=std.text.split(plain_text("$home/runs/$id/log.jsonl")?,"\n")
+        let log=object(tr[0])
+        let proto=field(log.root(),"protocol")
+        check(proto==OLD || proto==FRESH,"Unknown study cohort")?
+        let c=Cohort {protocol:proto.clone()}
+        let ordinal=decide(b,c).ordered.len()+1u64
+        let g=measurements(home,id,"V$ordinal",field(cfg.root(),"parent"),c)?
+        let bytes=release_study(home,g,c)?
+        log_line("Reclaimed $bytes intermediate bytes")?
+        return
+    }
     if a=="prune" && n==2 {
         check_terminal()?
         let lease=trial_file(home)?

@@ -848,3 +848,51 @@ test "public grading closes one production family while preserving the independe
     b.post[3].state.parent=""
     assert release_origin(b,rid(5))==NONE
 }
+test "a V4 prefix keeps the full mixed optimizer clock and stops on a packet boundary" {
+    let plan=sft_recipe("v4-mixed-u1503")?
+    let original=sft_recipe("mixed")?
+    assert plan.stop==1503 && plan.copies==original.copies && plan.peak==original.peak
+    assert plan.balanced && plan.steps && plan.continuations && !plan.dialogue && !plan.transfer && !plan.rank
+    assert sft_lr(plan.peak,106851,427280)==0.000055
+    assert sft_lr(plan.peak,106851,106851)<sft_lr(plan.peak,106851,427280)
+    for bad in ["v4-mixed-u","v4-mixed-u0","v4-mixed-u-1","v4-mixed-u01503"] {
+        assert try {let _=sft_recipe(bad)?;false} catch {_=>true}
+    }
+    let order:Vec<TuneSample> = []
+    for i in 0..40u64 {order.push(TuneSample {source:0,start:i*2048u64,response:10,n:2048})}
+    assert sft_limit(order,4)?==32 && sft_limit(order,0)?==40
+    assert try {let _=sft_limit(order,6)?;false} catch {_=>true}
+}
+test "historical mixed replay validates every original batch, mask and learning rate" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) && std.sys.Env.var("CH_V4_REPLAY") is .Some(old) {
+            let b=ledger(root)?
+            let i=tune_index(b,old)
+            assert i!=NONE
+            let p:view PostRecord=b.post[i]
+            assert p.state.recipe=="mixed" && p.state.step==6020 && p.checks[0].step==1503
+            let d=training_stream(root,p.state.parent,"v4-mixed-u1503",lexicon(root)?)?
+            let limit=sft_limit(d.order,1503)?
+            assert limit==106851 && d.order.len()==427280
+            let seen=0u64;let slots=0u64;let targets=0u64;let tick=0u64
+            let by_source=[0u64;4]
+            for line in json_lines("$root/runs/$old/log.jsonl")? {
+                let x=std.json.decode<TuneState>(line)?
+                if x.step<=tick {continue}
+                let end=pack_end(d.order,seen)?
+                let batch=TuneBatch {}
+                while seen<end {
+                    let item:view TuneSample=d.order[seen]
+                    train_doc(mut batch,d.words.slice(item.start,item.start+item.n),item.response,answer_mass(true,item.n-item.response))?
+                    by_source[item.source]+=1;seen+=1
+                }
+                slots+=batch.x.len();targets+=batch.targets;tick+=1
+                assert x.seen==seen && x.step==tick && x.slots==slots && x.targets==targets && x.total==d.order.len()
+                assert x.lr==sft_lr(0.000055,seen,d.order.len())
+                for j in 0..4u64 {assert x.signal.sources[j]==by_source[j]}
+                if tick==1503 {assert seen==limit && slots==24360582 && targets==16611045;break}
+            }
+            assert tick==1503
+        }
+    }
+}

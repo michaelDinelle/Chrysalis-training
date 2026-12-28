@@ -34,7 +34,20 @@ fn primary_correct(r:Result) -> u64 {
 // Post-training only. Share the task definitions with reporting, but
 // read only the last private check. An exact common denominator makes the
 // tie rule independent of the ordering of floating-point additions.
-fn private_pick(b:Book,base:u64) -> u64 fails {Problem} {
+fn v4_branch(b:Book,index:u64) -> bool {
+    let i=index
+    while i<b.post.len() {
+        let s:view TuneState=b.post[i].state
+        if std.text.starts_with(s.recipe,"v4-") {return true}
+        if s.parent=="" {break}
+        let prev=tune_index(b,s.parent)
+        if prev>=i {break}
+        i=prev
+    }
+    false
+}
+fn private_pick(b:Book,base:u64) -> u64 fails {Problem} {pick_post(b,base,false)?}
+fn pick_post(b:Book,base:u64,v4:bool) -> u64 fails {Problem} {
     check(base<b.post.len() && b.post[base].state.stage=="base" &&
         b.post[base].state.recipe==V1_TEXT,"Expected a production base")?
     let den=1u64
@@ -47,6 +60,7 @@ fn private_pick(b:Book,base:u64) -> u64 fails {Problem} {
         let s:view TuneState=p.state
         if (s.stage!="sft" && s.stage!="rl") || !s.finished || p.checks.len()!=4 ||
             p.validation.len()!=4 || release_origin(b,s.id)!=base {continue}
+        if v4_branch(b,i)!=v4 || (v4 && p.validation[3].bpb>0.645) {continue}
         let q:view Probe=p.checks[3]
         if !q.finished || q.ordinal!=4 || q.step!=s.step || q.examples!=s.total || p.validation[3].step!=s.step {continue}
         validate_scores(q.scores,false)?
@@ -183,6 +197,10 @@ fn valid_post(book:Book,r:PostRecord) fails {Problem} {
             check(s.parent=="" && budget && s.slots%V1_BATCH==0 && s.slots/V1_BATCH>s.step &&
                 (s.slots/V1_BATCH-s.step)%7u64==0 && s.slots<=s.step*8u64*V1_BATCH,
                 "Incomplete V1 release trajectory")?
+        }
+        if s.stage=="sft" && std.text.starts_with(s.recipe,"v4-") {
+            let plan=sft_recipe(s.recipe)?
+            check(plan.stop==s.step,"Wrong recorded SFT branch length")?
         }
         if s.stage=="rl" {check(s.groups>0 && s.samples==s.seen*8u64,"Invalid reinforcement evidence")?}
         return
@@ -404,8 +422,12 @@ fn post_parent(root:str,st:TuneState) needs {std.sys.Fs,std.sys.Env} fails {Prob
     let path=std.sys.Env.var("CH_RESUME") ?? ""
     if k!=NONE {
         check(fitted(b.post[k].state.stage),"Expected trained weights")?
-        if st.recipe=="mixed" || st.recipe=="joint" {
+        if st.stage=="sft" && sft_recipe(st.recipe)?.continuations {
             check(b.post[k].state.stage=="base" && is_v1(b.post[k].state.recipe),"Use the verified V1 base for mixed SFT")?
+        }
+        if std.text.starts_with(st.recipe,"v4-") {
+            check(b.post[k].state.recipe==V1_TEXT && b.post[k].state.targets==TEXT_BUDGET && b.post[k].checks.len()==TEXT_MARKS.len(),
+                "V4 SFT requires the complete frozen 20B base")?
         }
         check(at=="" && path==(if train {"$base/final"}else{base.clone()}),"Wrong post-training path")?
         let _=available(root,Row {run:st.parent.clone(),engine:"native",protocol:RELEASE,checkpoint:"runs/${st.parent}/final"})?

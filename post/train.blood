@@ -53,12 +53,18 @@ fn read_pack(mut d:Collection,path:str,source:u64,repeats:u64) needs {std.sys.Fs
 // The first four counts refer to the original solutions, variants, general
 // QA and long explanations. Supplemental sets retain their original order.
 struct SftRecipe {
-    copies:[u64;4],peak:f64,steps:bool=false,transfer:bool=false,balanced:bool=false,
+    stop:u64=0,copies:[u64;4],peak:f64,steps:bool=false,transfer:bool=false,balanced:bool=false,
     dialogue:bool=false,continuations:bool=false,rank:bool=false
 }
 fn sft_recipe(name:str) -> SftRecipe fails {Problem} {
     let main=[4u64,1u64,1u64,0u64]
     let fine=[1u64,0u64,1u64,0u64]
+    if std.text.starts_with(name,"v4-mixed-u") {
+        let tail=std.text.strip_prefix(name,"v4-mixed-u") ?? ""
+        let stop=natural(tail)?
+        check(stop>0 && tail=="$stop","Expected a positive update limit")?
+        return SftRecipe {copies:main,peak:0.000055,steps:true,balanced:true,continuations:true,stop}
+    }
     match name {
         "broad"=>SftRecipe {copies:[2u64,1u64,1u64,1u64],peak:0.00018}
         "concise"=>SftRecipe {copies:main,peak:0.0001}
@@ -326,35 +332,64 @@ fn score_preferences(mut b:TuneBatch,w:PreferenceBatch) needs {Post} fails {Prob
         "Cannot score private training alternatives")?
     apply_preferences(mut b,w,loss.view_of())?
 }
+fn training_stream(root:str,parent:str,name:str,t:Lexicon) -> Collection needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let dir="$root/.cache/post"
+    let plan=sft_recipe(name)?
+    let d=training_data(dir,name)?
+    if plan.rank || plan.continuations {
+        if plan.rank {training_options(t,dir,mut d)?}
+        else {add_continuations(root,parent,t,mut d)?}
+        shuffle_tuning(mut d.order,d.words.len())
+    }
+    d
+}
+// Stop at a complete packed update. Keep the original schedule denominator.
+fn pack_end(order:Vec<TuneSample>,first:u64) -> u64 fails {Problem} {
+    let i=first
+    let space=TUNE_BATCH
+    while i<order.len() && order[i].n<=space {
+        space-=order[i].n
+        i+=1
+    }
+    check(i>first,"SFT pack exhausted or oversized")?
+    i
+}
+fn sft_limit(order:Vec<TuneSample>,stop:u64) -> u64 fails {Problem} {
+    if stop==0 {return order.len()}
+    check(stop>=4 && stop<=order.len(),"Need four full observation points")?
+    let n=0u64
+    for _ in 0..stop {n=pack_end(order,n)?}
+    n
+}
+fn sft_lr(peak:f64,seen:u64,full:u64) -> f64 {
+    let p=seen.to_f64()/full.to_f64()
+    peak*minf(1.0,0.02+p/0.035)*(1.0-0.9*maxf(0.0,(p-0.35)/0.65))
+}
 fn supervised(root:str,dir:str,out:str,mut st:TuneState,mode:u64) needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let t=lexicon(root)?
     let plan=sft_recipe(st.recipe)?
-    let d=training_data(dir,st.recipe)?
-    if plan.rank || plan.continuations {
-        if plan.rank {training_options(t,dir,mut d)?}
-        else {add_continuations(root,st.parent,t,mut d)?}
-        shuffle_tuning(mut d.order,d.words.len())
-    }
+    let d=training_stream(root,st.parent,st.recipe,t)?
+    let limit=sft_limit(d.order,plan.stop)?
     let validation=validation_prefix(root)?
     let panels=live_panels(t,dir,validation.view_of())?
     let next=st.resume_next
-    check(st.total==0 || st.total==d.order.len(),"SFT data changed")?
-    st.total=d.order.len()
+    check(st.total==0 || st.total==limit,"SFT cursor changed")?
+    st.total=limit
     let peak=plan.peak
     tune_log(out,mut st)?
     while st.seen<st.total {
         let b=TuneBatch {}
         let preferences=PreferenceBatch {}
-        while st.seen<st.total {
+        let end=pack_end(d.order,st.seen)?
+        check(end<=st.total,"Split optimizer update")?
+        while st.seen<end {
             let r:view TuneSample=d.order[st.seen]
-            if b.x.len()+r.n>TUNE_BATCH {break}
             if plan.rank && r.response==0 {pair_batch(mut b,mut preferences,d.alternatives[r.start])?}
             else {train_doc(mut b,d.words.slice(r.start,r.start+r.n),r.response,answer_mass(plan.balanced,r.n-r.response))?}
             st.signal.sources[r.source]+=1
             st.seen+=1
         }
-        let p=st.seen.to_f64()/st.total.to_f64()
-        let lr=peak*minf(1.0,0.02+p/0.035)*(1.0-0.9*maxf(0.0,(p-0.35)/0.65))
+        let lr=sft_lr(peak,st.seen,d.order.len())
         let started=now()
         if !preferences.rows.is_empty() {score_preferences(mut b,preferences)?}
         learn(b,mut st,lr)?
@@ -363,6 +398,7 @@ fn supervised(root:str,dir:str,out:str,mut st:TuneState,mode:u64) needs {Post,st
         tune_log(out,mut st)?
         checkpoint_eval(t,dir,out,mut st,mut next,validation.view_of())?
     }
+    check(plan.stop==0 || st.step==plan.stop,"Wrong SFT update count")?
 }
 
 fn post_parity(t:Lexicon) needs {Post,std.sys.Stdio} fails {std.sys.IoError,Problem} {
