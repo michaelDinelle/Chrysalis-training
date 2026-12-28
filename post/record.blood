@@ -221,6 +221,9 @@ fn valid_post(book:Book,r:PostRecord) fails {Problem} {
           s.correct==r.scores[0].hits+r.scores[1].hits,"Inconsistent reasoning results")?
 }
 fn collect_post(root:str,id:str) needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    record_completion(root,id)?
+}
+fn append_post(root:str,id:str,mut book:Book) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     check(run_id(id),"Invalid post-training run")?
     let dir="$root/runs/$id"
     let .Some(st)=stage_tail(dir) else {fail .Invalid {msg:"Missing post-training evidence"}}
@@ -232,14 +235,10 @@ fn collect_post(root:str,id:str) needs {std.sys.Fs,std.sys.Process} fails {Probl
         p.scores=std.json.decode<Vec<Result>>(plain_text("$dir/measurements")?) ?? fail .Invalid {msg:"Invalid measurements"}
     }
     attach_results(root,dir,mut p)?
-    let writer=write_lock(root)?
-    defer {std.sys.Fs.close(move writer) ?? ()}
-    let book=ledger(root)?
     check(book.matched,"No matched history")?
     valid_post(book,p)?
     check_post_files(root,p)?
     book.post.push(move p)
-    install(root,book,"")?
 }
 
 fn stage_tail(dir:str) -> Option<TuneState> needs {std.sys.Fs} {

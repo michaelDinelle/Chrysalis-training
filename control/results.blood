@@ -27,7 +27,7 @@ struct Row {
     gpu:str="", source:str="", checkpoint:str="", geometry:str="",
     description:str="", protocol:str="", revision:str="", recipe:str="",
     target_s:str="", previous_s:str="", save_s:str="", record_at_entry:str="",
-    engine:str=""
+    engine:str="", targets:str="-"
 }
 struct Series { rows:Vec<Row> = [] }
 struct Book {
@@ -36,6 +36,7 @@ struct Book {
     matched:bool=true
     series:Vec<Series> = []
     post:Vec<PostRecord> = []
+    observations:Vec<Series> = []
 }
 struct Cohort {
     protocol:str
@@ -96,7 +97,7 @@ fn dump(book:Book) -> str {
     let output=headed(book.matched)
     let end=""
     let watching=monitors(book)
-    if !book.post.is_empty() {
+    if !book.post.is_empty() || !book.observations.is_empty() {
         output.push("\t$POST_COLS")
         if watching {output.push("\t$WATCH");end.push("\t-\t-")}
         for _ in 0..POST_FIELDS {end.push("\t-")}
@@ -105,6 +106,9 @@ fn dump(book:Book) -> str {
     for r in book.legacy {output.push(encode(r,book.matched));output.push(end)}
     for series in book.series { for r in series.rows { output.push(encode(r,true));output.push(end) } }
     for p in book.post {output.push(post_lines(p,watching))}
+    for g in book.observations { for r in g.rows {
+        output.push(encode(r,true));output.push("\t");output.push(r.targets);output.push(end[2..end.len()])
+    } }
     output
 }
 fn timestamp(id:str) -> f64 {
@@ -231,6 +235,13 @@ fn original_index(book:Book,id:str) -> u64 {
     for i in 0..book.legacy.len() { if book.legacy[i].run==id { return i } }
     NONE
 }
+fn observation(book:Book,id:str) -> u64 {
+    for i in 0..book.observations.len() {if book.observations[i].rows[0].run==id {return i}}
+    NONE
+}
+fn recorded(book:Book,id:str) -> bool {
+    original_index(book,id)!=NONE || index_of(book,id)!=NONE || tune_index(book,id)!=NONE || observation(book,id)!=NONE
+}
 fn validate(book:Book) fails { Problem } {
     let admitted=false; let waiting=false
     for k in 0..book.series.len() {
@@ -258,6 +269,7 @@ fn validate(book:Book) fails { Problem } {
             if r.target_s=="3600" || r.record_at_entry=="1" { check(r.checkpoint!="","Missing checkpoint locator")? }
         }
     }
+    for g in book.observations {validate_observation(book,g)?}
     check(!(waiting && admitted),"Cannot mix verified and admitted results")?
 }
 fn parse_table(raw:str) -> Book fails { Problem } {
@@ -274,6 +286,15 @@ fn parse_table(raw:str) -> Book fails { Problem } {
             let v=std.text.split(entry,"\t")
             check(v.len()==33u64+POST_FIELDS+(if watching {2u64}else{0u64}),"Wrong number of post-training fields")?
             entry=std.text.join(v.slice(0,33),"\t")
+            if v[2]=="study" || v[2]=="check" || v[2]=="probe" {
+                let r=row_from(entry,true)?
+                r.targets=v[33].clone()
+                for j in 34..v.len() {check(v[j]=="-","Unexpected release metric on observation")?}
+                let i=observation(book,r.run)
+                if i==NONE {book.observations.push(Series {rows:[move r]})}
+                else {book.observations[i].rows.push(move r)}
+                continue
+            }
             if v[25]==RELEASE {
                 let data=row_from(entry,true)?
                 if data.status=="val-point" {read_holdout(mut book,data,v)?;continue}

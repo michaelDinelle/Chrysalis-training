@@ -651,7 +651,7 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     }
     st.finished=true
     tune_log(out,mut st)?
-    if stage!="check" {collect_post(root,st.id)?}
+    collect_post(root,st.id)?
 }
 pub fn post_training() -> u8 needs {Post,std.sys.Stdio,std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Clock} {
     try {post_launch(std.os.args())?;0u8} catch {

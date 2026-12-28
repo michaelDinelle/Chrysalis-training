@@ -74,7 +74,7 @@ fn scores(mut page: Page,runs: std.json.DocNode,sel: Selection,opt: Options,brie
 fn overview(mut page: Page,state: std.json.DocNode,runs: std.json.DocNode,sel: Selection,opt: Options,stages:bool) {
     let cohort=field(state,"protocol")
     let pick=dataset(cohort)
-    let brief=cohort=="standalone"
+    let brief=brief_run(cohort)
     if sel.live==NONE {
         let rises: u64=0
         let total: u64=0

@@ -40,7 +40,7 @@ fn independent(b:Book,id:str) -> bool {
     for g in b.series { if g.rows[0].parent==id {return false} }
     true
 }
-fn release_study(root:str,g:Series,c:Cohort) -> u64 needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+fn release_study(root:str,g:Series,c:Cohort) -> u64 needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
     let b=ledger(root)?
     evidence(root,g,c)?
     let r:view Row=g.rows[0]
@@ -63,6 +63,10 @@ fn release_study(root:str,g:Series,c:Cohort) -> u64 needs {std.sys.Fs} fails {Pr
             discard.push(weight("$root/${g.rows[i].checkpoint}/$part")?)
         }
     }
+    let index=observation(b,r.run)
+    check(index!=NONE && b.observations[index].rows==study(root,r.run)?.rows,"Unknown or changed study")?
+    for i in 0..3u64 {b.observations[index].rows[i].checkpoint=""}
+    install(root,b,"")?
     unlink_weights(discard)?
 }
 fn compress_intermediate(root:str,g:Series,c:Cohort) -> u64 needs {std.sys.Fs,HostAbi} fails {Problem,std.sys.IoError} {
@@ -83,39 +87,4 @@ fn compress_intermediate(root:str,g:Series,c:Cohort) -> u64 needs {std.sys.Fs,Ho
     }
     for row in g.rows {let _=available(root,row)?}
     freed
-}
-fn release_pilot(root:str,id:str) -> u64 needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
-    let b=ledger(root)?
-    check(independent(b,id),"Protected revision")?
-    let dir="$root/runs/$id"
-    let cfg=object(plain_text("$dir/settings.json")?)
-    check(!cfg.is_empty(),"Missing settings")?
-    let i=original_index(b,field(cfg.root(),"parent"))
-    check(i!=NONE,"Unknown pilot parent")?
-    let prior:view Row=b.legacy[i]
-    let trace=object("[${std.text.replace(plain_text("$dir/log.jsonl")?,"\n",",")}]")
-    check(!trace.is_empty(),"Missing pilot clock")?
-    let log=trace.root()
-    check(log.len()>=2 && prior.status=="keep" && field(cfg.root(),"gpu")==prior.gpu &&
-        timestamp(prior.run)<timestamp(id),"Unrelated pilot")?
-    let .Some(a)=log.at(0) else {fail .Invalid {msg:"Missing start"}}
-    let .Some(z)=log.at(log.len()-1u64) else {fail .Invalid {msg:"Missing finish"}}
-    let scores=score_fields(dir)?
-    let times=std.text.split(plain_text("$dir/times")?," ")
-    check(field(a,"event")=="start" && uint(a,"world")==1 && num(a,"step")==0.0 && uint(a,"budget_seconds")==300 &&
-        uint(a,"cold_updates")==11 && field(z,"event")=="done" && num(z,"previous")<300.0 && num(z,"elapsed")>=300.0 &&
-        uint(z,"step")>11 && decimal(scores[0])>decimal(prior.val_bpb) && times.len()==2 &&
-        decimal(times[0])>=num(z,"elapsed") && positive(times[1]),"Only a complete dominated pilot can be released")?
-    let it=log.elems()
-    while it.next(log) is .Some(x) { check(!(num(x,"skipped")>0.0) && field(x,"event")!="skip","Skipped update")? }
-    let _=plain_file("$dir/recipe.env")?
-    let _=plain_file("$dir/native/model.cu")?
-    let names=listing("$dir/final")?
-    check(names.contains("model"),"Unknown pilot artifacts")?
-    let files:Vec<str> = []
-    for name in names {
-        check(name=="model" || name=="lexical" || name=="sense" || name=="bank","Unexpected pilot artifact")?
-        files.push("$dir/final/$name")
-    }
-    unlink_weights(files)?
 }

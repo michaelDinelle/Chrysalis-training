@@ -34,7 +34,7 @@ fn vital(label: str,value: str) -> str { "<div><small>$label</small><strong>$val
 fn monitor(r: std.json.DocNode,verified: bool,c: Clock,online: bool) -> str {
     let v=reading(c,0.0,online)
     let id=text(r,"name")
-    let brief=field(r,"protocol")=="standalone"
+    let brief=brief_run(field(r,"protocol"))
     let n=if brief { 1u64 } else { 4u64 }
     let status=if !c.live { if flag(r,"reference") { "Reference" } else if verified { "Verified" } else { "Champion" } }
         else if c.scoring { "Scoring" } else if !ok(c.elapsed) { "Preparing" } else if c.elapsed==0.0 { "Warm-up" } else { "Training" }
@@ -96,7 +96,7 @@ fn monitor(r: std.json.DocNode,verified: bool,c: Clock,online: bool) -> str {
 }
 
 fn results(mut page: Page,runs: std.json.DocNode,state: std.json.DocNode,sel: Selection) {
-    let brief=field(state,"protocol")=="standalone"
+    let brief=brief_run(field(state,"protocol"))
     let n=if brief { 1u64 } else { 4u64 }
     let caption=if brief { "Standalone runs" } else { "BPB at 30 min minus BPB at 15 min · lower is better" }
     let s="<section class='panel results'><div class='heading'><h3>Validation by checkpoint</h3><span class='unit'>BPB</span><span class='caption push'>$caption</span></div><div class='scroll'><table><thead><tr><th>Model</th><th>Stored</th><th>Active¹</th><th>Updates</th>"

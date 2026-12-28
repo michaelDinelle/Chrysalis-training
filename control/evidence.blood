@@ -9,19 +9,25 @@ struct Trace {
     params:u64,started:f64,bags:u64=0,points:Vec<Crossing> = []
 }
 fn trace_of(log:str,c:Cohort) -> Trace fails {Problem} {
+    measured_trace(log,c,3600,8)?
+}
+fn measured_trace(log:str,c:Cohort,budget:u64,width:u64) -> Trace fails {Problem} {
     let lines=std.text.split(std.text.trim(log),"\n")
     let doc=std.json.Doc.parse("[${std.text.join(lines,",")}]") ?? fail .Invalid {msg:"Malformed trace"}
     let rows=doc.root()
     let .Some(first)=rows.at(0) else {fail .Invalid {msg:"No training trace"}}
     let .Some(last)=rows.at(rows.len()-1u64) else {fail .Invalid {msg:"Missing endpoint"}}
     let .Some(s)=first.get("schedule") else {fail .Invalid {msg:"Missing schedule"}}
-    check(field(first,"event")=="start" && num(first,"world")==1.0 && num(first,"seed")==0.0 &&
-        num(first,"cold_updates")==11.0 && uint(first,"budget_seconds")==3600 &&
-        field(first,"protocol")==c.protocol && field(first,"gpu")==c.gpu && uint(s,"batch_tokens")==262144 &&
+    let short=budget==300
+    check(field(first,"event")=="start" && num(first,"world")==1.0 && (short || num(first,"seed")==0.0) &&
+        num(first,"cold_updates")==11.0 && uint(first,"budget_seconds")==budget && (short || budget==3600) &&
+        (short || (field(first,"protocol")==c.protocol && field(first,"gpu")==c.gpu)) && uint(s,"batch_tokens")==262144 &&
         field(last,"event")=="done","Invalid measurement protocol")?
     let tr=Trace { started:num(first,"time"),params:uint(first,"params") }
     let ph:Vec<str> = []
-    let sch=Schedule { batch:262144,bag:8 }
+    let bag=if width==0 {uint(s,"tst_bag")}else{width}
+    check((bag==1 || bag==8) && (s.get("tst_bag") is .None || uint(s,"tst_bag")==bag),"Unexpected input width")?
+    let sch=Schedule { batch:262144,bag }
     let it=rows.elems()
     while it.next(rows) is .Some(r) {
         let event=field(r,"event")
@@ -46,10 +52,16 @@ fn trace_of(log:str,c:Cohort) -> Trace fails {Problem} {
             tr.points.push(p)
         }
     }
-    check(tr.points.len()==4 && tr.points[3].step==uint(last,"step"),"Incomplete trajectory")?
+    if short {
+        let p=Crossing {h:300,step:uint(last,"step"),slots:uint(last,"tokens_seen"),elapsed:num(last,"elapsed"),
+            previous:num(last,"previous"),save:0.0,at:num(last,"time")}
+        check(tr.points.is_empty() && p.step>11 && p.step<1000000000 && p.previous>0.0 && p.previous<300.0 &&
+            p.elapsed>=300.0 && p.slots>0 && tr.bags==uint(last,"bag_updates"),"Invalid pilot endpoint")?
+        tr.points.push(p)
+    } else {check(tr.points.len()==4 && tr.points[3].step==uint(last,"step"),"Incomplete trajectory")?}
     check(std.text.join(ph," ")=="bag tok decay_meta decay","Invalid source phases")?
     if sch.widths.len()>0 {
-        check(sch.widths[0].step==0 && sch.widths[0].width==8 && sch.widths[sch.widths.len()-1].width==1,"Invalid input ramp")?
+        check(sch.widths[0].step==0 && sch.widths[0].width==bag && sch.widths[sch.widths.len()-1].width==1,"Invalid input ramp")?
     }
     for p in tr.points { check(p.slots==token_slots(sch,0,p.step),"Exposure does not match training trace")? }
     tr
@@ -63,10 +75,11 @@ fn score_fields(dir:str) -> Vec<str> needs {std.sys.Fs} fails {Problem} {
     for i in 0..6u64 { check(finite(decimal(xs[i])) && (i==1 || positive(xs[i])),"Malformed score")? }
     xs
 }
+fn snapshot_dir(dir:str,h:u64,short:bool) -> str { if short {"$dir/final"}else{"$dir/at-$h"} }
 fn unscored(dir:str,tr:Trace) -> Vec<u64> needs {std.sys.Fs} fails {Problem} {
     let out:Vec<u64> = []
     for p in tr.points {
-        let path="$dir/at-${p.h}"
+        let path=snapshot_dir(dir,p.h,tr.points.len()==1)
         if has("$path/scores") {
             let _=score_fields(path)?
             if has("$path/eval.seconds") {
@@ -116,32 +129,46 @@ fn read_results(root:str,id:str,label:str,parent:str,c:Cohort,live:bool) -> Seri
     let tr=trace(dir,c)?
     let v=object(recipe_map(recipe))
     let geometry=geom(kind,v.root(),tr.params)
-    let prices=std.text.split(plain_text("$dir/usd_h")?,"\t")
-    let rate=clocked_rate("$dir/usd_h",NAN)
-    check(finite(rate) && rate>0.0,"No recorded rate")?
-    // Single-field receipts were recorded under the original fixed exchange
-    // convention. New receipts carry the contemporaneous quote, or a gap.
-    let fx=if prices.len()==1 { 1.4339 } else { decimal(prices[1]) }
-    let out=Series {}
-    for p in tr.points {
-        let path="runs/$id/at-${p.h}"
-        if live && (!has("$root/$path/scores") || regular_len("$root/$path/eval.seconds")==0) {continue}
-        let xs=score_fields("$root/$path")?
-        let seconds=decimal(plain_text("$root/$path/eval.seconds")?)
-        check(seconds>0.0 && finite(seconds),"Invalid evaluation clock")?
-        let wall=if p.h==3600 { decimal(plain_text("$dir/train.seconds")?) } else { p.at-tr.started }
-        let slot_s=fix(((p.step-11u64).to_f64()*262144.0/p.elapsed).round(),0)
-        out.rows.push(Row {
-            run:id.clone(),parent:parent.clone(),status:if kind=="nanochat-d6" {"hour-reference"}else{"revision"}
-            val_bpb:xs[0].clone(),core:xs[1].clone(),mmlu_bpb:xs[2].clone(),gsm8k_bpb:xs[3].clone(),math_bpb:xs[4].clone(),humaneval_bpb:xs[5].clone()
-            steps:"${p.step}",tokens:"${p.slots}",seconds:compact_number(p.elapsed),wall_s:compact_number(wall),diag_s:compact_number(seconds),positions_s:slot_s,
-            usd_h:compact_number(rate),cad:if fx>0.0 {fix(wall*rate*fx/3600.0,6)}else{""},diag_cad:if fx>0.0 {fix(seconds*rate*fx/3600.0,6)}else{""}
-            source:"runs/$id/source",checkpoint:path,diag_state:"complete",gpu:c.gpu.clone(),geometry:geometry.clone()
-            description:"Continuous hour · ${p.h/60} min",protocol:c.protocol.clone(),revision:label.clone(),recipe:name.clone(),engine:kind.clone()
-            target_s:"${p.h}",previous_s:compact_number(p.previous),save_s:compact_number(p.save)
-        })
+    let out=measured_rows(root,id,tr,c,kind,name,geometry,live)?
+    for i in 0..out.rows.len() {
+        out.rows[i].parent=parent.clone()
+        out.rows[i].revision=label.clone()
     }
     if !live {check(valid(out,c),"Incomplete measured trajectory")?}
+    out
+}
+// Same score files and clocks for admitted runs, controls and historical pilots.
+fn measured_rows(root:str,id:str,tr:Trace,c:Cohort,kind:str,name:str,geometry:str,live:bool) -> Series needs {std.sys.Fs} fails {Problem} {
+    let dir="$root/runs/$id"
+    let pilot=kind=="pilot"
+    let short=tr.points.len()==1
+    let timings=if pilot {std.text.split(plain_text("$dir/times")?,"\t")}else{[]}
+    check(!pilot || timings.len()==2,"Missing pilot timings")?
+    let prices=std.text.split(std.text.trim(optional_text("$dir/usd_h")),"\t")
+    let rate=clocked_rate("$dir/usd_h",NAN)
+    check(pilot || (finite(rate) && rate>0.0),"No recorded rate")?
+    // Single-field receipts were recorded under the original fixed exchange
+    // convention. New receipts carry the contemporaneous quote, or a gap.
+    let fx=if pilot || c.protocol==SCREEN5 || c.protocol==SCREEN60 {NAN}else if prices.len()==1 { 1.4339 } else { decimal(prices[1]) }
+    let out=Series {}
+    for p in tr.points {
+        let path=snapshot_dir("runs/$id",p.h,short)
+        if live && (!has("$root/$path/scores") || regular_len("$root/$path/eval.seconds")==0) {continue}
+        let xs=score_fields(if pilot {dir.clone()}else{"$root/$path"})?
+        let seconds=if pilot {decimal(timings[1])}else{decimal(plain_text("$root/$path/eval.seconds")?)}
+        check(seconds>0.0 && finite(seconds),"Invalid evaluation clock")?
+        let wall=if pilot {decimal(timings[0])}else if short || p.h==3600 { decimal(plain_text("$dir/train.seconds")?) } else { p.at-tr.started }
+        let slot_s=fix(((p.step-11u64).to_f64()*262144.0/p.elapsed).round(),0)
+        out.rows.push(Row {
+            run:id.clone(),status:if kind=="nanochat-d6" {"hour-reference"}else{"revision"}
+            val_bpb:xs[0].clone(),core:xs[1].clone(),mmlu_bpb:xs[2].clone(),gsm8k_bpb:xs[3].clone(),math_bpb:xs[4].clone(),humaneval_bpb:xs[5].clone()
+            steps:"${p.step}",tokens:"${p.slots}",seconds:compact_number(p.elapsed),wall_s:compact_number(wall),diag_s:compact_number(seconds),positions_s:slot_s,
+            usd_h:if pilot {""}else{compact_number(rate)},cad:if fx>0.0 {fix(wall*rate*fx/3600.0,6)}else{""},diag_cad:if fx>0.0 {fix(seconds*rate*fx/3600.0,6)}else{""}
+            source:"runs/$id/source",checkpoint:path,diag_state:"complete",gpu:c.gpu.clone(),geometry:geometry.clone()
+            description:if short {"Standalone · 5 min"}else{"Continuous hour · ${p.h/60} min"},protocol:c.protocol.clone(),recipe:name.clone(),engine:kind.clone()
+            target_s:"${p.h}",previous_s:compact_number(p.previous),save_s:if short {""}else{compact_number(p.save)}
+        })
+    }
     out
 }
 fn evidence(root:str,g:Series,c:Cohort) needs {std.sys.Fs} fails {Problem} {
@@ -202,11 +229,13 @@ fn checkpoint_native(dir:str,recipe:str,tr:Trace,p:Crossing) needs {std.sys.Fs,H
 }
 fn check_all(dir:str,tr:Trace) needs {std.sys.Fs,HostAbi} fails {Problem,std.sys.IoError} {
     let recipe=plain_text("$dir/source/recipe.env")?
-    let (kind,_)=identify(recipe)?
+    let screened=recipe_field(recipe,"SCREEN")=="release"
+    let (kind,_)=if screened {screen_identity(recipe)?}else{identify(recipe)?}
     for p in tr.points {
-        let folder="$dir/at-${p.h}"
+        let folder=snapshot_dir(dir,p.h,tr.points.len()==1)
         directory(folder)?
-        if historical(kind) {
+        if screened {let _=screened_targets(folder,kind,p)?}
+        if historical(kind) || kind=="first" {
             let meta=object(plain_text("$folder/meta.json")?)
             check(!meta.is_empty() && uint(meta.root(),"step")==p.step && uint(meta.root(),"tokens_seen")==p.slots,"Checkpoint counters disagree")?
             let file=if kind=="nanochat-d6" { "model.pt" } else { "model.safetensors" }

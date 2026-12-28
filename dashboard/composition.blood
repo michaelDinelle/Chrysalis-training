@@ -160,7 +160,8 @@ fn composition(mut page:Page,state:std.json.DocNode,runs:std.json.DocNode,sel:Se
     s.push("</select>")
     s.push(mix_options(opt))
     let key=if runs.at(index) is .Some(run) { field(run,"protocol") } else { "fresh-60-v4" }
-    if key=="standalone" { key="causal-60-v1" }
+    if key=="standalone" || key=="pilot-5" || key=="study-causal-60-v1" { key="causal-60-v1" }
+    if key=="screened-5" || key=="screened-60" || key=="study-fresh-60-v4" {key="fresh-60-v4"}
     let .Some(d)=find(all,"name",key) else { page.body.push(s);return }
     let matches=num(d,"matches")
     if matches>0.0 { s.push("<p class='caution' role='status'>This selection used the previous pool. The audit found ${group(matches)} exact 64-token window matches with validation. These include overlapping windows.</p>") }

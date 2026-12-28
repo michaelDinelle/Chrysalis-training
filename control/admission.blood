@@ -77,6 +77,7 @@ fn apply_result(root:str,mut book:Book,g:Series,c:Cohort) -> Plan needs {std.sys
             copy.rows[i].description.push(" · peak LR × √(300/3600), zero-limit router gradient")
         }
     }
+    promote_observation(mut book,g)?
     book.series.push(move copy)
     book.matched=true
     validate(book)?
@@ -102,6 +103,7 @@ fn stage_replay(root:str,g:Series,c:Cohort) needs {std.sys.Process,std.sys.Fs} f
         check(b.series[k].rows==pending.rows,"Verified measurements changed")?
         return
     }
+    promote_observation(mut b,g)?
     b.series.push(move pending)
     validate(b)?
     install(root,b,"")?

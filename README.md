@@ -164,6 +164,17 @@ Which architecture learns the most in one hour on a single RTX 5090? Each run st
 
 The [results table](results.tsv) is the source for the charts, dashboard and playground. The overall champion has the lowest unrounded 60-minute BPB. Each earlier horizon also has its own record. [nanochat d6](https://github.com/karpathy/nanochat/tree/92d63d4e8bb4df75c3b71618f31ddde2378b2bcd) is a measured reference.
 
+<!-- chrysalis:studies -->
+### Screened one-hour controls
+
+Held-out validation BPB from each continuous run. Different clocks and token exposure limit the comparison. These controls have no effect on the historical rankings.
+
+| Run | 5 min | 15 min | 30 min | 60 min |
+|---|---:|---:|---:|---:|
+| V1 · 20261227T101308Z-db8d12 | 1.81341 | 0.96458 | 0.83275 | 0.67641 |
+| sparse-base · 20261228T214025Z-ec127b | 1.12348 | 0.95901 | 0.89880 | 0.73909 |
+<!-- /chrysalis:studies -->
+
 **Historical data note.** Public benchmark questions occurred in the earlier research data. Treat those task diagnostics as exploratory. The 20-source validation holdout was checked separately. None of those weights initialize the release.
 
 <details>
@@ -199,7 +210,7 @@ make verify
 
 Setup prepares pinned inputs and compiles the [Blood controller](main.blood) and [CUDA kernels](native). The stream builder resumes completed sources. Allow space for original and protected packs plus checkpoints. The [build](v1/fla.sh) uses pinned FLA and Triton ahead of time and uses PyTorch headers for seed compatibility. The V1 worker runs Blood and CUDA without a Python or PyTorch runtime. No setup command starts training.
 
-Use `make study-build` for the optional architecture controls. On the rental, `bash control/study.sh ID RECIPE 300` starts exactly one screened development run with a fresh UTC run ID. The five-minute recipe `first-control` preserves V1. The names `first-tokens`, `first-prefix` and `first-plain` remove grouping, auxiliary prefix loss, or both. `dense-base` and `sparse-base` are conventional controls. A 3,600-second conventional run saves four checkpoints for the same six-metric evaluator. These studies have their own screened input mapping and remain outside the historical leaderboard. Keep their measurement files with the owning run.
+Use `make study-build` for the optional architecture controls. On the rental, `bash control/study.sh ID RECIPE 300` starts exactly one screened development run with a fresh UTC run ID. The five-minute recipe `first-control` preserves V1. The names `first-tokens`, `first-prefix` and `first-plain` remove grouping, auxiliary prefix loss, or both. `dense-base` and `sparse-base` are conventional controls. A 3,600-second conventional run saves four checkpoints for the same six-metric evaluator. These studies have their own screened input mapping and remain outside the historical leaderboard. Each completed run enters [results.tsv](results.tsv) before the runner exits. Filter `status` by `study` for unranked trials, `check` for evaluation jobs or `probe` for frozen interventions. A blank checkpoint field means no saved weight is claimed for that row. `./lab audit` checks the table against the original evidence. `./lab reconcile check` previews recovery and `./lab reconcile write` records missing verified results without training or rescoring.
 
 <details>
 <summary><strong>V4 post-training on the frozen 20B base</strong></summary>

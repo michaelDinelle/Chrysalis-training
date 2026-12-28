@@ -296,16 +296,19 @@ test "a study can release only unearned intermediate weights" {
         let other=equal_loss(3,1.1,1)
         fixture(root,better)?
         fixture(root,other)?
+        record_completion(root,rid(2))?
+        record_completion(root,rid(3))?
         assert try {let _=release_study(root,better,c)?;false} catch {_=>true}
         assert has("$root/runs/${rid(2)}/at-300/model")
         assert release_study(root,other,c)?>0
         assert !has("$root/runs/${rid(3)}/at-300/model")
         assert has("$root/runs/${rid(3)}/at-300/scores") && has("$root/runs/${rid(3)}/at-3600/model")
-        assert selected(ledger(root)?).unwrap_or(Row {}).run==rid(1)
+        let saved=ledger(root)?
+        assert selected(saved).unwrap_or(Row {}).run==rid(1)
+        assert saved.observations[1].rows[0].checkpoint=="" && saved.observations[1].rows[3].checkpoint!=""
+        audit_completions(root,saved)?
     }
 }
-
-
 
 test "only exact run IDs reach filesystem operations" {
     assert run_id("20261227T002433Z-3783e2")
@@ -321,4 +324,103 @@ test "TSV column and UTF-8 round trip" {
     assert b.legacy.len()==1
     assert dump(b)==raw
     assert !selected(b).is_some()
+}
+
+test "a missing complete hour is audited, recovered once, shown and admitted in place" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("lab-observe")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let root=std.r#test.TempDir.path(td)
+        let b=Book {}
+        let c=Cohort {protocol:OLD}
+        let first=equal_loss(1,1.1,0)
+        fixture(root,first)?
+        let _=apply_result(root,mut b,first,c)?
+        install(root,b,"")?
+        let before=exact_text("$root/results.tsv")?
+        let id=rid(2)
+        fixture(root,equal_loss(2,0.9,1))?
+        let winner=measurements(root,id,"V2",rid(1),c)?
+        assert missing_completions(root,b)?==[id.clone()]
+        assert try {audit_completions(root,b)?;false}catch {_=>true}
+        reconcile(root,"check")?
+        assert exact_text("$root/results.tsv")?==before
+        reconcile(root,"write")?
+        let saved=ledger(root)?
+        let key=saved.key.clone()
+        reconcile(root,"write")?
+        assert ledger(root)?.key==key && saved.observations.len()==1
+        audit_completions(root,saved)?
+        assert graph(saved)==graph(b) && selected(saved)==selected(b)
+        let view=project(root,saved,"study-$OLD","",4200.0,"")?
+        assert view.runs.len()==1 && view.runs[0].evals.len()==4 && !view.champion.is_some()
+        let changed=saved.clone()
+        changed.observations[0].rows[1].core="0.9"
+        assert try {audit_completions(root,changed)?;false}catch {_=>true}
+        assert try {let _=apply_result(root,mut changed,winner,c)?;false}catch {_=>true}
+        assert apply_result(root,mut saved,winner,c)?.retain
+        install(root,saved,"")?
+        let accepted=ledger(root)?
+        assert accepted.observations.is_empty() && selected(accepted).unwrap_or(Row {}).run==id
+        assert missing_completions(root,accepted)?.is_empty()
+    }
+}
+test "a cooled pilot is never a trajectory, fails closed on incomplete scoring and survives without weights" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("lab-pilot")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let root=std.r#test.TempDir.path(td)
+        let id=rid(3)
+        let dir="$root/runs/$id"
+        make_path("$dir/source")?
+        let path="$dir/final"
+        make_path(path)?
+        install(root,Book {},"")?
+        let recipe="ENGINE=native\nSCREEN=release\nRECIPE=sparse-base\nCH_SECONDS=300\nV3_BAG=1\nCH_WIDTH=256\nCH_LAYERS=12\nCH_EXPERTS=8\nCH_MOE_K=2\n"
+        fresh_text("$dir/source/recipe.env",recipe)?
+        fresh_text("$dir/train.seconds","303.7")?
+        fresh_text("$dir/usd_h","0.6")?
+        fresh_text("$path/exposure","100 20000000 123 1")?
+        fresh_text("$path/scores","0.7\t-0.001\t1.2\t1.3\t1.4\t1.5\n")?
+        let log="{\"event\":\"start\",\"time\":1,\"params\":1000,\"schedule\":{\"batch_tokens\":262144,\"tst_bag\":1},\"world\":1,\"cold_updates\":11,\"budget_seconds\":300}\n"
+        for phase in ["bag","tok","decay_meta","decay"] {log.push("{\"event\":\"phase\",\"step\":20,\"phase\":\"$phase\"}\n")}
+        log.push("{\"event\":\"done\",\"step\":100,\"elapsed\":300.4,\"previous\":299.9,\"time\":304,\"tokens_seen\":26214400,\"bag_updates\":20}\n")
+        fresh_text("$dir/log.jsonl",log)?
+        assert try {reconcile(root,"write")?;false}catch {_=>true}
+        assert !recorded(ledger(root)?,id)
+        fresh_text("$path/eval.seconds","33")?
+        record_completion(root,id)?
+        let b=ledger(root)?
+        let row:view Row=b.observations[0].rows[0]
+        assert row.geometry=="12L × 256d · MoE 2/8 · 0.0M"
+        assert row.checkpoint=="" && row.targets=="20000000" && row.val_bpb=="0.7" && row.protocol==SCREEN5
+        assert !selected(b).is_some() && project(root,b,SCREEN5,"",400.0,"")?.runs[0].budget==300
+        assert try {record_completion(root,id)?;false}catch {_=>true}
+        delete_run(root,id,identity(dir))?
+        assert !has(dir) && !recorded(ledger(root)?,id)
+        reconcile(root,"write")?
+        assert !recorded(ledger(root)?,id)
+    }
+}
+test "evaluation jobs cannot create checkpoints or outlive a deleted parent reference" {
+    provide {std.sys.Host} {
+        let td=std.r#test.TempDir.with_prefix("lab-receipt")?
+        defer {std.r#test.TempDir.close_quiet(move td)}
+        let root=std.r#test.TempDir.path(td)
+        let id=rid(7)
+        let p=rid(1)
+        let b=Book {series:[equal_loss(1,0.9,0)]}
+        install(root,b,"")?
+        let dir="$root/runs/$id"
+        make_path("$dir/source")?
+        fresh_text("$dir/usd_h","0.5")?
+        fresh_text("$dir/log.jsonl","{\"stage\":\"check\",\"id\":\"$id\",\"parent\":\"$p\",\"recipe\":\"parity\",\"elapsed\":1.2,\"finished\":true}\n")?
+        collect_post(root,id)?
+        let saved=ledger(root)?
+        assert saved.observations[0].rows[0].parent==p && saved.post.is_empty()
+        delete_run(root,p,saved.key)?
+        let after=ledger(root)?
+        audit_completions(root,after)?
+        assert !std.text.contains(dump(after),p) && !selected(after).is_some()
+    }
 }

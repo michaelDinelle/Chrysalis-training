@@ -7,7 +7,8 @@ struct History { experiment:u64,bpb:f64 }
 @derive(std.Json)
 struct Screening { history:Option<QuestionReport> = .None,release:Option<QuestionReport> = .None }
 fn screening(root:str,cohort:str) -> Screening needs {std.sys.Fs} {
-    let history:Option<QuestionReport> = if cohort==RELEASE {.None}else{ try {.Some(question_report(root,cohort)?)} catch {_=>.None} }
+    let source=if cohort==SCREEN5 || cohort==SCREEN60 {RELEASE.clone()}else if cohort==PILOT {LEGACY.clone()}else{std.text.strip_prefix(cohort,"study-") ?? cohort.clone()}
+    let history:Option<QuestionReport> = if cohort==RELEASE {.None}else{ try {.Some(question_report(root,source)?)} catch {_=>.None} }
     let release:Option<QuestionReport> = try {.Some(question_report(root,RELEASE)?)} catch {_=>.None}
     Screening {history:move history,release:move release}
 }
@@ -41,18 +42,28 @@ struct Board {
     post:Vec<PostView> = [], taskPlan:Vec<TaskPlan> = []
     runs:Vec<Run> = [], notices:Vec<Notice> = [], telemetry:Vec<Sample> = []
 }
+fn study_view(r:Row) -> str {
+    if r.protocol==OLD || r.protocol==FRESH {"study-${r.protocol}"}else{r.protocol.clone()}
+}
 fn options(book:Book) -> Vec<str> {
     let output:Vec<str> = []
     for proto in [FRESH,OLD] {
         for g in book.series { if g.rows[0].protocol==proto && g.rows[0].gpu==GPU { output.push(proto.clone());break } }
     }
     for r in book.legacy { if !is_reference(r) { output.push(LEGACY.clone());break } }
+    for g in book.observations {
+        let r:view Row=g.rows[0]
+        if r.status=="study" {
+            let key=study_view(r)
+            if !output.contains(key) {output.push(move key)}
+        }
+    }
     output
 }
 fn selected_protocol(choices:Vec<str>,key:str,book:Book) -> str {
     if key==RELEASE || run_id(key) {return RELEASE.clone()}
     if key==LEGACY || !book.matched { return LEGACY.clone() }
-    if key==FRESH || key==OLD { return key.clone() }
+    if key==FRESH || key==OLD || key==SCREEN5 || key==SCREEN60 || choices.contains(key) { return key.clone() }
     if choices.contains(FRESH) { return FRESH.clone() }
     OLD.clone()
 }
@@ -108,7 +119,7 @@ fn project(root:str,book:Book,key:str,live:str,t:f64,override:str) -> Board need
         return out
     }
     let ns:Vec<Notice> = []
-    if run_id(live) && index_of(book,live)==NONE && original_index(book,live)==NONE && folder("$root/runs/$live") {
+    if run_id(live) && !recorded(book,live) && folder("$root/runs/$live") {
         out.runs.push(make_run(root,live,[],book,rate,t,false,mut ns))
     }
     if proto==LEGACY {
@@ -122,6 +133,13 @@ fn project(root:str,book:Book,key:str,live:str,t:f64,override:str) -> Board need
             out.runs.push(make_run(root,r.run,book.legacy.slice(i,i+1u64),book,rate,t,ref || out.choices.len()>1,mut ns))
             if !ref && r.val_bpb!="" {
                 out.history.push(History { experiment:out.history.len()+1u64,bpb:decimal(r.val_bpb) })
+            }
+        }
+    } else if proto!=FRESH && proto!=OLD {
+        for g in book.observations {
+            let r:view Row=g.rows[0]
+            if r.status=="study" && study_view(r)==proto {
+                out.runs.push(make_run(root,r.run,g.rows,book,rate,t,false,mut ns))
             }
         }
     } else {
@@ -165,10 +183,14 @@ fn state_tag(root:str,protocol:str,live:str,b:Book,checks:Screening) -> str need
     if run_id(live) { ids.push(live.clone()) }
     if protocol==LEGACY { for r in b.legacy { ids.push(r.run.clone()) } }
     else { for g in b.series { if g.rows[0].protocol==protocol { ids.push(g.rows[0].run.clone()) } } }
+    for g in b.observations {
+        if study_view(g.rows[0])==protocol {ids.push(g.rows[0].run.clone())}
+    }
     for id in ids {
         let path="$root/runs/$id"
         tag.push("-${identity(path)}-${snapshot_file("$path/log.jsonl")}-${snapshot_file("$path/notices.jsonl")}")
         if live==id {
+            tag.push("-${snapshot_file("$path/final/scores")}-${snapshot_file("$path/final/eval.seconds")}")
             for h in H { tag.push("-${snapshot_file("$path/at-$h/scores")}-${snapshot_file("$path/at-$h/eval.seconds")}") }
         }
     }
@@ -181,6 +203,10 @@ fn state_reply(root:str,req:http.Request,queue:std.sync.Shared<std.sync.Mutex<Qu
     let b=ledger(root)?
     let live=live_id(root)
     let view=if key=="" && live=="" && (live_post(root)!="" || !b.post.is_empty()) {RELEASE.clone()}else{key.clone()}
+    if key=="" && run_id(live) {
+        let recipe=optional_text("$root/runs/$live/source/recipe.env")
+        if recipe_field(recipe,"SCREEN")=="release" {view=if recipe_field(recipe,"CH_SECONDS")=="300" {SCREEN5.clone()}else{SCREEN60.clone()}}
+    }
     let protocol=selected_protocol(options(b),view,b)
     let checks=screening(root,protocol)
     if protocol==RELEASE && has_reserve(root,b,view) {

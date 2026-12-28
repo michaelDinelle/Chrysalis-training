@@ -4,7 +4,7 @@ const NATIVE_CODE:[str;5]=["native/eval.cu","native/eval.h","native/data.cu","na
 const INPUTS:[str;3]=["data/v4","data/eval.bin","tokenizer"]
 // Keep the protocol and shared reader independently comparable. Browser
 // bindings or presentation changes never invalidate an existing trajectory.
-const FIXED:[str;22]=[
+const FIXED:[str;24]=[
     "lib/libeval.so", "prep/packing/pack.blood", "prep/packing/package.blood",
     "prep/prep.blood", "prep/stream.blood", "prep/tokenizer.blood",
     "prep/eval_inputs.blood", "prep/ingress.blood", "prep/sources.blood",
@@ -12,7 +12,7 @@ const FIXED:[str;22]=[
     "control/trial.blood", "control/evidence.blood", "control/results.blood",
     "control/inputs.blood", "control/admission.blood", "control/process.blood",
     "control/storage.blood", "control/retention.blood", "control/run.blood",
-    "control/json.blood",
+    "control/json.blood","control/completion.blood","control/study.sh",
 ]
 fn protected(root:str) -> str { "$root/.cache/protocol-$FRESH" }
 
@@ -52,7 +52,8 @@ fn recipe_key(key:str) -> bool {
     for x in bytes { if !(x=='_' || x>='A' && x<='Z' || x>='0' && x<='9') {return false} }
     true
 }
-fn recipe_args(input:str) -> Vec<str> fails {Problem} {
+fn recipe_args(input:str) -> Vec<str> fails {Problem} {trial_arguments(input,false)?}
+fn trial_arguments(input:str,screened:bool) -> Vec<str> fails {Problem} {
     let args:Vec<str> = []
     let keys:Vec<str> = []
     for raw in std.text.split(input,"\n") {
@@ -60,9 +61,9 @@ fn recipe_args(input:str) -> Vec<str> fails {Problem} {
         if s=="" || std.text.starts_with(s,"#") {continue}
         let parts=std.text.split(s,"=")
         let key=parts[0]
-        if key=="RECIPE" || key=="ENGINE" {continue}
+        if key=="RECIPE" || key=="ENGINE" || (screened && (s=="SCREEN=release" || std.text.starts_with(s,"STUDY_SECONDS="))) {continue}
         check(parts.len()==2 && recipe_key(key) && !keys.contains(key) && finite(decimal(parts[1])),"Invalid recipe key $key")?
-        if key=="CH_SECONDS" {check(decimal(parts[1])==3600.0,"Matched training requires 3,600 seconds")?}
+        if key=="CH_SECONDS" {check(decimal(parts[1])==3600.0 || (screened && parts[1]=="300"),"Wrong training duration")?}
         keys.push(key.clone());args.push(s.clone())
     }
     args
@@ -118,6 +119,23 @@ fn stage_source(root:str,dir:str,engine:str,tree:str,usd:f64) needs {std.sys.Fs,
     let opts="CH_SECONDS=3600\n"
     let name=engine.clone()
     make_path(src)?
+    if engine=="screened" {
+        let pair=std.text.split(tree,",")
+        check(pair.len()==2 && recipe_name(pair[0]) && (pair[1]=="300" || pair[1]=="3600"),"Expected RECIPE,SECONDS")?
+        opts=command("bash",["control/study.sh","--recipe",pair[0].clone(),pair[1].clone()],root)?
+        let (kind,key)=screen_identity(opts)?
+        check(key==pair[0] && recipe_field(opts,"CH_SECONDS")==pair[1],"Incorrect control recipe")?
+        let args=trial_arguments(opts,true)?
+        for path in ["main.blood","package.blood","native","chrysalis","v1","control","post","prep","Makefile"] {
+            copy_path("$root/$path","$src/$path")?
+        }
+        let lib=if kind=="first" {"lib/ablation"}else{"lib"}
+        copy_path("$root/$lib/libchcuda.so","$src/lib/libchcuda.so")?
+        if kind=="first" {fresh_text("$src/prefix",command("$root/lab",["token-prefixes"],root)?)?}
+        fresh_text("$dir/recipe.env","${std.text.join(args,"\n")}\n")?
+        fresh_text("$src/recipe.env",opts)?
+        return
+    }
     if archive {
         stage_archive(root,dir,engine)?
         std.sys.Fs.symlink("../../data","$dir/data")?
@@ -145,9 +163,11 @@ fn stage_source(root:str,dir:str,engine:str,tree:str,usd:f64) needs {std.sys.Fs,
 fn launch_engine(root:str,dir:str,lease:std.os.Fd,h:u64) -> f64 needs {std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Clock} fails {Problem,std.sys.IoError} {
     let src="$dir/source"
     let recipe=plain_text("$src/recipe.env")?
-    let (kind,_)=identify(recipe)?
+    let screened=recipe_field(recipe,"SCREEN")=="release"
+    let (kind,name)=if screened {screen_identity(recipe)?}else{identify(recipe)?}
     let archive=historical(kind)
-    let out=if h>0 { "$dir/at-$h" } else { dir.clone() }
+    let short=screened && recipe_field(recipe,"CH_SECONDS")=="300"
+    let out=if h>0 {snapshot_dir(dir,h,short)}else{dir.clone()}
     let _=plain_file("$root/data/eval.bin")?
     let _=plain_file("$root/lib/libeval.so")?
     let env:Vec<str> = [
@@ -164,9 +184,13 @@ fn launch_engine(root:str,dir:str,lease:std.os.Fd,h:u64) -> f64 needs {std.sys.F
         for v in original_args(dir,kind,h) { args.push(v.clone()) }
     } else {
         let _=plain_file("$src/chrysalis")?
-        for v in recipe_args(recipe)? { env.push(v.clone()) }
+        for v in trial_arguments(recipe,screened)? {env.push(v.clone())}
+        if screened {env.push("CH_EXCLUSIONS=$root/.cache/post/omissions")}
+        if kind=="first" {
+            env.push("CH_ABLATE=${name[6..name.len()]}");env.push("CH_PREFIX=$src/prefix")
+        }
         env.push("CH_OUT=$out");env.push("CH_RESUME=$dir");env.push("LD_LIBRARY_PATH=$src/lib:/usr/local/cuda/lib64")
-        if h>0 { env.push("CH_AT=$h") }
+        if h>0 && !short { env.push("CH_AT=$h") }
         args.push("$src/chrysalis");args.push(if h>0 {"eval"}else{"train"})
     }
     let stdout=if h>0 { "output.log" } else if archive { "train.log" } else { "log.jsonl" }
@@ -219,10 +243,12 @@ fn measure(root:str,engine:str,id:str,tree:str,retry:bool) needs {std.sys.Fs,std
     }
     verify_source(root,id)?
     verify_inputs(root,root)?
-    let tr=trace(path,Cohort {protocol:FRESH})?
+    let recipe=plain_text("$path/source/recipe.env")?
+    let screened=recipe_field(recipe,"SCREEN")=="release"
+    let tr=if screened {screen_trace(path,recipe)?}else{trace(path,Cohort {protocol:FRESH})?}
     check_all(path,tr)?
     for h in unscored(path,tr)? {
-        let loc="$path/at-$h"
+        let loc=snapshot_dir(path,h,tr.points.len()==1)
         check(!has("$loc/scores"),"Timing record missing. A score cannot be overwritten.")?
         log_line("Evaluating $id $h")?
         let seconds=launch_engine(root,path,lease,h)?
@@ -233,6 +259,7 @@ fn measure(root:str,engine:str,id:str,tree:str,retry:bool) needs {std.sys.Fs,std
     check(unscored(path,tr)?.is_empty(),"Incomplete evaluation")?
     verify_inputs(root,root)?
     verify_source(root,id)?
-    finish_replay(root,id)?
-    log_line("Complete $id · ranking awaits review")?
+    if !screened {finish_replay(root,id)?}
+    if !recorded(ledger(root)?,id) {record_completion(root,id)?}
+    log_line("Complete $id · recorded in results.tsv")?
 }

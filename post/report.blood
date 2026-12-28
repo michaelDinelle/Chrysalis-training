@@ -249,10 +249,39 @@ fn public_table(b:Book) -> str {
     out.push(benchmark_history(b,j))
     out
 }
+fn screened_table(b:Book) -> str {
+    let rows=""
+    for p in b.post {
+        if p.state.stage!="base" || p.state.recipe!="v1" || p.state.total!=V1_HOUR {continue}
+        rows.push("| V1 · ${p.state.id} |")
+        for q in p.checks {
+            for v in p.validation {
+                if v.step==q.step && v.slots==q.slots {rows.push(" ${fix(v.bpb,5)} |");break}
+            }
+        }
+        rows.push("\n")
+    }
+    for g in b.observations {
+        let r:view Row=g.rows[0]
+        if r.status!="study" || r.protocol!=SCREEN60 {continue}
+        rows.push("| ${r.recipe} · ${r.run} |")
+        for p in g.rows {rows.push(" ${fix(decimal(p.val_bpb),5)} |")}
+        rows.push("\n")
+    }
+    if rows=="" {return ""}
+    "### Screened one-hour controls\n\nHeld-out validation BPB from each continuous run. Different clocks and token exposure limit the comparison. These controls have no effect on the historical rankings.\n\n| Run | 5 min | 15 min | 30 min | 60 min |\n|---|---:|---:|---:|---:|\n$rows"
+}
 fn updated_readme(b:Book,s:str) -> str fails {Problem} {
     let i=std.text.find(s,REPORT_START) ?? NONE
     if i==NONE {return s.clone()}
     let j=std.text.find(s,REPORT_END) ?? NONE
     check(j!=NONE && j>i,"Missing README comparison boundary")?
-    "${s[0..i]}$REPORT_START\n\n${public_table(b)}\n\n${s[j..s.len()]}"
+    let intro="${s[0..i]}$REPORT_START\n\n${public_table(b)}\n\n"
+    let start="<!-- chrysalis:studies -->"
+    let end="<!-- /chrysalis:studies -->"
+    let a=std.text.find(s,start) ?? NONE
+    if a==NONE {return "$intro${s[j..s.len()]}"}
+    let z=std.text.find(s,end) ?? NONE
+    check(z!=NONE && z>a && a>j,"Missing study boundaries")?
+    "$intro${s[j..a]}$start\n${screened_table(b)}$end${s[z+end.len()..s.len()]}"
 }

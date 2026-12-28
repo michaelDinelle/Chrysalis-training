@@ -227,7 +227,7 @@ fn archived(mut out:Run,rows:Vec<Row>,now_s:f64) {
     let r:view Row=rows[rows.len()-1u64]
     let legacy=r.protocol==""
     out.status=if r.status=="failed" { "stopped" } else { "done" }
-    out.protocol=if legacy { LEGACY.clone() } else { r.protocol.clone() }
+    out.protocol=if legacy { LEGACY.clone() } else if r.status=="study" {study_view(r)} else { r.protocol.clone() }
     out.reference=is_reference(r)
     out.geometry=r.geometry.clone()
     out.revision=if out.reference { "nanochat d6" } else { r.revision.clone() }
@@ -238,7 +238,7 @@ fn archived(mut out:Run,rows:Vec<Row>,now_s:f64) {
     out.rate=decimal(r.usd_h)
     out.tokens=integer(r.tokens)
     out.step=integer(r.steps)
-    if out.budget==0 { out.budget=if legacy { 300u64 } else { 3600u64 } }
+    if out.budget==0 { out.budget=if legacy || r.target_s=="300" { 300u64 } else { 3600u64 } }
     let seconds=wall
     for r in rows {
         if r.val_bpb!="" { out.evals.push(evaluation(r,out.started)) }
@@ -258,7 +258,7 @@ fn make_run(root:str,id:str,rows:Vec<Row>,book:Book,rate:f64,t:f64,read_only:boo
     let key=identity(dir)
     let out=Run {name:id.clone()}
     let saved=rows.len()>0
-    let recipe=if key!="" { optional_text("$dir/source/recipe.env") } else { "" }
+    let recipe=if key=="" {""}else if saved && rows[0].protocol==PILOT {optional_text("$dir/recipe.env")}else{optional_text("$dir/source/recipe.env")}
     if key=="" { out.args=std.json.object().finish();out.config=std.json.object().finish() }
     let m=if key!="" { inspect(mut out,mut ns,dir,recipe) } else { Inspect {} }
     let engine=recipe_field(recipe,"ENGINE")
@@ -269,6 +269,8 @@ fn make_run(root:str,id:str,rows:Vec<Row>,book:Book,rate:f64,t:f64,read_only:boo
         if out.revision!="" { label=out.revision.clone() }
     } else {
         for g in book.series { if g.rows[0].recipe==label { label=g.rows[0].revision.clone();break } }
+        let screened=recipe_field(recipe,"SCREEN")=="release"
+        if screened {out.protocol=if recipe_field(recipe,"CH_SECONDS")=="300" {SCREEN5.clone()}else{SCREEN60.clone()}}
         out.reference=engine=="nanochat-d6"
         out.status=if m.finished { "scoring" } else { "running" }
         out.last=iff(out.last,t)
@@ -276,7 +278,9 @@ fn make_run(root:str,id:str,rows:Vec<Row>,book:Book,rate:f64,t:f64,read_only:boo
         out.rate=clocked_rate("$dir/usd_h",rate)
         if m.finished {
             let c=Cohort {protocol:out.protocol.clone()}
-            let partial=read_results(root,id,label,"",c,true) ?? Series {}
+            let partial=if screened {
+                try {measured_rows(root,id,screen_trace(dir,recipe)?,c,engine,label,"",true)?}catch {_=>Series {}}
+            }else{read_results(root,id,label,"",c,true) ?? Series {}}
             for row in partial.rows {out.evals.push(evaluation(row,out.started))}
             let scored=out.evals.len()
             out.evaluating=.Some(Progress { step:out.step,started:m.done_at,scored })
@@ -286,7 +290,11 @@ fn make_run(root:str,id:str,rows:Vec<Row>,book:Book,rate:f64,t:f64,read_only:boo
         else if engine=="historical-v1" { "V1" } else if label!="" { label.clone() }
         else if !saved { "Preparing" } else if finite(out.params) { parameter_name(out.params) }
         else { id[id.len()-6u64..id.len()].clone() }
-    out.title=if out.reference || (engine=="" && !saved) { out.label.clone() } else { "Chrysalis ${out.label}" }
+    if saved && rows[0].status=="study" {
+        label=rows[0].recipe.clone()
+        out.label=if rows[0].protocol==PILOT {label.clone()}else{"$label · ${id[17..23]}"}
+    }
+    out.title=if out.reference || (saved && rows[0].status=="study") || (engine=="" && !saved) { out.label.clone() } else { "Chrysalis ${out.label}" }
     out.steps=out.step;out.schedule.steps=out.step
     if !(out.rate>0.0) { out.rate=NAN }
     if out.gpuHours>0.0 { out.cost=out.gpuHours*out.rate }

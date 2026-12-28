@@ -144,7 +144,18 @@ fn install(root:str,book:Book,drop:str) needs {std.sys.Fs,std.sys.Process} fails
     complete=true
     sync_dir(root)?
 }
+fn forget_observation(mut b:Book,id:str,detach:bool) {
+    let saved:Vec<Series> = []
+    for g in b.observations {
+        if g.rows[0].run==id {continue}
+        let copy=g.clone()
+        if detach {for i in 0..copy.rows.len() {if copy.rows[i].parent==id {copy.rows[i].parent=""}}}
+        saved.push(move copy)
+    }
+    b.observations=move saved
+}
 fn remove_entry(mut b:Book,id:str) {
+    forget_observation(mut b,id,true)
     if b.matched {
         let saved:Vec<Series> = []
         for g in b.series {
@@ -201,7 +212,7 @@ fn delete_run(root:str,id:str,token:str) needs {std.sys.Fs,std.sys.Process} fail
     let writer=write_lock(root)?
     defer { std.sys.Fs.close(move writer) ?? () }
     let b=ledger(root)?
-    let known=if b.matched { index_of(b,id)!=NONE || tune_index(b,id)!=NONE } else { original_index(b,id)!=NONE }
+    let known=if b.matched { index_of(b,id)!=NONE || tune_index(b,id)!=NONE || observation(b,id)!=NONE } else { original_index(b,id)!=NONE }
     check(known || (active && !missing && regular_len("$path/log.jsonl")>0),"Unknown run")?
     if missing { check(!has(path) && b.key==token,"Stale confirmation")? }
     else { check(same_object(path,handle)?,"Run changed")?;inspect_run(path)? }

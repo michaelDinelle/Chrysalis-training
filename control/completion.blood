@@ -1,0 +1,284 @@
+namespace lab
+
+// Completion and promotion are independent. A study uses the same six scores,
+// clocks and row schema as a revision. Check jobs point back to their owner.
+const SCREEN5:str="screened-5"
+const SCREEN60:str="screened-60"
+const PILOT:str="pilot-5"
+const CHECKS:str="evaluation"
+fn validate_observation(b:Book,g:Series) fails {Problem} {
+    let r:view Row=g.rows[0]
+    let id=r.run.clone()
+    if r.status=="probe" {
+        let k=tune_index(b,id)
+        check(k!=NONE && b.post[k].state.recipe==V1_TEXT && b.post[k].state.stage=="base" && g.rows.len()==ARMS.len(),"Invalid frozen parent or partial probe")?
+        for i in 0..ARMS.len() {
+            let x:view Row=g.rows[i]
+            check(x.run==id && x.status=="probe" && x.protocol=="frozen-v1" && x.recipe==ARMS[i] && x.parent=="" &&
+                x.source=="runs/$id/probes/${ARMS[i]}" && x.record_at_entry=="" && x.checkpoint=="" && x.revision=="" &&
+                x.target_s=="" && x.targets=="-" && complete(x) && positive(x.diag_s),"Invalid frozen measurement")?
+        }
+        return
+    }
+    check(finite(timestamp(id)) && original_index(b,id)==NONE && index_of(b,id)==NONE && tune_index(b,id)==NONE &&
+        (r.parent=="" || (run_id(r.parent) && r.parent!=id)) && recipe_name(r.recipe) && r.revision=="" &&
+        r.record_at_entry=="" && r.engine!="","Invalid or duplicate observation $id")?
+    if r.status=="check" {
+        check(g.rows.len()==1 && r.protocol==CHECKS && r.checkpoint=="" && r.target_s=="" &&
+            r.val_bpb=="" && r.core=="" && r.math_bpb=="" && r.mmlu_bpb=="" && r.gsm8k_bpb=="" && r.humaneval_bpb=="" &&
+            positive(r.diag_s) && r.source=="runs/$id/source" && r.diag_state=="complete" && r.targets=="-","Invalid check $id")?
+        return
+    }
+    let short=r.protocol==SCREEN5 || r.protocol==PILOT
+    check(r.status=="study" && (short || r.protocol==SCREEN60 || r.protocol==OLD || r.protocol==FRESH) &&
+        g.rows.len()==(if short {1u64}else{4u64}),"Incomplete study $id")?
+    for i in 0..g.rows.len() {
+        let x:view Row=g.rows[i]
+        let h=H[i]
+        check(x.run==id && x.status==r.status && x.parent==r.parent && x.protocol==r.protocol && x.source==r.source &&
+            x.gpu==r.gpu && x.recipe==r.recipe && x.engine==r.engine && x.geometry==r.geometry && x.revision=="" &&
+            x.record_at_entry=="" && x.target_s=="$h" && complete(x) && positive(x.diag_s) &&
+            (short || positive(x.save_s)) && positive(x.previous_s) && decimal(x.previous_s)<h.to_f64() &&
+            decimal(x.seconds)>=h.to_f64() && decimal(x.wall_s)>=decimal(x.seconds) &&
+            integer(x.steps)>11 && integer(x.tokens)>0 && (x.targets=="-" || integer(x.targets)>0) &&
+            (x.checkpoint=="" || x.checkpoint==snapshot_dir("runs/$id",h,short)) &&
+            x.source==(if x.protocol==PILOT {"runs/$id"}else{"runs/$id/source"}),"Invalid study $id at $h")?
+        if i>0 {
+            let prev:view Row=g.rows[i-1u64]
+            check(decimal(prev.seconds)<=decimal(x.previous_s) && integer(prev.steps)<integer(x.steps) &&
+                integer(prev.tokens)<integer(x.tokens),"Nonmonotonic study $id")?
+        }
+    }
+}
+fn promote_observation(mut b:Book,g:Series) fails {Problem} {
+    let id=g.rows[0].run.clone()
+    let k=observation(b,id)
+    if k==NONE {return}
+    let archived:view Series=b.observations[k]
+    check(archived.rows.len()==g.rows.len(),"Wrong study duration")?
+    for i in 0..g.rows.len() {
+        let r=archived.rows[i].clone()
+        let row:view Row=g.rows[i]
+        r.status=row.status.clone();r.parent=row.parent.clone();r.revision=row.revision.clone()
+        check(r==row,"Refusing to change previously recorded evidence for $id")?
+    }
+    forget_observation(mut b,id,false)
+}
+fn endpoint(dir:str) -> str needs {std.sys.Fs} {
+    let text=std.text.trim(last_lines("$dir/log.jsonl",16384))
+    let at=std.text.rfind(text,"\n") ?? NONE
+    if at==NONE {text.clone()}else{text[at+1u64..text.len()].clone()}
+}
+fn transfer_summary(dir:str) -> str needs {std.sys.Fs} fails {Problem} {
+    let rows=std.text.split(plain_text("$dir/transfer-check.jsonl")?,"\n")
+    check(rows.len()==128*TRANSFER_SET.len(),"Incomplete transfer check")?
+    let scores:Vec<str> = []
+    for k in 0..TRANSFER_SET.len() {
+        let hits=0u64
+        for i in 0..128u64 {
+            let d=object(rows[k*128+i])
+            check(!d.is_empty() && field(d.root(),"task")==TRANSFER_SET[k] && num(d.root(),"i")==i.to_f64(),"Invalid transfer result")?
+            let .Some(hit)=d.root().get("passed") else {fail .Invalid {msg:"Missing transfer verdict"}}
+            let ok=hit.as_bool() ?? fail .Invalid {msg:"Invalid transfer verdict"}
+            if ok {hits+=1}
+        }
+        scores.push("${TRANSFER_SET[k]}=$hits/128")
+    }
+    std.text.join(scores," ")
+}
+fn check_receipt(dir:str,id:str,e:std.json.DocNode) -> Series needs {std.sys.Fs} fails {Problem} {
+    let parent=field(e,"parent")
+    let kind=field(e,"recipe")
+    check(field(e,"id")==id && field(e,"stage")=="check" && flag(e,"finished") && run_id(parent) &&
+        (kind=="parity" || kind=="transfer" || kind=="dev" || kind=="confirm"),"Invalid evaluation receipt $id")?
+    let desc=if kind=="transfer" {transfer_summary(dir)?}else if kind=="parity" {"Parity passed"}else{"Owner measurement · follow-$kind"}
+    Series {rows:[Row {run:id.clone(),parent:parent.clone(),status:"check",engine:"check",recipe:kind.clone(),
+        protocol:CHECKS,source:"runs/$id/source",description:desc.clone(),diag_s:compact_number(num(e,"elapsed")),
+        diag_state:"complete",usd_h:plain_text("$dir/usd_h")?}]}
+}
+fn screen_identity(recipe:str) -> (str,str) fails {Problem} {
+    let kind=recipe_field(recipe,"ENGINE")
+    let name=recipe_field(recipe,"RECIPE")
+    let secs=recipe_field(recipe,"CH_SECONDS")
+    check(recipe_field(recipe,"SCREEN")=="release" && recipe_name(name) &&
+        ((kind=="first" && std.text.starts_with(name,"first-") && secs=="300") ||
+         (kind=="native" && (secs=="300" || secs=="3600"))),"Invalid screened recipe")?
+    (kind,name)
+}
+fn screen_trace(dir:str,recipe:str) -> Trace needs {std.sys.Fs} fails {Problem} {
+    let _=screen_identity(recipe)?
+    let width=integer(recipe_field(recipe,"V3_BAG"))
+    check(width==1 || width==8,"Invalid screened bag width")?
+    measured_trace(plain_text("$dir/log.jsonl")?,Cohort {protocol:FRESH},integer(recipe_field(recipe,"CH_SECONDS")),width)?
+}
+fn screened_targets(path:str,kind:str,p:Crossing) -> str needs {std.sys.Fs} fails {Problem} {
+    if kind=="first" {
+        let meta=object(plain_text("$path/meta.json")?)
+        check(!meta.is_empty() && uint(meta.root(),"step")==p.step && uint(meta.root(),"tokens_seen")==p.slots,"Wrong V1 snapshot")?
+        return "${uint(meta.root(),"targets")}"
+    }
+    let fields=std.text.split(plain_text("$path/exposure")?," ")
+    check(fields.len()==4 && integer(fields[0])==p.step && fields[3]=="1","Wrong exposure receipt")?
+    fields[1].clone()
+}
+fn study(root:str,id:str) -> Series needs {std.sys.Fs} fails {Problem} {
+    let dir="$root/runs/$id"
+    let pilot=has("$dir/times")
+    let opts=plain_text(if pilot {"$dir/recipe.env"}else{"$dir/source/recipe.env"})?
+    let screened=recipe_field(opts,"SCREEN")=="release"
+    let cfg=object(optional_text("$dir/settings.json"))
+    let kind=if pilot {"pilot"}else{recipe_field(opts,"ENGINE")}
+    let name=if pilot {"pilot-${id[17..23]}"}else{recipe_field(opts,"RECIPE")}
+    let seconds=if pilot {300u64}else if screened {integer(recipe_field(opts,"CH_SECONDS"))}else{3600u64}
+    let proto=if pilot {PILOT.clone()}else if screened {if seconds==300 {SCREEN5.clone()}else{SCREEN60.clone()}}else{
+        let raw=plain_text("$dir/log.jsonl")?
+        let start=object(raw[0..(std.text.find(raw,"\n") ?? 0u64)])
+        check(!start.is_empty(),"Invalid start $id")?
+        field(start.root(),"protocol")
+    }
+    let cohort_id=Cohort {protocol:proto.clone()}
+    let tr=if screened {screen_trace(dir,opts)?}else if pilot {
+        measured_trace(plain_text("$dir/log.jsonl")?,cohort_id,300,0)?
+    }else{trace(dir,cohort_id)?}
+    let geometry=if !pilot && !screened {
+        let _=identify(opts)?
+        let v=object(recipe_map(opts))
+        geom(kind,v.root(),tr.params)
+    }else{
+        let n=integer(recipe_field(opts,"CH_EXPERTS"))
+        let layers=integer(recipe_field(opts,"CH_LAYERS"))
+        let width=integer(recipe_field(opts,"CH_WIDTH"))
+        let top=integer(recipe_field(opts,"CH_MOE_K"))
+        check(layers>0 && width>0 && (n==0 || (top>0 && top<=n)),"Invalid pilot geometry")?
+        let mix=if n==0 {"dense"}else{"MoE $top/$n"}
+        "${layers}L × ${width}d · $mix · ${fix(tr.params.to_f64()/1e6,1)}M"
+    }
+    let out=measured_rows(root,id,tr,cohort_id,kind,name,geometry,false)?
+    for i in 0..out.rows.len() {
+        let r=out.rows[i].clone()
+        r.status="study";r.revision=""
+        let path="$root/${r.checkpoint}"
+        let file=if kind=="first" || std.text.starts_with(kind,"historical-") {"model.safetensors"}else if kind=="nanochat-d6" {"model.pt"}else{"model"}
+        if !has("$path/$file") && !has(packed("$path/$file")) {r.checkpoint=""}
+        if !cfg.is_empty() {r.parent=field(cfg.root(),"parent")}
+        if pilot {
+            check(!cfg.is_empty(),"Missing pilot settings")?
+            r.source="runs/$id";r.gpu=field(cfg.root(),"gpu")
+            if num(cfg.root(),"usd_h")>0.0 {r.usd_h=compact_number(num(cfg.root(),"usd_h"))}
+        }
+        if screened {r.targets=screened_targets(path,kind,tr.points[i])?}
+        out.rows[i]=move r
+    }
+    out
+}
+
+// Frozen interventions belong to the measured 20B owner. No new run,
+// training clock, checkpoint or revision is created.
+const ARMS:[str;10]=["control","memory","bigrams","pointer","experts","depth","local","norm","attention","delta"]
+fn frozen_probes(root:str,b:Book,id:str) -> Series needs {std.sys.Fs} fails {Problem} {
+    let k=tune_index(b,id)
+    check(k!=NONE && b.post[k].state.recipe==V1_TEXT,"Missing 20B owner")?
+    let owner:view PostRecord=b.post[k]
+    let scores=Series {}
+    for arm in ARMS {
+        let src="runs/$id/probes/$arm"
+        let xs=score_fields("$root/$src")?
+        let seconds=plain_text("$root/$src/eval.seconds")?
+        let r=Row {run:id.clone(),status:"probe",protocol:"frozen-v1",recipe:arm.clone(),engine:"first",
+            source:src.clone(),diag_state:"complete",diag_s:seconds.clone(),gpu:GPU,steps:"${owner.state.step}",
+            description:"Frozen 20B V1 · inference intervention",val_bpb:xs[0].clone(),core:xs[1].clone(),mmlu_bpb:xs[2].clone(),
+            gsm8k_bpb:xs[3].clone(),math_bpb:xs[4].clone(),humaneval_bpb:xs[5].clone()}
+        if arm=="control" {
+            let n=owner.validation.len()
+            let m=owner.checks.len()
+            check(n>0 && m>0 && owner.validation[n-1].step==owner.state.step &&
+                owner.validation[n-1].bpb==decimal(r.val_bpb) && owner.checks[m-1].diagnostics.len()==5,"Wrong control checkpoint")?
+            for j in 0..5u64 {check(owner.checks[m-1].diagnostics[j]==decimal(xs[j+1]),"Frozen control mismatch")?}
+        }
+        scores.rows.push(move r)
+    }
+    scores
+}
+// No names or scores come from a directory scan in any reader. The scan is
+// reserved for an explicit repair or to detect a missing write during audit.
+fn append_completion(root:str,mut book:Book,id:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    check(run_id(id) && book.matched && observation(book,id)==NONE,"Invalid or duplicate completion $id")?
+    if tune_index(book,id)!=NONE && has("$root/runs/$id/probes") {
+        let g=frozen_probes(root,book,id)?
+        book.observations.push(move g)
+        return
+    }
+    check(!recorded(book,id),"Already recorded $id")?
+    let dir="$root/runs/$id"
+    directory(dir)?
+    let d=object(endpoint(dir))
+    check(!d.is_empty(),"Missing endpoint $id")?
+    let e=d.root()
+    if flag(e,"finished") && field(e,"stage")!="check" {append_post(root,id,mut book)?;return}
+    let g=if field(e,"stage")=="check" {check_receipt(dir,id,e)?}else{study(root,id)?}
+    validate_observation(book,g)?
+    book.observations.push(move g)
+}
+fn record_completion(root:str,id:str) needs {std.sys.Fs,std.sys.Process} fails {Problem,std.sys.IoError} {
+    let lock=write_lock(root)?
+    defer {std.sys.Fs.close(move lock) ?? ()}
+    let b=ledger(root)?
+    append_completion(root,mut b,id)?
+    install(root,b,"")?
+}
+fn missing_completions(root:str,book:Book) -> Vec<str> needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let ids:Vec<str> = []
+    if !has("$root/runs") {return ids}
+    for id in listing("$root/runs")? {
+        if !run_id(id) {continue}
+        let dir="$root/runs/$id"
+        if recorded(book,id) {
+            if tune_index(book,id)!=NONE && observation(book,id)==NONE && has("$dir/probes") {ids.push(id.clone())}
+            continue
+        }
+        directory(dir)?
+        let doc=object(endpoint(dir))
+        if doc.is_empty() {continue}
+        let end=doc.root()
+        if flag(end,"finished") || (field(end,"event")=="done" &&
+            (has("$dir/scores") || has("$dir/final/scores") || has("$dir/at-3600/scores"))) {ids.push(id.clone())}
+    }
+    ids
+}
+fn reconcile(root:str,mode:str) needs {std.sys.Process,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    check(mode=="check" || mode=="write","Expected reconcile check or write")?
+    let lease=trial_file(root)?
+    defer {std.sys.Fs.close(move lease) ?? ()}
+    std.sys.Fs.lock(lease,.ExclusiveNonBlocking)?
+    let lock=write_lock(root)?
+    defer {std.sys.Fs.close(move lock) ?? ()}
+    let b=ledger(root)?
+    let ids=missing_completions(root,b)?
+    for id in ids {
+        try {append_completion(root,mut b,id)?} catch {
+            Problem.Invalid {msg}=>fail .Invalid {msg:"$id · $msg"}
+            err=>fail err
+        }
+    }
+    if !ids.is_empty() {
+        let _=parse_table(dump(b))?
+        if mode=="write" {install(root,b,"")?}
+    }
+    log_line("$mode · ${ids.len()} missing completions · ${b.observations.len()} unranked groups total")?
+}
+fn audit_completions(root:str,b:Book) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let missing=missing_completions(root,b)?
+    check(missing.is_empty(),"Unrecorded completed runs · ${std.text.join(missing," ")}")?
+    for g in b.observations {
+        let r:view Row=g.rows[0]
+        let id=r.run.clone()
+        let dir="$root/runs/$id"
+        let doc=object(endpoint(dir))
+        check(!doc.is_empty(),"Missing evidence $id")?
+        let observed=if r.status=="probe" {frozen_probes(root,b,id)?}else if r.status=="check" {check_receipt(dir,id,doc.root())?}else{study(root,id)?}
+        if r.parent=="" && !recorded(b,observed.rows[0].parent) {
+            for i in 0..observed.rows.len() {observed.rows[i].parent=""}
+        }
+        check(observed.rows==g.rows,"Results disagree with evidence $id")?
+    }
+}

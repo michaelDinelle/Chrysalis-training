@@ -129,7 +129,8 @@ fn dispatch(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.s
         check(usd>0.0,"Supply HOURLY_USD or capture a provider quote")?
         log_line(compact_number(usd))?;return
     }
-    if a=="audit" && n==1 {audit_recordings(home)?;audit_post(home)?;check_pages(home,ledger(home)?)?;return}
+    if a=="reconcile" && n==2 {reconcile(home,args[1])?;return}
+    if a=="audit" && n==1 {audit_completions(home,ledger(home)?)?;audit_recordings(home)?;audit_post(home)?;check_pages(home,ledger(home)?)?;return}
     if a=="policy-parent" && n==1 {
         let b=ledger(home)?
         let i=choose_private(b,true)?
@@ -182,8 +183,10 @@ fn dispatch(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.s
     if a=="run" || a=="eval" {
         check_terminal()?
         let retry=a=="eval"
-        check((retry && n==2) || (!retry && ((n==3 && historical(args[1])) || (n==4 && native_mode(args[1])))),"Expected run ENGINE ID [SOURCE] or eval ID")?
+        check((retry && n==2) || (!retry && ((n==3 && historical(args[1])) || (n==4 && (native_mode(args[1]) || args[1]=="screened")))),"Expected run ENGINE ID [SOURCE] or eval ID")?
         check(std.sys.Process.self_path()?=="$home/lab","Use the checkout's own controller")?
+        let gpu=guard_generation(home)?
+        defer {std.sys.Fs.close(move gpu) ?? ()}
         if retry {measure(home,"",args[1],"",true)?}
         else {measure(home,args[1],args[2],if n==4 {args[3]}else{""},false)?}
         return

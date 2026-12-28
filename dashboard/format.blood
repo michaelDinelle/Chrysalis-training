@@ -87,8 +87,14 @@ fn dur(t: f64) -> str {
     else if n >= 3600 { "${n/3600}h ${two(n/60%60)}m" }
     else { "${n/60}m ${two(n%60)}s" }
 }
+fn brief_run(k:str) -> bool {k=="standalone" || k=="pilot-5" || k=="screened-5"}
 fn dataset(k: str) -> str {
     if k == "standalone" { "Original · 5 min" }
+    else if k == "pilot-5" { "Early pilots · 5 min" }
+    else if k == "screened-5" { "Screened studies · 5 min" }
+    else if k == "screened-60" { "Screened studies · 1 h" }
+    else if k == "study-fresh-60-v4" { "Fresh studies · 1 h" }
+    else if k == "study-causal-60-v1" { "Previous studies · 1 h" }
     else if k == "fresh-60-v4" { "Fresh data · 1 h" }
     else if k == "causal-60-v1" { "Previous data · 1 h" }
     else if k == "" { "Preparing" } else { esc(k) }
