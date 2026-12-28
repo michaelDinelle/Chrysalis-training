@@ -341,7 +341,7 @@ fn sample_details(s:std.json.DocNode) -> str {
     let .Some(weights)=a.get("sources") else {return ""}
     let seen=num(s,"seen")
     if !(seen>0.0) || weights.len()!=4 {return ""}
-    let names=if rl {["GSM8K training","MATH training","",""]}else{["Original solutions","Variants","Conversation & QA",if field(s,"recipe")=="mixed" || field(s,"recipe")=="joint" || std.text.starts_with(field(s,"recipe"),"v4-mixed-u") {"Fresh continuations"}else if field(s,"recipe")=="rank" {"Answer groups"}else{"Explanations"}]}
+    let names=if rl {["GSM8K training","MATH training","",""]}else{["Original solutions","Variants","Conversation & QA",if field(s,"recipe")=="mixed" || field(s,"recipe")=="joint" || std.text.starts_with(field(s,"recipe"),"v4-") {"Fresh continuations"}else if field(s,"recipe")=="rank" {"Answer groups"}else{"Explanations"}]}
     let colors=["#ec6799","#5da4f9","#4bcbad","#b098fd"]
     let parts=""
     let stats=""

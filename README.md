@@ -200,6 +200,26 @@ make verify
 Setup prepares pinned inputs and compiles the [Blood controller](main.blood) and [CUDA kernels](native). The stream builder resumes completed sources. Allow space for original and protected packs plus checkpoints. The [build](v1/fla.sh) uses pinned FLA and Triton ahead of time and uses PyTorch headers for seed compatibility. The V1 worker runs Blood and CUDA without a Python or PyTorch runtime. No setup command starts training.
 
 <details>
+<summary><strong>V4 post-training on the frozen 20B base</strong></summary>
+
+Use the existing screened V1 checkpoint on the rental. The V4 prefix ends after a complete optimizer update. The controller keeps the complete mixed data order and original learning-rate clock. The four evaluation marks track progress through the shorter stage. The last weights are a first-class parent for RL.
+
+| Operation | Command |
+| --- | --- |
+| Inspect the exact training plan on CPU | `./lab sft-plan BASE_ID v4-mixed-u1503` |
+| Train and save the prefix | `bash post/run.sh sft BASE_ID v4-mixed-u1503` |
+| Verify the saved weights | `bash post/run.sh validate SFT_ID final` |
+| Run the matched policy stage | `bash post/run.sh rl SFT_ID long8` |
+| Reallocate fresh draws from training outcomes | `bash post/run.sh rl RL_ID focused8` |
+| Inspect the private retention-constrained candidate | `./lab candidate BASE_ID v4` |
+
+The base in this campaign is `20261227T173012Z-95b8eb`. Use the run ID returned by each stage. Each command is independent. For learning-rate controls use `v4-half-u1503` or `v4-quarter-u1503`. The `v4-cover-u1503` treatment replaces some replay examples with length-matched examples from previously absent domains. It preserves packed positions, response weights and instruction examples. `v4-coverhalf-u1503` also halves the learning rate.
+
+V4 selection requires all four complete evaluations and a terminal validation BPB of at most 0.645. Among eligible candidates, the highest equal-task mean of the eight private accuracies wins, with ties retaining the earlier candidate. CORE and the reference BPBs are diagnostics. The existing public release, its one-time freeze and the one-hour research ranking remain separate.
+
+</details>
+
+<details>
 <summary><strong>Release commands</strong></summary>
 
 Run each step explicitly in an interactive terminal. Pass the emitted run ID to the next operation.

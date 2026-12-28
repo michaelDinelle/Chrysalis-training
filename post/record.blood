@@ -60,7 +60,13 @@ fn pick_post(b:Book,base:u64,v4:bool) -> u64 fails {Problem} {
         let s:view TuneState=p.state
         if (s.stage!="sft" && s.stage!="rl") || !s.finished || p.checks.len()!=4 ||
             p.validation.len()!=4 || release_origin(b,s.id)!=base {continue}
-        if v4_branch(b,i)!=v4 || (v4 && p.validation[3].bpb>0.645) {continue}
+        if v4_branch(b,i)!=v4 {continue}
+        if v4 {
+            if !(p.validation[3].bpb>0.0 && p.validation[3].bpb<=0.645) {continue}
+            let complete=true
+            for q in p.checks {if q.diagnostics.len()!=5 || !q.finished {complete=false}}
+            if !complete {continue}
+        }
         let q:view Probe=p.checks[3]
         if !q.finished || q.ordinal!=4 || q.step!=s.step || q.examples!=s.total || p.validation[3].step!=s.step {continue}
         validate_scores(q.scores,false)?
@@ -70,9 +76,9 @@ fn pick_post(b:Book,base:u64,v4:bool) -> u64 fails {Problem} {
     }
     best
 }
-fn print_candidate(root:str,id:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+fn print_candidate(root:str,id:str,v4:bool) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let b=ledger(root)?
-    let best=private_pick(b,tune_index(b,id))?
+    let best=pick_post(b,tune_index(b,id),v4)?
     check(best!=NONE,"No complete private candidate")?
     check_post_files(root,b.post[best])?
     log_line(b.post[best].state.id)?

@@ -43,7 +43,7 @@ else
 fi
 case "$stage/$recipe" in
     validate/*|measure/*) [[ $recipe == final || $recipe =~ ^[1-9][0-9]{1,4}m?$ ]] || usage ;;
-    sft/v4-mixed-u*) [[ $recipe =~ ^v4-mixed-u[1-9][0-9]*$ ]] || usage ;;
+    sft/v4-*) [[ $recipe =~ ^v4-(mixed|cover|half|coverhalf|quarter)-u[1-9][0-9]*$ ]] || usage ;;
     base/v1|base/v1-text|sft/broad|sft/concise|sft/practice|sft/balanced|sft/mixed|sft/transfer|sft/joint|sft/rank|rl/loo8|rl/long8|rl/focused8|dev/greedy|bench/frozen|check/parity) ;;
     *) usage ;;
 esac
@@ -89,7 +89,8 @@ else
         diff -qr "$base/source/v1" v1
         env_args+=("CH_RESUME=$checkpoint" CH_OBSERVATIONS=5)
         if [[ $stage == rl ]];then env_args+=("CH_POLICY_REF=$checkpoint");fi
-        if [[ $recipe == mixed || $recipe == joint || $recipe == v4-mixed-u* ]];then ./lab verify;fi
+        if [[ $recipe == mixed || $recipe == joint || $recipe == v4-* ]];then ./lab verify;fi
+        if [[ $recipe == v4-cover* ]];then ./lab verify-stock;fi
         # Account for the rolling pair and a third generation in staging.
         # The final weights link to the last generation after validation.
         free=$(df -PB1 . |awk 'END{print $4}')

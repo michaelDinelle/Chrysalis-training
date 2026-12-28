@@ -101,7 +101,8 @@ fn dispatch(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.s
         log_line(compact_number(usd))?;return
     }
     if a=="audit" && n==1 {audit_recordings(home)?;audit_post(home)?;check_pages(home,ledger(home)?)?;return}
-    if a=="candidate" && n==2 {print_candidate(home,args[1])?;return}
+    if a=="candidate" && (n==2 || (n==3 && args[2]=="v4")) {print_candidate(home,args[1],n==3)?;return}
+    if a=="sft-plan" && n==3 {inspect_sft(home,args[1],args[2])?;return}
     if a=="retire-post" && n==2 {check_terminal()?;retire_post(home,args[1])?;return}
     if a=="record-post" && n==2 {check_terminal()?;collect_post(home,args[1])?;return}
     if a=="chart" && n==2 {std.sys.Stdio.write_out(release_chart(ledger(home)?,args[1],plain_text("$home/dashboard/logo.svg")?)?)?;return}
@@ -141,6 +142,43 @@ fn dispatch(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.s
         if args[1]!="check" {check_terminal()?}
         verify_inputs(home,home)?
         review(home,a,args[1],args.slice(2,n))?
+        return
+    }
+    if a=="compact-snapshots" && n==2 {
+        check_terminal()?
+        let lease=trial_file(home)?
+        defer {std.sys.Fs.close(move lease) ?? ()}
+        std.sys.Fs.lock(lease,.ExclusiveNonBlocking)?
+        let lock=write_lock(home)?
+        defer {std.sys.Fs.close(move lock) ?? ()}
+        let b=ledger(home)?
+        let j=index_of(b,args[1])
+        check(j!=NONE && run_id(args[1]),"Unknown revision")?
+        let g:view Series=b.series[j]
+        let r:view Row=g.rows[0]
+        check(r.status=="revision" && (r.engine=="historical-v2" || native_mode(r.engine)),
+              "Only archive inactive research weights with supported restoration")?
+        audit_recordings(home)?
+        let freed=0u64
+        for i in 0..3u64 {
+            let row:view Row=g.rows[i]
+            if row.checkpoint=="" {continue}
+            let dir=available(home,row)?
+            for part in required_parts(home,row)? {
+                let file="$dir/$part"
+                if part=="meta.json" || !has(file) || has(packed(file)) {continue}
+                let st=plain_file(file)?
+                if st.nlink!=1 {continue}
+                let size=pack_verified(file)?
+                if size<st.len {
+                    std.sys.Fs.remove(file)?
+                    freed+=st.len-size
+                }else {std.sys.Fs.remove(packed(file))?}
+            }
+            let _=available(home,row)?
+        }
+        audit_recordings(home)?
+        log_line("Verified lossless savings $freed")?
         return
     }
     if a=="release-study" && n==2 {

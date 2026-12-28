@@ -173,7 +173,7 @@ fn continuation(mut d:Collection,body:[u16]) fails {Problem} {
     d.words.push(0)
     d.order.push(TuneSample {source:3,start:begin,response:1u64+body.len()/4u64,n:body.len()+2u64})
 }
-fn add_continuations(root:str,id:str,t:Lexicon,mut d:Collection)
+fn add_continuations(root:str,id:str,t:Lexicon,mut d:Collection,cover:bool)
     needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     let cache="$root/.cache/post"
     let receipt=question_report(root,RELEASE)?
@@ -195,6 +195,7 @@ fn add_continuations(root:str,id:str,t:Lexicon,mut d:Collection)
     add_holdout(root,t,mut g,true)?
     guard_prompts(mut g,"$cache/rl.jsonl")?
     guard_prompts(mut g,"$cache/dev.jsonl")?
+    let replay_start=d.order.len()
     let cursor_sum=0u64
     let span=row_span(PHASE[ph])
     for i in 0..pools.len() {
@@ -205,36 +206,99 @@ fn add_continuations(root:str,id:str,t:Lexicon,mut d:Collection)
         let bytes=plain_file(path)?.len
         check(bytes%(span*2u64)==0,"Short bag file")?
         let begin=check_tail(bytes/(span*2u64),used)?*span*2u64
-        let block=std.bytes.Bytes.with_capacity(bytes-begin)
-        let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
-        defer {std.sys.Fs.close(move fd) ?? ()}
-        exactly(fd,begin,bytes-begin,mut block)?
-        let ids=words_le(block.view_of())?
         let before=d.order.len()
-        for row in 0..ids.len()/span {
-            let first=row*span
-            let stop=first+span
-            check(ids[first]==0,"Broken document boundary")?
-            while first<stop {
-                let end=first+1u64
-                while end<stop && ids[end]!=0 {end+=1}
-                // A real following BOS establishes the end of this document.
-                if end==stop {break}
-                let start=first+1u64
-                if start<end && ids[start]==3 {
-                    while start<end && ids[start]!=4 {start+=1}
-                    start+=1
-                }
-                if end>=start+96u64 && end<=start+2046u64 && !prompt_overlap(t,idx,ids.slice(first,end)) {
-                    let body=ids.slice(start,end)
-                    if !token_match(mut g,body,false)? && !text_match(mut g,decoded(t,body,true),0)? {
-                        continuation(mut d,body)?
-                    }
-                }
-                first=end
-            }
-        }
+        collect_replay(path,begin,bytes,span,t,idx,mut g,mut d)?
+        for j in before..d.order.len() {d.order[j].domain=i}
         check(d.order.len()>before,"No eligible continuations from ${pools[i].key}")?
     }
     check(cursor_sum==expected*128u64,"Incorrect saved sampler cursor total")?
+    if cover {
+        check(complete && ph==1 && uint(meta.root(),"targets")==TEXT_BUDGET,"Require the final V1 sampler")?
+        let _=stock_screened(root)?
+        cover_domains(root,pools,raw,t,idx,mut g,mut d,replay_start)?
+    }
+}
+
+fn collect_replay(path:str,begin:u64,bytes:u64,span:u64,t:Lexicon,idx:Screen,mut g:Guard,mut d:Collection)
+    needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    check(bytes>begin && (bytes-begin)%(2u64*span)==0,"Partial replay source")?
+    let block=std.bytes.Bytes.with_capacity(bytes-begin)
+    let fd=std.sys.Fs.open(path,.ReadNonBlockNoFollow)?
+    defer {std.sys.Fs.close(move fd) ?? ()}
+    exactly(fd,begin,bytes-begin,mut block)?
+    let ids=words_le(block.view_of())?
+    for row in 0..ids.len()/span {
+        let first=row*span
+        let stop=first+span
+        check(ids[first]==0,"Broken document boundary")?
+        while first<stop {
+            let end=first+1u64
+            while end<stop && ids[end]!=0 {end+=1}
+            // A real following BOS establishes the end of this document.
+            if end==stop {break}
+            let start=first+1u64
+            if start<end && ids[start]==3 {
+                while start<end && ids[start]!=4 {start+=1}
+                start+=1
+            }
+            if end>=start+96u64 && end<=start+2046u64 && !prompt_overlap(t,idx,ids.slice(first,end)) {
+                let body=ids.slice(start,end)
+                if !token_match(mut g,body,false)? && !text_match(mut g,decoded(t,body,true),0)? {
+                    continuation(mut d,body)?
+                }
+            }
+            first=end
+        }
+    }
+}
+fn unused_tail(used:u64,primary:u64,extra:u64) -> u64 fails {Problem} {
+    check(used<=primary+extra,"Sampler exceeds verified supply")?
+    if used>primary {used-primary}else{0}
+}
+// Substitute complete, screened examples at the identical length. Pack
+// boundaries, supervised text, shuffle seed and response weights stay fixed.
+fn cover_domains(root:str,pools:Vec<Pool>,sampler:[u8],t:Lexicon,idx:Screen,mut g:Guard,
+    mut d:Collection,start:u64) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    let bins:Vec<Vec<u64>> = []
+    for _ in 0..2049u64 {bins.push([])}
+    let counts=[0u64;20]
+    for i in start..d.order.len() {
+        counts[d.order[i].domain]+=1
+        bins[d.order[i].n].push(i)
+    }
+    for i in 0..bins.len() {shuffle_tuning(mut bins[i],1887u64+i)}
+    let quota=(d.order.len()-start)/pools.len()
+    for k in 0..pools.len() {
+        if pools[k].mix[1]>0 {continue}
+        let candidates=Collection {}
+        for p in 2..4u64 {
+            let key="${pools[k].key}/${PHASE[p]}.bin"
+            let path="$root/.cache/production/extra/$key"
+            let used=std.bytes.load_u64_le(sampler,16u64+8u64*(20u64*p+k))
+            let primary=plain_file("$root/data/v4/$key")?.len
+            let extra=plain_file(path)?.len
+            let span=row_span(PHASE[p])
+            let width=span*2u64
+            check(primary%width==0 && extra%width==0,"Invalid phase extension")?
+            let lo=unused_tail(used,primary/width,extra/width)?*width
+            if lo<extra {collect_replay(path,lo,extra,span,t,idx,mut g,mut candidates)?}
+        }
+        shuffle_tuning(mut candidates.order,21563u64+k)
+        for x in candidates.order {
+            if counts[k]>=quota {break}
+            while !bins[x.n].is_empty() {
+                let i=bins[x.n].pop() ?? NONE
+                check(i>=start && i<d.order.len(),"Missing donor")?
+                let old=d.order[i].domain
+                if counts[old]<=1 {continue}
+                check(d.order[i].response==x.response && d.order[i].source==3,"Different supervision geometry")?
+                let dst=d.order[i].start
+                for j in 0..x.n {d.words[dst+j]=candidates.words[x.start+j]}
+                counts[old]-=1;counts[k]+=1;d.order[i].domain=k
+                break
+            }
+        }
+        check(counts[k]>0,"Missing screened replay domain")?
+    }
+    for n in counts {check(n>0,"Replay lost a source")?}
 }

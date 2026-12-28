@@ -31,7 +31,7 @@ pub service Post {
 }
 
 const TUNE_BATCH:u64=16384
-struct TuneSample { source:u64, start:u64, response:u64, n:u64 }
+struct TuneSample { domain:u64=NONE, source:u64, start:u64, response:u64, n:u64 }
 struct Collection { words:Vec<u16> = [], order:Vec<TuneSample> = [],alternatives:Vec<Alternative> = [] }
 fn read_pack(mut d:Collection,path:str,source:u64,repeats:u64) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     if repeats==0 {return}
@@ -53,17 +53,23 @@ fn read_pack(mut d:Collection,path:str,source:u64,repeats:u64) needs {std.sys.Fs
 // The first four counts refer to the original solutions, variants, general
 // QA and long explanations. Supplemental sets retain their original order.
 struct SftRecipe {
-    stop:u64=0,copies:[u64;4],peak:f64,steps:bool=false,transfer:bool=false,balanced:bool=false,
+    cover:bool=false,stop:u64=0,copies:[u64;4],peak:f64,steps:bool=false,transfer:bool=false,balanced:bool=false,
     dialogue:bool=false,continuations:bool=false,rank:bool=false
 }
 fn sft_recipe(name:str) -> SftRecipe fails {Problem} {
     let main=[4u64,1u64,1u64,0u64]
     let fine=[1u64,0u64,1u64,0u64]
-    if std.text.starts_with(name,"v4-mixed-u") {
-        let tail=std.text.strip_prefix(name,"v4-mixed-u") ?? ""
-        let stop=natural(tail)?
-        check(stop>0 && tail=="$stop","Expected a positive update limit")?
-        return SftRecipe {copies:main,peak:0.000055,steps:true,balanced:true,continuations:true,stop}
+    if std.text.starts_with(name,"v4-") {
+        let fields=std.text.split(name,"-u")
+        check(fields.len()==2,"Expected a V4 branch and update count")?
+        let stop=natural(fields[1])?
+        check(stop>0 && fields[1]=="$stop","Expected a positive update limit")?
+        let half=fields[0]=="v4-half" || fields[0]=="v4-coverhalf"
+        let cover=fields[0]=="v4-cover" || fields[0]=="v4-coverhalf"
+        let quarter=fields[0]=="v4-quarter"
+        check(fields[0]=="v4-mixed" || half || cover || quarter,"Unknown V4 treatment")?
+        let scale=if half {0.5}else if quarter {0.25}else{1.0}
+        return SftRecipe {copies:main,peak:0.000055*scale,steps:true,balanced:true,continuations:true,stop,cover}
     }
     match name {
         "broad"=>SftRecipe {copies:[2u64,1u64,1u64,1u64],peak:0.00018}
@@ -338,7 +344,7 @@ fn training_stream(root:str,parent:str,name:str,t:Lexicon) -> Collection needs {
     let d=training_data(dir,name)?
     if plan.rank || plan.continuations {
         if plan.rank {training_options(t,dir,mut d)?}
-        else {add_continuations(root,parent,t,mut d)?}
+        else {add_continuations(root,parent,t,mut d,plan.cover)?}
         shuffle_tuning(mut d.order,d.words.len())
     }
     d
@@ -365,6 +371,40 @@ fn sft_lr(peak:f64,seen:u64,full:u64) -> f64 {
     let p=seen.to_f64()/full.to_f64()
     peak*minf(1.0,0.02+p/0.035)*(1.0-0.9*maxf(0.0,(p-0.35)/0.65))
 }
+// Accounting only. Each packed update is normalized independently by CUDA.
+// Mean weight share describes the loss coefficient, not a gradient norm.
+fn inspect_sft(root:str,id:str,name:str) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let b=ledger(root)?
+    let i=tune_index(b,id)
+    let p=sft_recipe(name)?
+    check(i!=NONE && b.post[i].state.recipe==V1_TEXT && p.stop>0 && p.continuations,"Need a frozen base and a V4 prefix")?
+    let d=training_stream(root,id,name,lexicon(root)?)?
+    let limit=sft_limit(d.order,p.stop)?
+    let at=0u64;let slots=0u64;let targets=0u64
+    let by_source=Vec.filled(20u64,0u64)
+    let anchor=0u64;let effective=0.0f64
+    for _ in 0..p.stop {
+        let end=pack_end(d.order,at)?
+        let total=0.0f64;let replay=0.0f64
+        for j in at..end {
+            let r:view TuneSample=d.order[j]
+            let y=r.n-r.response
+            let w=answer_mass(p.balanced,y).to_f64()*y.to_f64()
+            total+=w;slots+=r.n;targets+=y
+            if r.source==3 {
+                check(r.domain<20,"Unknown replay source")?
+                by_source[r.domain]+=1;anchor+=y;replay+=w
+            }
+        }
+        check(total>0.0,"Blank SFT update")?
+        effective+=replay/total
+        at=end
+    }
+    if p.cover {for n in by_source {check(n>0,"Requested domain absent from SFT prefix")?}}
+    log_line("$name updates=${p.stop} examples=$limit/${d.order.len()} slots=$slots targets=$targets lr=${sft_lr(p.peak,at,d.order.len())}")?
+    log_line("Replay targets=$anchor mean_loss_share=${effective/p.stop.to_f64()} domains=${json(by_source)}")?
+}
+
 fn supervised(root:str,dir:str,out:str,mut st:TuneState,mode:u64) needs {Post,std.sys.Clock,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let t=lexicon(root)?
     let plan=sft_recipe(st.recipe)?

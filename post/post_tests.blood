@@ -596,7 +596,7 @@ test "check continuation screening and consume only verified unused rows when an
     provide {std.sys.Host} {
         if std.sys.Env.var("CH_POST_DATA") is .Some(root) && std.sys.Env.var("CH_CONTINUATION_BASE") is .Some(parent) {
             let d=Collection {}
-            add_continuations(root,parent,lexicon(root)?,mut d)?
+            add_continuations(root,parent,lexicon(root)?,mut d,false)?
             assert !d.order.is_empty()
             let total=0u64
             for r in d.order {
@@ -842,6 +842,23 @@ test "public grading closes one production family while preserving the independe
     b.post.push(p)
     assert try {ungraded_candidate(b,rid(5))?;false} catch {_=>true}
     assert release_origin(b,rid(6))==2 && release_origin(b,rid(2))==0
+    let next=b.post[3].clone()
+    next.state.id=rid(7);next.state.recipe="v4-mixed-u1503"
+    for j in 0..4u64 {next.checks[j].diagnostics=[0.4,1.0,1.0,1.0,1.0]}
+    next.validation[3].bpb=0.646
+    b.post.push(next.clone())
+    assert pick_post(b,2,true)?==NONE
+    b.post[6].validation[3].bpb=0.645
+    assert pick_post(b,2,true)?==6 && private_pick(b,2)?==4
+    let child=next.clone()
+    child.state.stage="rl";child.state.recipe="long8";child.state.parent=rid(7);child.state.id=rid(8)
+    child.validation[3].bpb=0.639
+    child.checks[3].diagnostics[0]=0.99
+    b.post.push(child)
+    assert pick_post(b,2,true)?==6
+    b.post[7].checks[3].scores[0].hits+=1
+    assert pick_post(b,2,true)?==7 && private_pick(b,2)?==4
+    assert try {ungraded_candidate(b,rid(8))?;false} catch {_=>true}
     let doc=public_table(b)
     assert std.text.contains(doc,"20B eligible targets") && std.text.contains(doc,"Earlier frozen comparisons")
     assert std.text.contains(doc,rid(6)) && std.text.contains(doc,rid(2))
@@ -893,6 +910,47 @@ test "historical mixed replay validates every original batch, mask and learning 
                 if tick==1503 {assert seen==limit && slots==24360582 && targets==16611045;break}
             }
             assert tick==1503
+        }
+    }
+}
+test "additional replay sources cannot wrap or use pretraining rows" {
+    assert unused_tail(80,100,20)?==0
+    assert unused_tail(107,100,20)?==7
+    assert unused_tail(120,100,20)?==20
+    assert try {let _=unused_tail(121,100,20)?;false} catch {_=>true}
+    let full=sft_recipe("v4-mixed-u1503")?
+    let half=sft_recipe("v4-half-u1503")?
+    let covered=sft_recipe("v4-cover-u1503")?
+    let both=sft_recipe("v4-coverhalf-u1503")?
+    assert full.peak==2.0*half.peak && !half.cover && covered.cover && both.cover && half.peak==both.peak
+    assert full.peak==covered.peak && full.copies==covered.copies
+}
+test "replay coverage preserves every non-replay token and every loss weight" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_POST_DATA") is .Some(root) && std.sys.Env.var("CH_CONTINUATION_BASE") is .Some(id) {
+            let t=lexicon(root)?
+            let original=training_stream(root,id,"v4-mixed-u1503",t)?
+            let covered=training_stream(root,id,"v4-cover-u1503",t)?
+            let stop=sft_limit(covered.order,1503)?
+            assert stop==106851 && covered.order.len()==original.order.len()
+            let domains=[0u64;20]
+            let mass=0.0f64;let replay=0.0f64
+            for i in 0..covered.order.len() {
+                let x:view TuneSample=original.order[i]
+                let y:view TuneSample=covered.order[i]
+                assert x.n==y.n && x.start==y.start && x.response==y.response && x.source==y.source
+                if x.source!=3 || y.domain<17 {
+                    assert original.words.slice(x.start,x.start+x.n)==covered.words.slice(y.start,y.start+y.n)
+                }
+                if i<stop {
+                    let n=x.n-x.response
+                    let w=n.to_f64()*answer_mass(true,n).to_f64()
+                    mass+=w
+                    if x.source==3 {domains[y.domain]+=1;replay+=w}
+                }
+            }
+            for count in domains {assert count>0}
+            assert replay>0.0 && replay<mass
         }
     }
 }
