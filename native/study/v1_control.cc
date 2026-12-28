@@ -5,15 +5,15 @@
 #include <stdexcept>
 #include <cstdlib>
 namespace first {
-enum class Arm {Control,Memory,Bigrams,Pointer,Experts,Depth,Local,Norm,Attention,Delta,Prefix,FP8,Tokens};
+enum class Arm {Control,Memory,Bigrams,Pointer,Experts,Depth,Local,Norm,Attention,Delta,Prefix,FP8,Tokens,Plain};
 static Arm arm=Arm::Control;
 static std::string study;
-static bool without(Arm feature) {return arm==feature;}
+static bool without(Arm feature) {return arm==feature || (arm==Arm::Plain && (feature==Arm::Tokens || feature==Arm::Prefix));}
 static void set_study(){
     const char* tag=std::getenv("CH_ABLATE");
     if(!tag)throw std::runtime_error("name a V1 intervention");
     study=tag;
-    const char* names[]={"control","memory","bigrams","pointer","experts","depth","local","norm","attention","delta","prefix","fp8","tokens"};
+    const char* names[]={"control","memory","bigrams","pointer","experts","depth","local","norm","attention","delta","prefix","fp8","tokens","plain"};
     for(int i=0;i<int(std::size(names));i++)if(study==names[i]){arm=Arm(i);return;}
     throw std::runtime_error("unknown V1 intervention");
 }

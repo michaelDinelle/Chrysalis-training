@@ -33,10 +33,10 @@ lr=0.0012
 case "$name" in
     first-*)
         backend=first;lib=lib/ablation;arm=${name#first-}
-        case "$arm" in control|memory|bigrams|pointer|experts|depth|local|norm|attention|delta|prefix|fp8|tokens) ;;*)exit 2;;esac
+        case "$arm" in control|memory|bigrams|pointer|experts|depth|local|norm|attention|delta|prefix|fp8|tokens|plain) ;;*)exit 2;;esac
         [[ $budget == 300 ]]
         layers=8 ff=640 e=128 top=3 moe=240 copy=1 bag=8 lr=0.004
-        if [[ $arm == tokens ]];then bag=1;fi
+        if [[ $arm == tokens || $arm == plain ]];then bag=1;fi
         if [[ $arm == pointer ]];then copy=0;fi
         extra+=("CH_ABLATE=$arm" "CH_PREFIX=$target/source/prefix") ;;
     *)

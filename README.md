@@ -199,6 +199,8 @@ make verify
 
 Setup prepares pinned inputs and compiles the [Blood controller](main.blood) and [CUDA kernels](native). The stream builder resumes completed sources. Allow space for original and protected packs plus checkpoints. The [build](v1/fla.sh) uses pinned FLA and Triton ahead of time and uses PyTorch headers for seed compatibility. The V1 worker runs Blood and CUDA without a Python or PyTorch runtime. No setup command starts training.
 
+Use `make study-build` for the optional architecture controls. On the rental, `bash control/study.sh ID RECIPE 300` starts exactly one screened development run with a fresh UTC run ID. The five-minute recipe `first-control` preserves V1. The names `first-tokens`, `first-prefix` and `first-plain` remove grouping, auxiliary prefix loss, or both. `dense-base` and `sparse-base` are conventional controls. A 3,600-second conventional run saves four checkpoints for the same six-metric evaluator. These studies have their own screened input mapping and remain outside the historical leaderboard. Keep their measurement files with the owning run.
+
 <details>
 <summary><strong>V4 post-training on the frozen 20B base</strong></summary>
 
