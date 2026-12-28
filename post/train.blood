@@ -53,6 +53,7 @@ fn read_pack(mut d:Collection,path:str,source:u64,repeats:u64) needs {std.sys.Fs
 // The first four counts refer to the original solutions, variants, general
 // QA and long explanations. Supplemental sets retain their original order.
 struct SftRecipe {
+    from_fixed:bool=false
     projection:bool=false,positives:bool=false,writing:bool=false,originals:bool=false,applied:bool=false,forks:bool=false,grounding:bool=false,sustain:bool=false,binding:bool=false, joint:bool=false, v5:bool=false,pairwise:bool=false,retain:bool=false,seed:u64=580031,workspace:u64=0
     calibrate:bool=false,emphasis:bool=false,paired:bool=false,contrast:bool=false,repair:bool=false,cover:bool=false,stop:u64=0,copies:[u64;4],peak:f64,steps:bool=false,transfer:bool=false,balanced:bool=false,
     dialogue:bool=false,continuations:bool=false,rank:bool=false
@@ -66,18 +67,20 @@ fn sft_recipe(name:str) -> SftRecipe fails {Problem} {
         let profile=workspace_kind(name)
         if std.text.starts_with(arm,"v5-correct-") {
             check(profile>=12 && !correction_policy(name),"Unknown corrective supervised treatment")?
-            let originals=arm=="v5-correct-choice" || arm=="v5-correct-rank"
+            let pivot=arm=="v5-correct-pivot" || arm=="v5-correct-pivot-control"
+            let from_fixed=pivot || arm=="v5-correct-carry" || arm=="v5-correct-carry-rank"
+            let originals=arm=="v5-correct-carry-rank" || arm=="v5-correct-choice" || arm=="v5-correct-rank"
             let projection=arm=="v5-correct-project"
             let location=profile==12 || profile>=14
-            let positives=location || projection || arm=="v5-correct-open" || arm=="v5-correct-open-fast"
+            let positives=from_fixed || location || projection || arm=="v5-correct-open" || arm=="v5-correct-open-fast"
             let writing=positives || arm=="v5-correct-human" || arm=="v5-correct-contrast"
             let applied=originals || writing || arm=="v5-correct-applied"
             let initial=arm=="v5-correct-anchor" || arm=="v5-correct-sustain"
-            let forks=arm=="v5-correct-recover" || arm=="v5-correct-matched"
+            let forks=pivot || arm=="v5-correct-recover" || arm=="v5-correct-matched"
             return SftRecipe {v5:true,workspace:profile,balanced:true,copies:main,
-                seed:if rerun {932157u64}else{580031u64},peak:if initial {0.000003}else if location || projection || arm=="v5-correct-open-fast" {0.0000015}else{0.00000075},
+                seed:if rerun {932157u64}else{580031u64},peak:if pivot {0.00000025}else if initial {0.000003}else if location || projection || arm=="v5-correct-open-fast" {0.0000015}else{0.00000075},
                 continuations:true,cover:true,sustain:arm=="v5-correct-sustain",
-                projection,positives,writing,pairwise:arm=="v5-correct-contrast",originals,applied,rank:arm=="v5-correct-rank",grounding:applied || forks || arm=="v5-correct-ground",forks,contrast:arm=="v5-correct-recover",stop:1503}
+                from_fixed,projection,positives,writing,pairwise:arm=="v5-correct-contrast",originals,applied,rank:arm=="v5-correct-rank" || arm=="v5-correct-carry-rank",grounding:applied || forks || arm=="v5-correct-ground",forks,contrast:arm=="v5-correct-recover" || arm=="v5-correct-pivot",stop:1503}
         }
         let fusion=arm=="v5-fusion" || arm=="v5-fusion-memory" || profile>=12
         let bind=arm=="v5-assign" || arm=="v5-pair" || fusion

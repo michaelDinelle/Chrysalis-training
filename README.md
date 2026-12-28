@@ -250,7 +250,7 @@ Run `bash post/run.sh check MODEL_ID dev` once for the control and each complete
 <details>
 <summary><strong>V5 · Measuring transfer</strong></summary>
 
-**V4.1 retained.** We completed 25 private post-training trials on the same screened 20B base. Preference training made the largest first-attempt gain, concentrated in a few task families. Each candidate missed at least one requirement for preserving existing skills and improving broadly. The independent confirmation set remains unopened. The public comparison above still describes the frozen Chrysalis 1 release.
+**V4.1 remains the private control.** We score paired requests alongside retention and generation quality. Extra correct first attempts can still leave a model unable to answer both sides of a changed request. Run `./lab v5-report` to see the measured results, the development decision and confirmation status. The comparison above describes the frozen Chrysalis 1 release.
 
 The fixed private control is V4.1 `20261228T055319Z-946419`. The [experiment table](results.tsv) records four full checkpoint checks and a separate transfer measurement for each completed treatment.
 
@@ -276,7 +276,7 @@ The optional `contrast5` check first requires a byte-for-byte replay of all 2,30
 
 For a separate qualitative review, `bash post/prepare-review.sh` screens prompt-only [OpenAssistant validation data](https://huggingface.co/datasets/OpenAssistant/oasst1/tree/fdf72ae0827c1cda404aff25b6603abec9e3399b/data). After fitting, `bash post/run.sh blind5 MODEL_ID` captures ungraded generations for each of two frozen models. `./lab blind-pairs CANDIDATE_ID SEED` pairs that candidate with V4.1. Give the reviewer only the anonymous text and keep the answer key separate. These outputs have no role in model ranking.
 
-The [compact variants](post/worker/workspace.cuh) either train a small residual over a frozen model or update selected V1 parameters in place. The latter leave embeddings, routed experts, routers, memory tables and readout fixed. Both require the verified library, the captured foundation and the small checkpoint together. The same forward pass is used for inference and scoring. The native baseline stays available unchanged. Build on the verified V1 checkout with `bash post/workspace.sh tests` and explicitly verify the generated module against its frozen parent using `bash post/workspace.sh verify 20261228T051416Z-f5b4fc`. Timing uses 41 measured next-token calls after six warm-ups on synthetic inputs, reporting initialization separately. This check measures throughput only.
+The [compact variants](post/worker/workspace.cuh) either train a small residual over a frozen model or update selected V1 parameters in place. The [worker](post/worker/workspace.cuh) defines the exact trainable tensors for each profile. Some treatments update the readout or the last experts. Both require the verified library, the captured foundation and the small checkpoint together. The same forward pass is used for inference and scoring. The native baseline stays available unchanged. Build on the verified V1 checkout with `bash post/workspace.sh tests` and explicitly verify the generated module against its frozen parent using `bash post/workspace.sh verify 20261228T051416Z-f5b4fc`. Timing uses 41 measured next-token calls after six warm-ups on synthetic inputs, reporting initialization separately. This check measures throughput only.
 
 </details>
 

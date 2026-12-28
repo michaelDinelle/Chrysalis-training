@@ -6,32 +6,35 @@ namespace lab
 // supervised phase is worth its training time and retention cost.
 // A single recipe controls source identity, coverage and which missed
 // groups receive training-only demonstrations. Sampling is independent.
-struct PolicyStudy {compact:bool=false,wide:bool=false,extended:bool=false,math:bool=false,skills:bool=false,mixed_only:bool=false}
+struct PolicyStudy {
+    origin:str="full",extended:bool=false,math:bool=false,skills:bool=false,mixed_only:bool=false,balanced:bool=false
+}
 fn policy_study(s:str) -> PolicyStudy {
     let name=std.text.strip_suffix(s,"-repeat") ?? s.clone()
     match name {
-        "v5-correct-policy"=>PolicyStudy {compact:true}
-        "v5-correct-broad"=>PolicyStudy {compact:true,extended:true}
-        "v5-correct-reteach"|"v5-correct-ordered-math"=>PolicyStudy {compact:true,extended:true,math:true}
-        "v5-correct-repair-all"=>PolicyStudy {compact:true,extended:true,math:true,skills:true}
-        "v5-correct-direct-broad"=>PolicyStudy {compact:true,wide:true,extended:true}
-        "v5-correct-direct-math"=>PolicyStudy {compact:true,wide:true,extended:true,math:true}
-        "v5-correct-direct-skills"=>PolicyStudy {compact:true,wide:true,extended:true,skills:true}
-        "v5-correct-direct-coupled"=>PolicyStudy {compact:true,wide:true,extended:true,skills:true,mixed_only:true}
-        "v5-correct-direct"=>PolicyStudy {compact:true,wide:true,extended:true,math:true,skills:true}
+        "v5-correct-extend"=>PolicyStudy {origin:V5_CONTROL,extended:true}
+        "v5-correct-credit"=>PolicyStudy {origin:V5_CONTROL,extended:true,balanced:true}
+        "v5-correct-policy"=>PolicyStudy {origin:"shared"}
+        "v5-correct-broad"=>PolicyStudy {origin:"shared",extended:true}
+        "v5-correct-reteach"|"v5-correct-ordered-math"=>PolicyStudy {origin:"shared",extended:true,math:true}
+        "v5-correct-repair-all"=>PolicyStudy {origin:"shared",extended:true,math:true,skills:true}
+        "v5-correct-direct-broad"=>PolicyStudy {origin:V5_WIDE,extended:true}
+        "v5-correct-direct-math"=>PolicyStudy {origin:V5_WIDE,extended:true,math:true}
+        "v5-correct-direct-skills"=>PolicyStudy {origin:V5_WIDE,extended:true,skills:true}
+        "v5-correct-direct-coupled"=>PolicyStudy {origin:V5_WIDE,extended:true,skills:true,mixed_only:true}
+        "v5-correct-direct"=>PolicyStudy {origin:V5_WIDE,extended:true,math:true,skills:true}
         _=>PolicyStudy {}
     }
 }
-fn direct_policy(s:str) -> bool {policy_study(s).wide}
+fn direct_policy(s:str) -> bool {policy_study(s).origin==V5_WIDE}
 fn practice_repair(s:str) -> bool {policy_study(s).skills}
 fn reteach(s:str) -> bool {let p=policy_study(s);p.math || p.skills}
-fn correction_policy(s:str) -> bool {policy_study(s).compact}
+fn correction_policy(s:str) -> bool {policy_study(s).origin!="full"}
 fn all_problems(s:str) -> bool {policy_study(s).extended}
 fn policy_profile(recipe:str) -> str fails {Problem} {
     check(is_policy5(recipe),"Unknown V5 policy treatment")?
     let p=policy_study(recipe)
-    let source=if p.wide {V5_WIDE}else if p.compact {"shared"}else{"full"}
-    "${workspace_kind(recipe)} $source"
+    "${workspace_kind(recipe)} ${p.origin}"
 }
 fn is_policy5(s:str) -> bool {
     let name=std.text.strip_suffix(s,"-repeat") ?? s.clone()
@@ -107,7 +110,7 @@ fn policy_reply(t:Lexicon,q:ProblemSet,ids:[u16]) -> bool {
 fn group_credit(recipe:str,adv:f32,n:u64) -> f32 {
     // A separate arm bounds the contribution of a long response. The
     // reference and difficulty controls retain the original token rule.
-    if std.text.starts_with(recipe,"v5-length") {adv*(16.0/maxn(4,n).to_f64()).to_f32()}else{adv}
+    if std.text.starts_with(recipe,"v5-length") || policy_study(recipe).balanced {adv*(16.0/maxn(4,n).to_f64()).to_f32()}else{adv}
 }
 struct ReadBatch {
     next:Vec<Draw> = [], index:Vec<u64> = [], reference:Vec<f32> = []

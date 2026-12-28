@@ -139,7 +139,7 @@ else
                 if [[ $policy_source != shared ]];then
                     [[ $profile == 13 && $parent == "$policy_source" && ! -e $base/source/workspace ]]
                     read -r origin prior trained extra < "$base/source/stage"
-                    [[ $origin == sft && $trained == v41-wide-u1503 && -z $extra ]]
+                    [[ -z $extra && ( ( $origin == sft && $trained == v41-wide-u1503 ) || ( $origin == rl && $trained == v41-fixed ) ) ]]
                 else
                     [[ $profile == 13 && $(cat "$base/source/workspace") == 13 ]]
                     read -r origin prior trained extra < "$base/source/stage"

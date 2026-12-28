@@ -281,6 +281,7 @@ __global__ void decode(const bf* input,const bf* w,bf* out,const Route* route,in
     int row=((blockIdx.x*TH+threadIdx.x)/32)*4+(threadIdx.x%16)/4;
     if(row>=rows*m)return;
     int c=row%m,t=row/m;
+    if constexpr(K==0){ float v=one_row(input+t*k,w+c*k,k); if(!(threadIdx.x&19))out[row]=bf(v);return; }
     float total=0;
     #pragma unroll
     for(int j=0;j<K;j++){
@@ -383,12 +384,29 @@ void prepare(Scratch& w){
 }
 void forward(cublasHandle_t h,cudaStream_t s,Scratch a,Shape c,int n,int d,Weights w,Batch b,
              const bf* x,bf* out,bool train){
+    if(!c.experts){
+        const int f=c.width;
+        if(n==1&&!train)decode<0><<<(f+31)/32,TH,0,s>>>(x,w.up,b.pre,nullptr,1,f,d);else gemm(h,true,false,f,n,d,w.up,x,b.pre);
+        relu<<<(n*f/2+TH-1)/TH,TH,0,s>>>(b.act,b.pre,n*f,false);
+        if(n==1&&!train)decode<0><<<(d+31)/32,TH,0,s>>>(b.act,w.down,out,nullptr,1,d,f);else gemm(h,true,false,d,n,f,w.down,b.act,out);
+        return;
+    }
     check(c.valid()&&n>0&&n<=65536&&d>=64&&d%64==0&&a.shared&&a.fwd_ctas&&b.state&&b.pre&&b.act);
     if(c.top==1)forward_k<1>(h,s,a,c,n,d,w,b,x,out,train);
     else forward_k<2>(h,s,a,c,n,d,w,b,x,out,train);
 }
 void backward(cublasHandle_t h,cudaStream_t s,Scratch a,Shape c,int n,int d,Weights w,Batch b,
               const bf* x,const bf* dy,bf* dx,float inv_local){
+    if(!c.experts){
+        // dW consumes the last live activation. Reuse its storage for dHidden.
+        const int f=c.width;
+        gemm(h,false,true,f,d,n,b.act,dy,w.dv,true);
+        gemm(h,false,false,f,n,d,w.down,dy,b.act);
+        relu<<<(n*f/2+TH-1)/TH,TH,0,s>>>(b.act,b.pre,n*f,true);
+        gemm(h,false,true,d,f,n,x,b.act,w.du,true);
+        gemm(h,false,false,d,n,f,w.up,b.act,dx);
+        return;
+    }
     Buffers p(c,n,d,b.state,a.shared);
     int e=c.experts,f=c.width,k=c.top;
     balance<<<1,32,0,s>>>(p.grid,e,k,n,w.db,inv_local);

@@ -1,0 +1,223 @@
+--- a/depth_grad.cuh
++++ b/depth_grad.cuh
+@@ -175,7 +175,9 @@
+         final_grad<<<n,D,0,s>>>(pair,p["norm.w"].w,dHidden,dx,dw);
+         reduce(*this,dw,p["norm.w"].g,n,D);
+         Adj unused(*this);
+-        depth_grad<true><<<groups,D,0,s>>>(path,L+1,n,end,a,b,{},{},nullptr,unused,dx,grads);
++        int start=without(Arm::Depth)?L:0;
++        if(start)clear(grads,L*n*2*D,s);
++        depth_grad<true><<<groups,D,0,s>>>(path+start*n*2*D,L+1-start,n,end,a,b,{},{},nullptr,unused,dx,grads+start*n*2*D);
+     }
+     for(int i=L-1;i>=0;i--){
+         Scope temp(tmp);
+@@ -201,9 +203,12 @@
+         auto* dx=u.n2.backward(*this,t+"n2.",df);
+         second_back<<<groups,D,0,s>>>(h,u.mixed,r,q,dx,g,n);
+         sample("d."+t+"mix",g.du,n*D);
+-        auto* gu=i%4==3?u.attention.backward(*this,t+"mix.",g.du):u.delta.backward(*this,t+"mix.",g.du);
++        B* gu;
++        if(bypass(i)){gu=tmp.get<B>(n*D);clear(gu,n*D,s);}
++        else gu=i%4==3?u.attention.backward(*this,t+"mix.",g.du):u.delta.backward(*this,t+"mix.",g.du);
+         auto* dr=u.n1.backward(*this,t+"n1.",gu);
+-        depth_grad<false><<<groups,D,0,s>>>(path,i+1,n,h,a,b,r,q,dr,g,nullptr,grads);
++        int start=without(Arm::Depth)?i:0;
++        depth_grad<false><<<groups,D,0,s>>>(path+start*n*2*D,i+1-start,n,h,a,b,r,q,dr,g,nullptr,grads+start*n*2*D);
+         CUDA1(cudaPeekAtLastError());
+     }
+     auto& table=p["bigram.table"];auto& gain=p["bigram.lam"];auto& emb=p["embed.weight"];
+--- a/engine.cu
++++ b/engine.cu
+@@ -155,7 +155,7 @@
+         require(ratio>0&&ratio<=1&&momentum>=.85&&momentum<=.98&&lambda>=0&&lambda<=.25,"invalid schedule");
+         feed.begin(step,ph,window);
+         clear(stats,8,s);
+-        Task task{};task.fp8=ph==3;task.lam=lambda;task.outer=1.f/8;task.metrics=stats;
++        Task task{};task.fp8=ph==3&&!without(Arm::FP8);task.lam=lambda;task.outer=1.f/8;task.metrics=stats;
+         for(int i=0;i<8;i++){
+             feed.next(*this,task,subset);
+             labels_seen<<<divup(n*width),256,0,s>>>(y,n*width,stats+4);
+@@ -165,7 +165,7 @@
+         }
+         tmp.at=0;phase=ph;
+         optimize(*this,Rates{step+1,ratio,momentum,0,.5f,false},stats);
+-        balance(*this,stats+3);
++        if(!without(Arm::Experts))balance(*this,stats+3);
+         auto v=download(stats,5,s);
+         require(std::isfinite(v[0])&&std::isfinite(v[1])&&std::isfinite(v[3])&&v[4]>0,"invalid V1 update");
+         feed.account(step,uint64_t(v[4]));++step;if(width==8)++bags;
+--- a/feed.cuh
++++ b/feed.cuh
+@@ -25,7 +25,7 @@
+             remaining=std::stoull(getenv1("CH_TARGETS"));
+             plan=read_batches(stock+"/batches",remaining);
+         }
+-        require(d.rng.bag==8&&d.count==8,"V1 needs eight 16-row microbatches");
++        require(d.rng.bag==(without(Arm::Tokens)?1:8)&&d.count==8,"V1 needs eight 16-row microbatches");
+         bounds.reserve(Width+1);offset.reserve(Width+1);index.reserve(2*Width);
+     }
+     void begin(int step,int phase,int window){
+--- a/grad.cuh
++++ b/grad.cuh
+@@ -70,6 +70,11 @@
+     B* dx=c.tmp.get<B>(n*D);
+     Scope scope(c.tmp);
+     float* dh=c.tmp.get<float>(n*D);
++    if(without(Arm::Norm)){
++        convert<<<divup(n*D),256,0,c.s>>>(dy,dh,n*D);
++        norm_backward<D>(c,x,c[name+"norm.w"],dh,nullptr,dx,n);
++        return dx;
++    }
+     B* dg=c.tmp.get<B>(n*D);
+     B* da=c.tmp.get<B>(n*32);
+     gate_adj<<<n,D,0,c.s>>>(up,z,dy,dh,dg,n*D,2);
+--- a/mix.cuh
++++ b/mix.cuh
+@@ -27,6 +27,7 @@
+         x=in;b=c.slots.get<B>(n*D);z=c.slots.get<float>(n*D);
+         norm<D><<<n,D,0,c.s>>>(in,c[t+"norm.w"].w,z,b);
+         c.sample(t+"norm",z,n*D);
++        if(without(Arm::Norm))return b;
+         down=c.fwd(t+"down.weight",b);act=c.slots.get<B>(n*32);
+         activate<<<divup(n*32),256,0,c.s>>>(down,act,n*32);
+         up=c.fwd(t+"up.weight",act);y=c.slots.get<B>(n*D);
+@@ -203,6 +204,10 @@
+         kc=c.slots.get<B>(n*D);
+         canon<<<n,D,0,c.s>>>(raw,c.pos,c[t+"canon.w"].w,kc,n,1024,512);
+         c.sample(t+"canon",kc,n*D);
++        q=c.slots.get<B>(n*512);k=c.slots.get<B>(n*D);v=c.slots.get<B>(n*D);
++        if(without(Arm::Memory)){
++            CUDA1(cudaMemcpy2DAsync(v,D*sizeof(B),raw+768,1024*sizeof(B),D*sizeof(B),n,cudaMemcpyDeviceToDevice,c.s));
++        }else{
+         narrow=c.slots.get<B>(n*32);
+         first32<<<divup(n*32),256,0,c.s>>>(x,narrow,n);
+         pick=c.slots.get<B>(n*48);
+@@ -211,12 +216,12 @@
+         choices=c.slots.get<int>(n*4);prob=c.slots.get<float>(n*4);
+         memory_pick<<<divup(n*2,8),256,0,c.s>>>(pick,choices,prob,n);
+         average=c.slots.get<float>(n*512);
+-        q=c.slots.get<B>(n*512);k=c.slots.get<B>(n*D);v=c.slots.get<B>(n*D);
+         auto* table=c[t+"mome.table"].w;auto* row=c[t+"mome.row_of"].ids;
+         auto* mem=c.trace.empty()?nullptr:c.tmp.get<float>(n*D);
+         if(c.width==8)memory_add<8><<<2*n,K,0,c.s>>>(c.x,row,choices,prob,mix,table,raw,v,average,mem);
+         else memory_add<1><<<2*n,K,0,c.s>>>(c.x,row,choices,prob,mix,table,raw,v,average,mem);
+         c.sample(t+"mome",mem,n*D);c.sample(t+"mome.gate",pick,n*48);
++        }
+         rope_norm<<<n*6,K,0,c.s>>>(raw,kc,c.pos,c[t+"qn.w"].w,c[t+"kn.w"].w,phases,q,k);
+         c.sample(t+"q",q,n*512);c.sample(t+"k",k,n*D);c.sample(t+"v",v,n*D);
+         out=c.slots.get<B>(n*512);lse=c.slots.get<float>(n*4);
+--- a/model.cuh
++++ b/model.cuh
+@@ -20,11 +20,12 @@
+         Dual left(c.p,t+"dar1."),right(c.p,t+"dar2.");
+         res.alloc(c);
+         res.saved=c.train?c.slots.get<float>(n*(i+1)*6):nullptr;
+-        attend_depth<false><<<n,32,0,c.s>>>(path,i+1,n,left,right.q,res,nullptr);
++        attend_depth<false><<<n,32,0,c.s>>>(without(Arm::Depth)?path+i*n*2*D:path,without(Arm::Depth)?1:i+1,n,left,right.q,res,nullptr);
+         string suffix=std::to_string(i);
+         c.sample("r"+suffix,res.read,n*D);c.sample("b"+suffix,res.beta,2*n);c.sample("z"+suffix,res.residual,2*n*D);
+         auto* in=n1.forward(c,t+"n1.",res.read);
+-        mixed=i%4==3?attention.forward(c,t+"mix.",in,phases):delta.forward(c,t+"mix.",in);
++        if(bypass(i)){mixed=c.slots.get<B>(n*D);clear(mixed,n*D,c.s);}
++        else mixed=i%4==3?attention.forward(c,t+"mix.",in,phases):delta.forward(c,t+"mix.",in);
+         c.sample(t+"mix",mixed,n*D);
+         partial_depth<<<n,D/2,0,c.s>>>(mixed,right,res);
+         c.sample("d2_"+suffix+"_0",res.read2,n*D);c.sample("d2_"+suffix+"_1",res.beta2,n*2);c.sample("d2_"+suffix+"_2",res.rho,n);
+@@ -83,7 +84,7 @@
+         end.saved=train?slots.get<float>(n*(L+1)*6):nullptr;
+         end.lse=slots.get<float>(n*4);pair=slots.get<float>(n*2*D);
+         Dual output{};output.q=p["final_dar"].w;
+-        attend_depth<true><<<n,64,0,s>>>(path,L+1,n,output,nullptr,end,pair);
++        attend_depth<true><<<n,64,0,s>>>(without(Arm::Depth)?path+L*n*2*D:path,without(Arm::Depth)?1:L+1,n,output,nullptr,end,pair);
+         sample("tailpair",pair,n*2*D);
+         raw=slots.get<float>(n*D);hidden=slots.get<B>(n*D);
+         tail_norm<<<n,D,0,s>>>(pair,p["norm.w"].w,raw,hidden);
+--- a/objective.cuh
++++ b/objective.cuh
+@@ -273,7 +273,7 @@
+     send_grad<<<v,D,0,s>>>(head.g,dw,a.candidates,a.outer,v);
+     measure_loss<<<divup(n),256,0,s>>>(losses,n,a.metrics,a.outer/n);
+     if(a.outer!=1.f)dscale<<<n,D,0,s>>>(dh,a.outer,n*D);
+-    if(c.width==1)pointer_back(c,p,dp,da,dh);
++    if(c.width==1&&!without(Arm::Pointer))pointer_back(c,p,dp,da,dh);
+     return dh;
+ }
+ // Row/column factors receive gradients from the unscaled core gradient.
+--- a/optimizer.cuh
++++ b/optimizer.cuh
+@@ -178,7 +178,7 @@
+     }
+ }
+ inline bool skip_gradient(const Param& p,bool bags){
+-    return p.rule==Fixed||(bags&&p.name.compare(0,8,"pointer.")==0);
++    return p.rule==Fixed||frozen_path(p.name)||(bags&&p.name.compare(0,8,"pointer.")==0);
+ }
+ void optimize(Network& c,Rates rates,float* results){
+     Scope scope(c.tmp);
+--- a/readout.cuh
++++ b/readout.cuh
+@@ -47,7 +47,11 @@
+     float hit=total(hits);
+     if(!j){p.copy[i]=hit/denom;p.sink[i]=__expf(s0-high)/denom;p.lse[i]=high+logf(denom);}
+ }
++__global__ void disable_copy(float* p,float* s,int n){
++    int i=blockIdx.x*blockDim.x+threadIdx.x;if(i<n){p[i]=0;s[i]=1;}
++}
+ inline void Copy::project(Network& m){
++    if(without(Arm::Pointer))return;
+     int n=m.n;
+     raw=m.slots.get<B>(n*D);
+     m.gemm(true,false,D,n,D,m["pointer.qk"].b,m.hidden,raw);
+@@ -66,6 +70,7 @@
+ }
+ inline void Copy::masses(Network& m,const int* which,const int* truth,int count){
+     copy=m.slots.get<float>(count);sink=m.slots.get<float>(count);lse=m.slots.get<float>(count);
++    if(without(Arm::Pointer)){disable_copy<<<divup(count),256,0,m.s>>>(copy,sink,count);return;}
+     distribution<<<count,256,0,m.s>>>(*this,m["pointer.sink"].w,m.x,m.pos,which,truth);
+     m.sample("cp",copy,count);m.sample("cs",sink,count);
+ }
+@@ -140,7 +145,7 @@
+         else{
+             auto* w=logps?logps+size_t(i)*V:hist;
+             clear(w,size_t(n)*V,m.s);
+-            copy_hist<<<n,256,0,m.s>>>(p,m.x,m.pos,rows,i,w);
++            if(!without(Arm::Pointer))copy_hist<<<n,256,0,m.s>>>(p,m.x,m.pos,rows,i,w);
+             full_read<<<n,256,0,m.s>>>(logits,i,labels,p,w,out,hits,raw?raw+size_t(i)*V:nullptr);
+         }
+     }
+--- a/routed.cuh
++++ b/routed.cuh
+@@ -47,6 +47,10 @@
+     auto* normal=c.tmp.get<B>(n*D);
+     convert<<<n,D,0,s>>>(dy,normal,n*D);
+     auto* dshared=shared.backward(c,t+"shared.",normal);
++    if(without(Arm::Experts)){
++        CUDA1(cudaMemcpyAsync(dx,dshared,n*D*sizeof(B),cudaMemcpyDeviceToDevice,s));
++        return dx;
++    }
+     auto* dz=c.tmp.get<B>(rows*D);
+     auto* ds=c.tmp.get<B>(n*E);clear(ds,n*E,s);
+     route_back<<<n,D,0,s>>>(r,keys,route,values,dy,dz,ds);
+@@ -156,6 +160,7 @@
+     canon_back<<<std::min(384,n),D,0,s>>>(selected,c.pos,w.w,dkey,dlocal,w.g,n);
+     slices<<<n,D,0,s>>>(raw,dlocal,nullptr,nullptr,dall);
+     c.back(c[t+"qkv.weight"],x,dall,dx,true);
++    if(without(Arm::Memory))return dx;
+     B *dlogits=temp(48),*dm=temp(2),*small=temp(32);
+     clear(dlogits,n*48,s);
+     auto* rows=c[t+"mome.row_of"].ids;auto* grad=c[t+"mome.table"].g;
+--- a/sparse.cuh
++++ b/sparse.cuh
+@@ -87,6 +87,12 @@
+         Scope scope(c.tmp);
+         int n=c.n,m=n*A;
+         x=in;
++        if(without(Arm::Experts)){
++            auto* y=shared.forward(c,t+"shared.",x);
++            out=c.slots.get<float>(n*D);
++            convert<<<n,D,0,c.s>>>(y,out,n*D);
++            return out;
++        }
+         r=c.fwd(t+"router.weight",x);
+         auto* un=c.tmp.get<int>(m);
+         auto* sorted=c.tmp.get<unsigned char>(m);

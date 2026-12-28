@@ -350,7 +350,7 @@ fn v5_stream(root:str,p:SftRecipe,t:Lexicon) -> Collection needs {std.sys.Fs} fa
         }
         bind_options(dir,mut d,p.joint)?
     }
-    if p.positives {paired_positives(dir,mut d)?}
+    if p.positives {paired_positives(dir,mut d,p.forks)?}
     else {v5_examples(dir,false,p.pairwise,mut d)?}
     if p.applied {read_applied(words_le(std.sys.Fs.read("$dir/applied5.pack")?.view_of())?,mut d)?}
     if p.originals {
@@ -387,7 +387,7 @@ fn v5_stream(root:str,p:SftRecipe,t:Lexicon) -> Collection needs {std.sys.Fs} fa
         d.order.push(queues[j][cursor[j]].clone())
         cursor[j]+=1
     }
-    if p.forks {find_recovery_points(mut d)?}
+    if p.forks && !p.positives {find_recovery_points(mut d)?}
     d.full=n
     d
 }
@@ -451,7 +451,7 @@ fn inspect5(d:Collection,p:SftRecipe,limit:u64) needs {std.sys.Stdio} fails {Pro
     log_line("replay=${json(domains)}")?
     if p.forks {
         check(forks>0 && overhead>0,"No valid recovery points")?
-        log_line("Training-only recurrence forks=$forks slots=$overhead active=${p.contrast}")?
+        log_line("Training-only alternative prefixes=$forks slots=$overhead active=${p.contrast}")?
     }
 }
 
@@ -507,6 +507,7 @@ fn workspace_kind(recipe:str) -> u64 {
         "v5-correct-routed"=>15u64
         "v5-correct-tail"=>16u64
         "v5-upper"|"v5-correct-top"=>12u64
+        "v5-correct-carry"|"v5-correct-carry-rank"|"v5-correct-pivot"|"v5-correct-pivot-control"=>13u64
         "v5-shared"|"v5-correct-anchor"|"v5-correct-sustain"|"v5-correct-low"|"v5-correct-ground"|"v5-correct-matched"|"v5-correct-recover"|"v5-correct-applied"|"v5-correct-choice"|"v5-correct-rank"|"v5-correct-human"|"v5-correct-contrast"|"v5-correct-open"|"v5-correct-open-fast"|"v5-correct-project"=>13u64
         _=>0u64
     }
@@ -517,8 +518,9 @@ fn workspace_source(recipe:str,stage:str,marker:str) -> u64 fails {Problem} {
     check(kind>0 && kind<=16 && marker=="$kind","Wrong compact checkpoint profile")?
     if correction_policy(recipe) {
         let a=std.text.split(stage," ")
-        check(a.len()==3 && a[0]=="rl" && run_id(a[1]) && a[2]==recipe &&
-            direct_policy(recipe)==(a[1]==V5_WIDE),"Invalid policy lineage")?
+        let origin=policy_study(recipe).origin
+        check(a.len()==3 && a[0]=="rl" && run_id(a[1]) && a[2]==recipe,"Invalid policy stage")?
+        check(if origin=="shared" {a[1]!=V5_WIDE && a[1]!=V5_CONTROL}else{a[1]==origin},"Invalid policy lineage")?
         return kind
     }
     let parent=v5_parent(recipe)?
@@ -542,7 +544,7 @@ fn workspace_files(root:str,id:str,recipe:str) needs {std.sys.Fs} fails {Problem
 fn v5_parent(recipe:str) -> str fails {Problem} {
     let spec=sft_recipe(recipe)?
     check(spec.v5,"Require a registered V5 supervised recipe")?
-    if spec.binding {V5_CONTROL}else if spec.workspace>0 || std.text.starts_with(recipe,"v5-transfer") {V5_WIDE}else{I_BASE}
+    if spec.binding || spec.from_fixed {V5_CONTROL}else if spec.workspace>0 || std.text.starts_with(recipe,"v5-transfer") {V5_WIDE}else{I_BASE}
 }
 fn v5_config(recipe:str) -> str fails {Problem} {
     let p=sft_recipe(recipe)?

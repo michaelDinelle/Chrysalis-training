@@ -723,7 +723,7 @@ test "intervention-only training preserves each positive answer and its own prom
     let a=Alternative {cut:2,other_cut:3,answer:NONE-1u64,options:[
         [0u16,19,42,0],[0u16,19,90,0],[0u16,24,25,90,0],[0u16,24,25,42,0]]}
     let d=Collection {}
-    append_matching(mut d,a,1,1)?
+    append_matching(mut d,a,1,1,false)?
     assert d.words==[0u16,19,42,0,0,24,25,90,0] && d.order.len()==2
     assert d.order[0].response==2 && d.order[1].response==3 && d.order[1].start==4
     let first=sft_recipe("v5-correct-open")?
@@ -943,7 +943,7 @@ test "direct policy ablations change only the two independent recovery sources" 
     let tags=["direct-broad","direct-math","direct-skills","direct"]
     for i in 0..4u64 {
         let s="v5-correct-${tags[i]}";let p=policy_study(s)
-        assert direct_policy(s) && p.extended && p.compact && p.math==(i%2u64==1) && p.skills==(i>=2)
+        assert direct_policy(s) && p.extended && p.origin==V5_WIDE && p.math==(i%2u64==1) && p.skills==(i>=2)
         assert policy_profile(s)?=="13 $V5_WIDE" && policy_profile("$s-repeat")?==policy_profile(s)?
         assert four_draws(s) && !adaptive(s) && policy_limit(s)==512
         assert policy_salt(s)==policy_salt("v5-correct-direct")
@@ -1012,4 +1012,55 @@ test "source accounting counts actual optimizer updates and refuses invented one
     assert try {let _=update_sources(rows,credit,4)?;false} catch {_=>true}
     credit[2]=true
     assert try {let _=update_sources(rows,credit,3)?;false} catch {_=>true}
+}
+
+test "preserve the fixed RL parent while comparing the same low-rate positive curriculum" {
+    let original=sft_recipe("v5-correct-open")?
+    for name in ["v5-correct-carry","v5-correct-carry-rank"] {
+        let p=sft_recipe(name)?
+        let ranked=name=="v5-correct-carry-rank"
+        assert p.from_fixed && !p.binding && p.rank==ranked && p.originals==ranked
+        assert p.applied && p.positives && p.writing && !p.pairwise && !p.projection
+        assert p.workspace==13 && p.peak==original.peak && p.seed==original.seed && p.stop==original.stop
+        assert v5_config(name)?=="13 $V5_CONTROL 0" && v5_parent("$name-repeat")?==V5_CONTROL
+        assert sft_recipe("$name-repeat")?.seed!=p.seed
+        assert try {let _=workspace_source(name,"sft $V5_WIDE $name","13")?;false} catch {_=>true}
+        let packs:Vec<str> = ["association5.pack","language5.pack","applied5.pack"]
+        if ranked {packs.push("alternatives.clean")}
+        packs.push("writing5.pack")
+        assert practice_inputs(name)?==packs
+        for k in 0..7u64 {assert v5_weight(p,k)==v5_weight(original,k)}
+    }
+    assert !original.from_fixed && v5_parent("v5-correct-open")?==V5_WIDE
+}
+
+test "continuation fixes the original RL policy and varies only answer credit" {
+    let a="v5-correct-extend";let b="v5-correct-credit"
+    for name in [a.clone(),b.clone()] {
+        assert policy_profile(name)?=="13 $V5_CONTROL" && policy_profile("$name-repeat")?==policy_profile(name)?
+        assert workspace_source(name,"rl $V5_CONTROL $name","13")?==13 && !reteach(name)
+        assert try {let _=workspace_source(name,"rl $V5_WIDE $name","13")?;false} catch {_=>true}
+        assert policy_limit(name)==512 && policy_salt(name)==policy_salt("v5-correct-direct-broad")
+        assert practice_inputs(name)?==["skills5.pack","rl.clean"]
+        assert group_credit(name,0.0f32,8)==0.0f32
+    }
+    assert !policy_study(a).balanced && policy_study(b).balanced
+    assert group_credit(a,-1.0f32,128)== -1.0f32 && group_credit(b,-1.0f32,128)== -0.125f32
+    assert group_credit(b,1.0f32,8)*8.0f32==group_credit(b,1.0f32,64)*64.0f32
+    assert try {let _=workspace_source("v5-correct-broad","rl $V5_CONTROL v5-correct-broad","13")?;false} catch {_=>true}
+}
+
+test "first differing token respects both prompt cuts, common prefixes and EOS" {
+    let pair=Alternative {cut:2,other_cut:3,answer:NONE-1u64,options:[
+        [0u16,20,42,0],[0u16,20,42,99,0],[0u16,23,24,42,99,0],[0u16,23,24,42,0]]}
+    let d=Collection {}
+    append_matching(mut d,pair,1,1,true)?
+    assert d.order[0].change==3 && d.order[0].reserve==4 && d.order[0].other==99
+    assert d.order[1].change==4 && d.order[1].reserve==5 && d.order[1].other==0
+    let spec=sft_recipe("v5-correct-pivot")?
+    let paired=sft_recipe("v5-correct-pivot-control")?
+    assert spec.forks && spec.positives && spec.from_fixed && spec.contrast && !paired.contrast
+    assert spec.peak==paired.peak && spec.seed==paired.seed && spec.stop==paired.stop
+    assert v5_parent("v5-correct-pivot-repeat")?==V5_CONTROL
+    assert practice_inputs("v5-correct-pivot")?==practice_inputs("v5-correct-carry")?
 }

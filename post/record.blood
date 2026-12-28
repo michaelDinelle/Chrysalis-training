@@ -269,7 +269,7 @@ fn training_mix(s:TuneState) -> TrainingMix {
         if adaptive(s.recipe) {mix.variable=true}
         else {mix.fixed=if four_draws(s.recipe) {4u64}else{8u64}}
         let p=policy_study(s.recipe)
-        mix.objective=if p.mixed_only {"Policy + skill corrections within mixed updates"}else if p.math && p.skills {"Policy + math and skill corrections"}else if p.math {"Policy + math corrections"}
+        mix.objective=if p.balanced {"Length-balanced policy · mixed-reward groups"}else if p.mixed_only {"Policy + skill corrections within mixed updates"}else if p.math && p.skills {"Policy + math and skill corrections"}else if p.math {"Policy + math corrections"}
             else if p.skills {"Policy + skill corrections"}else{"Signed policy objective · mixed-reward groups"}
         if correction_policy(s.recipe) {mix.objective.push(" · 8255320 shared weights")}
         return mix
@@ -277,7 +277,7 @@ fn training_mix(s:TuneState) -> TrainingMix {
     if s.stage!="sft" {return TrainingMix {}}
     let spec=sft_recipe(s.recipe) ?? return TrainingMix {}
     if spec.v5 {
-        let label=if spec.projection {"SFT + retention projection"}else if spec.originals && spec.rank {"SFT + ranked choices"}else if spec.originals {"SFT + direct choices"}else if spec.forks && spec.contrast {"SFT + repetition contrast"}else if spec.joint {"SFT + joint assignment"}else if spec.pairwise {"SFT + preferences"}else{"Domain-weighted SFT"}
+        let label=if spec.projection {"SFT + retention projection"}else if spec.originals && spec.rank {"SFT + ranked choices"}else if spec.originals {"SFT + direct choices"}else if spec.positives && spec.forks && spec.contrast {"SFT + counterfactual token contrast"}else if spec.forks && spec.contrast {"SFT + repetition contrast"}else if spec.joint {"SFT + joint assignment"}else if spec.pairwise {"SFT + preferences"}else{"Domain-weighted SFT"}
         if spec.workspace>0 {
             let weights=workspace_count(spec.workspace)
             let place=match spec.workspace {
@@ -473,22 +473,30 @@ fn post_parent(root:str,st:TuneState) needs {std.sys.Fs,std.sys.Env} fails {Prob
         if st.stage=="rl" && is_policy5(st.recipe) {
             let supervised:view PostRecord=b.post[k]
             let kind=workspace_kind(supervised.state.recipe)
-            let direct=direct_policy(st.recipe)
-            check(supervised.state.stage=="sft" && (direct || v5_fit(supervised)) && cap_complete(supervised) &&
-                !repeat5(supervised),"Require the measured supervised branch")?
+            let policy=policy_study(st.recipe)
+            let direct=policy.origin==V5_WIDE
+            let fixed=policy.origin==V5_CONTROL
+            check(cap_complete(supervised) && !repeat5(supervised),"Require a completed training parent")?
+            if fixed {
+                check(kind==0 && st.parent==V5_CONTROL && supervised.state.recipe=="v41-fixed" &&
+                      supervised.state.stage=="rl" && supervised.state.parent==V5_WIDE &&
+                      !supervised.dialogue.is_empty(),"Expected the measured V4.1 policy")?
+            }else{
+                check(supervised.state.stage=="sft" && (direct || v5_fit(supervised)),"Require the measured supervised branch")?
+            }
             if direct {
                 check(kind==0 && st.parent==V5_WIDE && supervised.state.recipe=="v41-wide-u1503" &&
                     supervised.state.step==1503 && supervised.state.parent==I_BASE,"Require the frozen V4.1 supervised checkpoint")?
                 if reteach(st.recipe) {
                     let ready=false
-                    let reference=if policy_study(st.recipe).mixed_only {"v5-correct-direct-skills"}else{"v5-correct-direct-broad"}
+                    let reference=if policy.mixed_only {"v5-correct-direct-skills"}else{"v5-correct-direct-broad"}
                     for prior in b.post {
                         if prior.state.parent==V5_WIDE && prior.state.recipe==reference &&
                             cap_complete(prior) && !prior.dialogue.is_empty() {ready=true}
                     }
                     check(ready,"First measure the matched direct control")?
                 }
-            }else if correction_policy(st.recipe) {
+            }else if !fixed && correction_policy(st.recipe) {
                 check(kind==13 && correction(supervised.state.recipe) && supervised.state.parent==V5_WIDE &&
                     !supervised.dialogue.is_empty(),"Require the audited corrective SFT branch")?
                 if !std.text.ends_with(st.recipe,"-repeat") {

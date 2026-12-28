@@ -9,6 +9,7 @@
 #include "head.h"
 #include "fp4.h"
 #include "data.h"
+extern "C" void ch_screen_stream(void*,const char*,const char*);
 #include "distributed.h"
 #include "eval.h"
 #include <filesystem>
@@ -136,6 +137,14 @@ __global__ void decode_logp(const B* logits,const float* norms,const int* ids,
         }
     }
     scores[j]=lp;
+}
+
+// Count real training targets after every mask. Tags, controls and padding
+// still consume work and appear in the raw position count.
+__global__ void count_text(const int *y,int n,float* sum){
+    int i=blockIdx.x*blockDim.x+threadIdx.x;
+    unsigned hit=__ballot_sync(~0u,i<n&&y[i]>=16);
+    if(!(threadIdx.x&31)&&hit)atomicAdd(sum,float(__popc(hit)));
 }
 
 struct Config {
@@ -280,14 +289,16 @@ struct Model {
     size_t total=0,free_initial=0,peak=0;
     B *wt,*norm,*temp,*grad,*grad_tmp,*grad_q,*grad_raw,*selected;
     B *last_x=nullptr;
-    float *master,*acc=nullptr,*avg=nullptr,*gates,*prior,*dg,*mem_p,*mem_target;
+    float *master,*acc=nullptr,*avg=nullptr,*gates=nullptr,*prior,*dg,*mem_p=nullptr,*mem_target;
     float *weights,*loss,*metric,*logp;
-    int *x,*y,*pos,*cu,*cand,*mem_id,*which,*top;
+    int *x,*y,*pos,*cu,*cand,*mem_id=nullptr,*which,*top;
     float2 *rope;
     int tsa=0;
     double progress=0;
     vector<Hidden> states;
-    float measured[2]{};
+    bool screened=false;
+    uint64_t content=0,head_rows=0;
+    float measured[3]{};
     int nseq=0,maxseq=0;
 
     void configure(){
@@ -311,7 +322,8 @@ struct Model {
         c.end=en("CH_TO",split?(c.begin<c.l/2?c.l/2:c.l):std::max(2,c.l-1),c.begin+1,c.l);
         c.loop_start=ef("CH_LOOP_START",.55f,0,1);
         c.skip=ef("CH_SKIP",.25f,0,1);
-        fail_if(!en("CH_COPY",1,0,1)||en("CH_MEMORY",0,0,1),"V3 uses a learned local pointer");
+        c.pointer=-en("CH_COPY",1,0,1);
+        fail_if(en("CH_MEMORY",0,0,1),"Unsupported memory mode");
         c.sharp=ef("CH_SHARP",1.44f,.1f,5.f);
         c.bias=ef("CH_BIAS",-.8f,-16,4);
         c.power=ef("CH_BAG_POWER",.5f,.5f,1);
@@ -335,16 +347,20 @@ struct Model {
             {
                 auto& p=l.sparse;
                 int e=routing.experts,k=routing.width;
-                define(p.route,e,d,V3_ADAM,.25f*scale,.001f,.01f);
-                define(p.bias,1,e,V3_SCALAR,0,.01f,0);
+                if(e){
+                    define(p.route,e,d,V3_ADAM,.25f*scale,.001f,.01f);
+                    define(p.bias,1,e,V3_SCALAR,0,.01f,0);
+                }else e=1;
                 p.up.resize(e);p.down.resize(e);
                 // Adjacent storage for grouped GEMMs; independent Muon states.
                 for(auto& w:p.up)define(w,k,d,V3_MUON,.55f*scale,lr,wd);
                 for(auto& w:p.down)define(w,d,k,V3_MUON,0,lr,wd);
             }
         }
-        define(pointer.projection,localcp::QK,d,V3_MUON,scale,lr,wd);
-        define(gate,1,d+8,V3_SCALAR,0,ef("CH_GATE_LR",.002f,0,1),0);
+        if(c.pointer){
+            define(pointer.projection,localcp::QK,d,V3_MUON,scale,lr,wd);
+            define(gate,1,d+8,V3_SCALAR,0,ef("CH_GATE_LR",.002f,0,1),0);
+        }
         if(split){
             define(pred_emb,VOC,d,V3_EMBED,.8f,emb_lr,0.f);
             // Keep slices independent in Muon, contiguous in both W and dW.
@@ -395,11 +411,11 @@ struct Model {
         pos=arena.get<int>(m);cu=arena.get<int>(m+1);
         cand=arena.get<int>(VOC);
         weights=arena.get<float>(m*ns);
-        loss=arena.get<float>(m);metric=arena.get<float>(2);
+        loss=arena.get<float>(m);metric=arena.get<float>(3);
         logp=arena.get<float>(m);top=arena.get<int>(m);
         which=arena.get<int>(m);
         selected=arena.get<B>(z);
-        {
+        if(c.pointer){
             gates=arena.get<float>(m);prior=arena.get<float>(m);dg=arena.get<float>(m);
             pointer.allocate(arena,m,training,s);
             int slots=training?1:localcp::W;
@@ -441,7 +457,7 @@ struct Model {
             u.out=arena.get<B>(z);u.lse=arena.get<float>(m*h);
             u.y=arena.get<B>(z);u.b=arena.get<B>(z);
             const int width=routing.width*routing.top;
-            u.expert_state=arena.get<char>(moe::state_bytes(routing,m,d));
+            if(routing.experts)u.expert_state=arena.get<char>(moe::state_bytes(routing,m,d));
             if(ple){
                 u.gate_lex=arena.get<B>(m*STRIPE);u.value_lex=arena.get<B>(m*STRIPE);
             }
@@ -497,11 +513,13 @@ struct Model {
             fail_if(c.seconds!=en("CH_SECONDS",300,1,31536000),"horizon mismatch");
             if(training)fail_if(c.bag!=en("V3_BAG",8,1,8),"resume bag size differs");
         }
-        fail_if(c.reserved||c.pointer!=-1,"unsupported output layer");
+        fail_if(c.reserved||(c.pointer!=-1&&c.pointer!=0),"unsupported output layer");
+        if(training)fail_if(c.pointer!=-en("CH_COPY",1,0,1)||c.ff!=en("CH_FF",c.ff,128,8192),"changed feed-forward or copy setting");
         fail_if(c.l<2||c.l>48||c.d<128||c.d>1024||c.ff<=0||c.ff>8192||c.d%64||c.ff%64||
                 (c.hd!=64&&c.hd!=128)||c.d%c.hd||c.begin<0||c.end<=c.begin||c.end>c.l||
                 c.loops<1||c.loops>4||bucket(c.bag)!=c.bag||c.bag>8,"bad geometry");
-        fail_if(!routing.valid()||routing.every!=1,"V3 requires routed feed-forward layers");
+        if(routing.experts)fail_if(!routing.valid()||routing.every!=1,"invalid routed geometry");
+        else routing={0,c.ff,1,1};
         fail_if(split&&c.loops>1&&c.begin<c.l/2&&c.end>c.l/2,"a loop cannot cross the prediction boundary");
         if(training)inner=en("CH_INNER",1,1,8);
         fail_if(inner&(inner-1),"CH_INNER must be 1, 2, 4 or 8");
@@ -565,9 +583,13 @@ struct Model {
             string path=env("CH_DATA","data/v4");
             data=v3_data_open(path.c_str(),rank,world,rows);
             fail_if(!data,"training loader: "+path);
+            const auto masks=env("CH_EXCLUSIONS");
+            fail_if(masks.empty()&&(!routing.experts||!c.pointer||c.bag!=8),"controls require the screened training stream");
+            screened=!masks.empty();
+            if(screened)ch_screen_stream(data,path.c_str(),masks.c_str());
         }
         TRY(dist_sync(s));
-        fprintf(stderr,"V3 rank %d/%d %dL x %dd f%d h%d loops%d parameters=%zu activation/param pool=%.1f MiB\n",
+        fprintf(stderr,"Native rank %d/%d %dL x %dd f%d h%d loops%d parameters=%zu activation/param pool=%.1f MiB\n",
             rank,world,c.l,c.d,c.ff,c.heads(),c.loops,params(),double(arena.bytes)/1048576);
     }
     Attention* plan(){
@@ -769,7 +791,7 @@ struct Model {
             gather_rows<<<blocks(nr*d/8),256,0,s>>>(norm,which,selected,nr,d);
             h=selected;
         }
-        const bool mix=stride==1;
+        const bool mix=c.pointer&&stride==1;
         if(mix){
             pointer.forward(blas,s,norm,n,x,pos,training?nullptr:which,y,nr,exact,
                                            mem_id,mem_p,mem_target,prior);
@@ -811,7 +833,7 @@ struct Model {
         for(int i=1;i<=ticks;i++)
             clock_h[i]={float(mult),float(pr),float(ticks),int(first+i),ticks};
         CU(cudaMemcpyAsync(clock_d,clock_h.data(),(ticks+1)*sizeof(V3OptStep),cudaMemcpyHostToDevice,s));
-        CU(cudaMemsetAsync(metric,0,2*sizeof(float),s));
+        CU(cudaMemsetAsync(metric,0,sizeof(measured),s));
         double hide=(smooth&1)?std::clamp((pr-.42)/.40,0.,1.):0.;
         v3_tag_dropout(data,hide);
         if(v3_data_begin(data,st,ph,window,weighted,ticks))
@@ -848,11 +870,13 @@ struct Model {
         int k=VOC;
         // Spread categorical changes across successive microbatches rather than
         // flipping the denominator on every sample at the same time.
+        // Use the same global microbatch for dropout and head scheduling.
+        // Rank-interleaving i*world+rank is wrong when a rank owns several rows per tick.
+        const int group=micros/ticks;
+        const int logical=(i/group*world+rank)*group+i%group;
         double head_clock=progress;
         if((smooth&2)&&stride==1){
             int total_micros=world*micros;
-            int group=micros/ticks;
-            int logical=(i/group*world+rank)*group+i%group;
             double u=double(((logical*7+step*5LL)%total_micros+.5))/total_micros;
             head_clock+=.18*(u-.5);
         }
@@ -861,10 +885,12 @@ struct Model {
             if(count<VOC)k=v3_data_candidates(data,cand,count,s);
             fail_if(k<=0||k>VOC,"candidate selection");
         }
+        if(screened)head_rows+=uint64_t(n)*k;
         prof.mark("loader");
         Attention* a=plan();
-        if(feature_drop||residual_drop)CU(cudaMemsetAsync(micro_id,world*i+rank,sizeof(unsigned),s));
+        if(feature_drop||residual_drop)CU(cudaMemsetAsync(micro_id,logical,sizeof(unsigned),s));
         dispatch({0,n,nseq,maxseq,stride,k,passes},[&](){
+            if(screened)count_text<<<blocks(n*stride),256,0,s>>>(y,n*stride,metric+2);
             forward(a);predict(k,n,false);backward(a);
         });
         if(sense){TRY(lex_record(sense,dread_s,i*n,n,ticks));prof.mark("sense_back");}
@@ -880,6 +906,15 @@ struct Model {
         fail_if(++sub>ticks,"unexpected extra dense tick");
         if(world>1)TRY(dist_average(acc,total,s));
         prof.mark("reduce");
+#ifdef CH_SYNTHETIC_REDUCTION_TEST
+        if(!rank && !step){
+            TRY(dist_sync(s));
+            std::ofstream file(out+"/gradient",std::ios::binary);
+            file.exceptions(std::ios::badbit|std::ios::failbit);
+            write_device(file,acc);
+            file.close();
+        }
+#endif
         // The graph must bind this substep's device clock. scale=ticks
         // converts the accumulated 1/local gradients into a subbatch mean.
         dispatch({1,sub,0,0,0,0,0},[&](){
@@ -893,6 +928,7 @@ struct Model {
     void finish(double* info){
         fail_if(sub!=ticks,"incomplete dense step");
         if(world>1)TRY(dist_average(metric,1,s));
+        if(world>1&&screened)TRY(dist_sum(metric+2,1,s));
         // Lexical gradients already sum to the outer local mean. They see
         // one slow tick, unit scale and the largest dense norm for clipping.
         if(sense){TRY(lex_step(sense,clock_d,metric+1,clip,ticks));prof.mark("sense_update");}
@@ -909,6 +945,10 @@ struct Model {
         if(!(std::isfinite(measured[0])&&std::isfinite(measured[1]))){
             fprintf(stderr,"step %d loss %g norm %g\n",step,measured[0],measured[1]);
             throw std::runtime_error("non-finite update");
+        }
+        if(screened){
+            fail_if(!(measured[2]>0&&measured[2]<=GLOBAL*stride),"invalid training exposure");
+            content+=uint64_t(measured[2]);
         }
         prof.report(step);
         if(step<3||step%10==0||peak==0){
@@ -989,6 +1029,11 @@ struct Model {
                 TRY(v3_data_save(data,(dir+"/sampler").c_str()));
             }
             f.close();
+            if(screened){
+                std::ofstream totals(dir+"/exposure");
+                totals<<counts[0]<<" "<<content<<" "<<head_rows<<" "<<world<<"\n";totals.close();
+                fail_if(!totals,"cannot save exposure");
+            }
             if(sense)TRY(lex_save(sense,(dir+"/sense").c_str(),final,counts[0]));
             if(lex)TRY(lex_save(lex,(dir+"/lexical").c_str(),final,counts[0]));
             if(!final&&fs::exists(dst)){
@@ -1024,6 +1069,12 @@ struct Model {
             if(inner>1){
                 int saved_inner=0;f.read((char*)&saved_inner,sizeof(saved_inner));
                 fail_if(inner!=saved_inner,"CH_INNER differs from checkpoint");
+            }
+            if(screened){
+                uint64_t steps=0;int ranks=0;
+                std::ifstream totals(dir+"/exposure");
+                fail_if(!(totals>>steps>>content>>head_rows>>ranks)||steps!=counts[0]||
+                        content>counts[2]||!content||!head_rows||ranks!=world,"wrong exposure at restart");
             }
             read_device(f,avg);
             vector<char> tmp(v3opt_bytes(opt));f.read(tmp.data(),tmp.size());
@@ -1075,8 +1126,10 @@ struct Model {
 
     void read_distribution(const B* hidden,bool append){
         blas.lin(1,decoder,hidden,temp);
-        kv::copy_pointer(pointer,s,hidden,c.d,n,append,x,pos,which,mem_id,mem_p,prior);
-        gate_fwd<<<1,32,0,s>>>(hidden,gate.master,prior,gates,1,c.d,c.bias);
+        if(c.pointer){
+            kv::copy_pointer(pointer,s,hidden,c.d,n,append,x,pos,which,mem_id,mem_p,prior);
+            gate_fwd<<<1,32,0,s>>>(hidden,gate.master,prior,gates,1,c.d,c.bias);
+        }
         auto* result=reinterpret_cast<float*>(hw);
         decode_norm<<<1,256,0,s>>>(temp,loss);
         decode_logp<<<VOC/256,256,0,s>>>(temp,loss,mem_id,mem_p,gates,localcp::W,result);

@@ -9,7 +9,7 @@ OBJ := .cache/obj-$(SM)
 DEPS ?= .cache/fa2
 NVCC := $(CUDA)/bin/nvcc
 NV := -std=c++17 -O3 --use_fast_math -lineinfo -Xcompiler=-fPIC,-pthread
-KERNELS := $(patsubst native/%.cu,$(OBJ)/%.o,$(wildcard native/*.cu))
+KERNELS := $(patsubst native/%.cu,$(OBJ)/%.o,$(filter-out native/data.cu,$(wildcard native/*.cu)))
 .PHONY: all test verify stream app lib/libchcuda.so
 all: chrysalis lib/libeval.so app
 
@@ -30,6 +30,7 @@ $(OBJ)/moe.o: native/moe.cu native/moe.h $(DEPS)/ready | $(OBJ)
 	$(NVCC) $(NV) -arch=sm_$(SM) --expt-relaxed-constexpr --expt-extended-lambda -I$(DEPS)/cutlass/include -c $< -o $@
 $(OBJ)/fp4.o: native/fp4.cu native/fp4.h | $(OBJ)
 	$(NVCC) $(NV) -arch=sm_$(SM)a -c $< -o $@
+$(OBJ)/screened.o: native/data.cu v1/stream.cuh v1/masks.h
 $(OBJ)/%.o: native/%.cu $(wildcard native/*.cuh native/*.h) | $(OBJ)
 	$(NVCC) $(NV) -arch=sm_$(SM) -c $< -o $@
 # The reference adapters feed the same immutable packed-data reducer.
@@ -124,3 +125,51 @@ verify-continuity: $(OBJ)/continuity-test
 	  cmp .cache/v1-parity/libchcuda.so lib/v1/libchcuda.so; \
 	  tmp=$$(mktemp -d); trap 'rm -rf -- "$$tmp"' EXIT; \
 	  LD_LIBRARY_PATH="$(CURDIR)/lib/v1:$(CUDA)/lib64" $< --gpu "$$tmp/check"
+
+# Research controls are opt-in. A build never trains or evaluates a model.
+STUDY := native/study
+AB := $(FIRST)/ablation
+.PHONY: study-build verify-study scale-kit
+study-build: all lib/ablation/libchcuda.so $(OBJ)/study-test $(OBJ)/serving-test $(OBJ)/causal-test $(AB)/replay $(AB)/knockout
+$(OBJ)/study-test: $(STUDY)/study_test.cc $(OBJ)/moe.o native/data.cu v1/stream.cuh v1/masks.h
+	$(NVCC) $(NV) -arch=sm_$(SM) -I native -x cu -c $< -o $@.o
+	$(NVCC) $@.o $(OBJ)/moe.o -lcublas -o $@
+$(OBJ)/causal-test: $(STUDY)/causal_test.cu native/model.cu $(filter-out $(OBJ)/model.o,$(KERNELS))
+	$(NVCC) $(NV) -arch=sm_$(SM) -I native -c $< -o $@.o
+	$(CXX) $@.o $(filter %.o,$^) -L$(CUDA)/lib64 -lcudart -lcuda -lcublas -lcublasLt -lnccl -l:libzstd.so.1 -ldl -pthread -o $@
+$(OBJ)/serving-test: $(STUDY)/serving_test.cc | $(OBJ)
+	$(CXX) -std=c++17 -O3 -I$(CUDA)/include $< -o $@ -L$(CUDA)/lib64 -lcudart -ldl
+$(AB)/patched: $(STUDY)/v1_control.patch $(wildcard v1/*.cuh v1/*.h v1/*.cu)
+	mkdir -p $(AB)
+	cp -p v1/*.{cuh,h,cu} $(AB)/
+	patch --fuzz=0 -s -d $(AB) -p1 < $<
+	touch $@
+# Staged copies keep the frozen V1 implementation and release ABI intact.
+AB_OBJS := $(FIRST)/attention.o $(FIRST)/groups.o $(OBJ)/eval.o $(FIRST)/fla/fla.a
+AB_LIBS := -L$(CUDA)/lib64 -lcudart -lcuda -lcublas -lcublasLt -l:libjson-c.so.5 -pthread -ldl
+$(AB)/%.o: $(STUDY)/%.cc $(STUDY)/v1_control.cc $(AB)/patched $(FIRST)/fla/fla.a
+	$(NVCC) $(V1NV) -Xcompiler=-mavx2,-mfma -I$(AB) -I"$(CH_REFERENCE_PREFIX)/lib/python3.12/site-packages/torch/include" -x cu -c $< -o $@
+$(AB)/knockout: $(AB)/knockout.o $(AB_OBJS)
+	$(CXX) -o $@ $^ $(AB_LIBS)
+lib/ablation/libchcuda.so: $(AB)/v1_control.o $(AB_OBJS)
+	mkdir -p $(@D)
+	$(CXX) -shared -Wl,-z,defs -o $@.tmp $^ $(AB_LIBS)
+	mv $@.tmp $@
+$(AB)/replay: v1/verify.cc lib/ablation/libchcuda.so
+	$(CXX) -std=c++17 -O3 -I native -Dch_init=v1_init -Dch_restore=v1_restore $< -Llib/ablation -lchcuda -Wl,-rpath-link,$(CUDA)/lib64 -o $@
+verify-study: $(OBJ)/study-test
+	$< data/v4 .cache/post/omissions
+	@set -e; exec 8<>logs/generation.lock; flock -nx 8; exec 9<>logs/trial.lock; flock -nx 9; $< gpu
+
+# No real corpus, tokens or checkpoints go into this hardware check.
+KIT := $(OBJ)/synthetic
+$(OBJ)/synthetic-model.o: native/model.cu $(wildcard native/*.cuh native/*.h) | $(OBJ)
+	$(NVCC) $(NV) -DCH_SYNTHETIC_REDUCTION_TEST -arch=sm_$(SM) -c $< -o $@
+$(KIT)/libchcuda.so: $(filter-out $(OBJ)/model.o,$(KERNELS)) $(OBJ)/synthetic-model.o
+	mkdir -p $(KIT)
+	$(CXX) -shared -Wl,-z,defs -o $@ $^ -L$(CUDA)/lib64 -lcudart -lcuda -lcublas -lcublasLt -lnccl -l:libzstd.so.1 -ldl -pthread
+scale-kit: $(KIT)/libchcuda.so
+	$(CXX) -std=c++17 -O3 -I$(CUDA)/include -I native $(STUDY)/scale_test.cc -L$(KIT) -lchcuda -L$(CUDA)/lib64 -lcudart -Wl,-rpath,'$$ORIGIN' -o $(KIT)/scale
+	find .cache/post/omissions -mindepth 2 -maxdepth 2 -type f -name '*.bin' -printf '%P\n' | LC_ALL=C sort >$(KIT)/pools
+	test "$$(wc -l <$(KIT)/pools)" = 72
+	cp $(STUDY)/scale_test.sh $(KIT)/smoke.sh

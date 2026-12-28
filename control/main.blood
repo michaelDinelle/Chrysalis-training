@@ -62,6 +62,12 @@ fn dispatch(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.s
     check(!args.is_empty(),"Expected a dashboard, playground, data or research command")?
     let a=args[0]
     let n=args.len()
+    if a=="token-prefixes" && n==1 {
+        let table=""
+        for id in v1_prefix(lexicon(home)?) {table.push("$id\n")}
+        std.sys.Stdio.write_out(table)?
+        return
+    }
     if a=="token-lengths" && n==1 {
         let t=lexicon(home)?
         let sizes=""
