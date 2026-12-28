@@ -530,7 +530,10 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
         loss_point(held.view_of(),out,mut st)?
         evaluation_pass(lexicon(root)?,data,out,stage=="bench",mut st,0)?
     }
-    else if stage=="check" {post_parity(lexicon(root)?)?}
+    else if stage=="check" {
+        if st.recipe=="transfer" {transfer_check(lexicon(root)?,out)?}
+        else {post_parity(lexicon(root)?)?}
+    }
     else {fail .Invalid {msg:"Unknown post-training action"}}
     if train {
         let meta=counters_of(st)

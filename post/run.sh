@@ -44,7 +44,7 @@ fi
 case "$stage/$recipe" in
     validate/*|measure/*) [[ $recipe == final || $recipe =~ ^[1-9][0-9]{1,4}m?$ ]] || usage ;;
     sft/v4-*) [[ $recipe =~ ^v4-(mixed|cover|half|coverhalf|quarter)-u[1-9][0-9]*$ ]] || usage ;;
-    base/v1|base/v1-text|sft/broad|sft/concise|sft/practice|sft/balanced|sft/mixed|sft/transfer|sft/joint|sft/rank|rl/loo8|rl/long8|rl/focused8|dev/greedy|bench/frozen|check/parity) ;;
+    base/v1|base/v1-text|sft/broad|sft/concise|sft/practice|sft/balanced|sft/mixed|sft/transfer|sft/joint|sft/rank|rl/loo8|rl/long8|rl/focused8|dev/greedy|bench/frozen|check/parity|check/transfer) ;;
     *) usage ;;
 esac
 if [[ $stage == base ]]; then [[ $parent == scratch ]] || usage

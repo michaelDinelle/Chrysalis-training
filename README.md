@@ -212,10 +212,13 @@ Use the existing screened V1 checkpoint on the rental. The V4 prefix ends after 
 | Run the matched policy stage | `bash post/run.sh rl SFT_ID long8` |
 | Reallocate fresh draws from training outcomes | `bash post/run.sh rl RL_ID focused8` |
 | Inspect the private retention-constrained candidate | `./lab candidate BASE_ID v4` |
+| Check transfer after selection | `bash post/run.sh check MODEL_ID transfer` |
 
 The base in this campaign is `20261227T173012Z-95b8eb`. Use the run ID returned by each stage. Each command is independent. For learning-rate controls use `v4-half-u1503` or `v4-quarter-u1503`. The `v4-cover-u1503` treatment replaces some replay examples with length-matched examples from previously absent domains. It preserves packed positions, response weights and instruction examples. `v4-coverhalf-u1503` also halves the learning rate.
 
 V4 selection requires all four complete evaluations and a terminal validation BPB of at most 0.645. Among eligible candidates, the highest equal-task mean of the eight private accuracies wins, with ties retaining the earlier candidate. CORE and the reference BPBs are diagnostics. The existing public release, its one-time freeze and the one-hour research ranking remain separate.
+
+The optional transfer check uses 128 deterministic examples per family. Arithmetic and equivalent word problems use the math prompt and a 256-token limit. Copy, recall, correction and JSON tasks use chat formatting and a 64-token limit. All use greedy decoding and require a complete response. The raw transcript stays on the rental. These are functional checks on six templates. They do not establish general instruction ability or participate in selection.
 
 </details>
 

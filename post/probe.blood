@@ -182,3 +182,72 @@ fn checkpoint_eval(t:Lexicon,dir:str,out:str,mut st:TuneState,mut next:u64,valid
     evaluation_pass(t,dir,out,false,mut st,next)?
     next+=1
 }
+
+// Independent transfer check. These deterministic prompts never feed the
+// sampler or the candidate selector. Grade only complete responses.
+const TRANSFER_SET:[str;6]=["arithmetic","story","copy","recall","correction","structure"]
+fn transfer_item(kind:u64,i:u64) -> (str,str) {
+    let seed=std.hash.mix64(i+0x4a3967u64)
+    let a=13u64+seed%65u64
+    let b=4u64+(seed/71u64)%27u64
+    let c=1u64+(seed/2309u64)%12u64
+    let answer=a+b-c
+    let code=10000u64+std.hash.mix64(seed)%90000u64
+    let other=10000u64+(code+17317u64)%90000u64
+    match kind {
+        0=>return (math_prompt("What is $a + $b - $c?"),"$answer")
+        1=>return (math_prompt("A studio has $a prints. It receives $b more and sells $c. How many prints remain?"),"$answer")
+        2=>return ("User: The studio key is $code. Reply with just the studio key.\nAssistant:","$code")
+        3=>return ("User: The studio key is $code. Remember it.\nAssistant: OK.\nUser: What was the studio key? Reply with just the number.\nAssistant:","$code")
+        4=>return ("User: The studio key is $other.\nAssistant: OK.\nUser: Correction, it is now $code. Reply with just the current key.\nAssistant:","$code")
+        _=>return ("User: Return only a JSON object containing the numeric field \"key\" with value $code.\nAssistant:","{\"key\":$code}")
+    }
+}
+fn passes_transfer(kind:u64,response:str,target:str,complete:bool) -> bool {
+    if !complete {return false}
+    let s=std.text.trim(response)
+    if kind<2 {
+        let parsed=reward_answer(s,true)
+        return if parsed=="" {canonical(s)==target}else{parsed==target}
+    }
+    if kind==5 {
+        let doc=std.json.Doc.parse(s) ?? return false
+        let v=doc.root()
+        return v.is_object() && v.len()==1 && num(v,"key")==decimal(between(target,"key",":","}") ?? "")
+    }
+    s==target
+}
+fn transfer_check(t:Lexicon,out:str) needs {Post,std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
+    let file=std.sys.Fs.open("$out/transfer-check.jsonl",.CreateNew)?
+    defer {std.sys.Fs.close(move file) ?? ()}
+    for k in 0..TRANSFER_SET.len() {
+        let tasks:Vec<ProblemSet> = []
+        let seen=std.Set.new<str>()
+        let index=0u64
+        while tasks.len()<128 {
+            let (text,key)=transfer_item(k,index)
+            index+=1
+            check(index<=1024,"Duplicate transfer items")?
+            if !seen.insert(text.clone()) {continue}
+            tasks.push(ProblemSet {task:TRANSFER_SET[k].clone(),key,prompt:encode_text(t,text)})
+        }
+        let passed=0u64
+        let clipped=0u64
+        let limit=if k<2 {256u64}else{64u64}
+        for group in 0..4u64 {
+            let first=group*32u64
+            let draws=generate_batch(tasks,first,first+32u64,1,0.0f32,limit,1701)?
+            for j in 0..draws.len() {
+                let n=first+j
+                let r:view Draw=draws[j]
+                let text=sequence(t,r)
+                let hit=passes_transfer(k,text,tasks[n].key,r.done)
+                if hit {passed+=1}
+                if !r.done {clipped+=1}
+                evidence_line(file,"{\"task\":\"${TRANSFER_SET[k]}\",\"i\":$n,\"response\":${json(text)},\"stop\":${r.done},\"passed\":$hit}")?
+            }
+        }
+        log_line("${TRANSFER_SET[k]} $passed/128 clipped=$clipped")?
+    }
+    std.sys.Fs.sync(file,.Stable)?
+}

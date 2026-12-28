@@ -954,3 +954,16 @@ test "replay coverage preserves every non-replay token and every loss weight" {
         }
     }
 }
+
+test "private transfer contracts use only completed generations and reject guessing" {
+    let (_,a)=transfer_item(0,3);let (_,b)=transfer_item(1,3)
+    assert a==b && passes_transfer(1,"#### $a",b,true)
+    assert !passes_transfer(1,"#### $a",b,false)
+    assert !passes_transfer(0,"#### 2\n#### 42","42",true)
+    let (_,x)=transfer_item(2,2);let (_,y)=transfer_item(4,2)
+    assert x==y && passes_transfer(4," $x\n",y,true)
+    assert !passes_transfer(2,"The answer is $x",y,true)
+    assert passes_transfer(5,"{ \"key\": 33 }","{\"key\":33}",true)
+    assert !passes_transfer(5,"{\"key\":\"33\"}","{\"key\":33}",true)
+    assert !passes_transfer(5,"{\"key\":33,\"guess\":42}","{\"key\":33}",true)
+}
