@@ -81,7 +81,7 @@ fn prepare_choices(t:Lexicon,path:str,exam:bool,mut w:StreamEval) needs {std.sys
         let doc=std.json.Doc.parse(line) ?? fail .Invalid {msg:"Invalid choice row"}
         let row=doc.root()
         let task=suite_index(field(row,"task"))?
-        if task<2 {check(exam,"Generation task in private choice set")?;continue}
+        if task<2 {check(exam,"Generation task in development choice set")?;continue}
         let .Some(options)=row.get("choices") else {fail .Invalid {msg:"No answer options"}}
         let key=task-2u64
         queue_choice(t,row,options.len(),key,mut w.full_choices[key])?

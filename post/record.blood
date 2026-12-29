@@ -36,7 +36,7 @@ fn primary_correct(r:Result) -> u64 {
     if normalized_task(r.task) {r.norm}else{r.hits}
 }
 // Post-training only. Share the task definitions with reporting, but
-// read only the last private check. An exact common denominator makes the
+// read only the last development check. An exact common denominator makes the
 // tie rule independent of the ordering of floating-point additions.
 fn v4_branch(b:Book,index:u64) -> bool {
     let i=index
@@ -83,7 +83,7 @@ fn pick_post(b:Book,base:u64,v4:bool) -> u64 fails {Problem} {
 fn print_candidate(root:str,id:str,v4:bool) needs {std.sys.Fs,std.sys.Stdio} fails {Problem,std.sys.IoError} {
     let b=ledger(root)?
     let best=pick_post(b,tune_index(b,id),v4)?
-    check(best!=NONE,"No complete private candidate")?
+    check(best!=NONE,"No complete development candidate")?
     check_post_files(root,b.post[best])?
     log_line(b.post[best].state.id)?
 }
@@ -95,7 +95,7 @@ fn ungraded_candidate(b:Book,id:str) fails {Problem} {
         check(base.targets==TEXT_BUDGET && base.finished && b.post[j].checks.len()==TEXT_MARKS.len(),
             "Incomplete production base")?
         let best=private_pick(b,j)?
-        check(best!=NONE && b.post[best].state.id==id,"Select the complete checkpoint using only private evidence")?
+        check(best!=NONE && b.post[best].state.id==id,"Select the complete checkpoint using only development evidence")?
         for result in b.post {
             if result.state.stage=="bench" {
                 check(release_origin(b,result.state.id)!=j,"The public comparison for this base is already frozen")?
@@ -471,7 +471,7 @@ fn post_parent(root:str,st:TuneState) needs {std.sys.Fs,std.sys.Env} fails {Prob
         check(fitted(b.post[k].state.stage) && !b.post[k].retired,"Expected available trained weights")?
         if train && std.text.starts_with(st.recipe,"v41-") {
             for prior in b.post {
-                check(prior.follow.len()<2,"The confirmation split is open. This campaign is closed to new training.")?
+                check(prior.follow.len()<2,"Regression split B is recorded. This campaign is closed to new training.")?
             }
         }
         if st.stage=="rl" && is_policy5(st.recipe) {
@@ -524,13 +524,13 @@ fn post_parent(root:str,st:TuneState) needs {std.sys.Fs,std.sys.Env} fails {Prob
         }
         if train && std.text.starts_with(st.recipe,"v5-") {
             check(release_origin(b,st.parent)==tune_index(b,I_BASE) && !b.post[k].caps.is_empty(),"Expected measured V5 parent")?
-            check(v5_open(b),"The V5 confirmation is open. Fitting is closed")?
+            check(v5_open(b),"V5 regression split B is recorded. Fitting is closed")?
             for prior in b.post {
                 check(prior.state.recipe!=st.recipe || prior.state.parent!=st.parent,"V5 recipe and seed already measured")?
             }
             if std.text.ends_with(st.recipe,"-repeat") {
                 let selected=pick5(b,false)?
-                check(b.post[selected].state.parent==st.parent && st.recipe=="${b.post[selected].state.recipe}-repeat","Repeat only the private winner")?
+                check(b.post[selected].state.parent==st.parent && st.recipe=="${b.post[selected].state.recipe}-repeat","Repeat only the development winner")?
             }
         }
         if st.stage=="sft" && std.text.starts_with(st.recipe,"v5-") {

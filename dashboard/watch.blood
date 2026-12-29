@@ -433,7 +433,7 @@ fn capability_details(p:std.json.DocNode) -> str {
         let q=std.json.decode_bytes<CapScore>(row.raw_bytes()) ?? return ""
         if q.by_family.len()!=CAP_DEV.len() {return ""}
         let held=q.split=="confirm"
-        let label=if held {"Confirmation"}else{"Development"}
+        let label=if held {"Regression B"}else{"Development"}
         let score=percentage(cap_hits(q).to_f64(),768.0)
         head.push("<span>$label · $score · ${cap_pairs(q)}/384 pairs</span>")
         let clipped=0u64;let calls=0u64;let bad=0u64;let covered=0u64;let total=0u64
@@ -452,11 +452,11 @@ fn capability_details(p:std.json.DocNode) -> str {
     if p.get("dialogue") is .Some(extra) {
         let it=extra.elems()
         while it.next(extra) is .Some(x) {
-            let split=if field(x,"split")=="audit" {"External audit"}else if field(x,"split")=="confirm" {"Confirmation"}else{"Development"}
+            let split=if field(x,"split")=="audit" {"External regression"}else if field(x,"split")=="confirm" {"Regression B"}else{"Development"}
             body.push("<div><h3>Open replies · $split</h3><p>${fixed(num(x,"n"),0)} prompts · 256 tokens · greedy</p><p class='foot'>${fixed(num(x,"loops"),0)} repeated passages · ${fixed(num(x,"clipped"),0)} at limit · ${fixed(num(x,"brief"),0)} with ≤3 words · ${fixed(num(x,"role"),0)} empty or malformed</p><p class='foot'>Counts may overlap. Human judgments pending.</p></div>")
         }
     }
-    "<details class='panel portalplan checktable instructions'><summary>V5 transfer · ${std.text.join(head," ")}</summary><p>Private final checkpoint · First counts strict greedy successes. Pairs require both requests. Any includes two extra samples. The content check allows partial matches on format and writing tasks. Code covers bounded expressions and tools use simulated records.</p><div class='grid watchlog'>$body</div></details>"
+    "<details class='panel portalplan checktable instructions'><summary>V5 transfer · ${std.text.join(head," ")}</summary><p>Public regression · Final checkpoint · First counts strict greedy successes. Pairs require both requests. Any includes two extra samples. The content check allows partial matches on format and writing tasks. Code covers bounded expressions and tools use simulated records.</p><div class='grid watchlog'>$body</div></details>"
 }
 fn instruction_details(p:std.json.DocNode) -> str {
     let .Some(records)=p.get("follow") else {return ""}
@@ -469,7 +469,7 @@ fn instruction_details(p:std.json.DocNode) -> str {
         let held=m.split=="confirm"
         if (!held && m.split!="dev") || m.hits.len()!=8 || m.pairs.len()!=8 {return ""}
         let names=if held {TEST_FAMILIES}else{DEV_FAMILIES}
-        let split=if held {"Confirmation"}else{"Development"}
+        let split=if held {"Regression B"}else{"Development"}
         let hits=0u64;let pairs=0u64
         let body=""
         for i in 0..names.len() {
@@ -481,7 +481,7 @@ fn instruction_details(p:std.json.DocNode) -> str {
         tables.push("<div><h3>$split</h3><div class='scroll'><table><thead><tr><th>Family</th><th>Requests</th><th>Pairs</th></tr></thead><tbody>$body<tr><td>Overall</td><td>${percentage(hits.to_f64(),2.0*all.to_f64())}</td><td>${percentage(pairs.to_f64(),all.to_f64())}</td></tr></tbody></table></div>")
         tables.push("<p class='foot'>${m.cut} clipped · ${m.role} extra role markers · ${fixed(m.elapsed,2)} s</p></div>")
     }
-    "<details class='panel portalplan checktable instructions'><summary>Instruction following ${std.text.join(title," ")}</summary><p>Final checkpoint · private requests. Both answers must be correct for a pair to pass.</p><div class='grid watchlog'>$tables</div></details>"
+    "<details class='panel portalplan checktable instructions'><summary>Instruction following ${std.text.join(title," ")}</summary><p>Public regression · Final checkpoint. Both answers must be correct for a pair to pass.</p><div class='grid watchlog'>$tables</div></details>"
 }
 fn recent(ts:Vec<StagePoint>,s:std.json.DocNode) -> str {
     let a=ts.len()

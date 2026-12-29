@@ -6,6 +6,7 @@
 <p align="center">
   <a href="#benchmarks">Benchmarks</a> ·
   <a href="#training-curves">Training curves</a> ·
+  <a href="LICENSE">Apache 2.0</a> ·
   <a href="#for-agents">For agents</a>
 </p>
 
@@ -43,6 +44,18 @@ Some historical training data overlapped with public benchmark questions. Treat 
 
 <details>
 <summary><strong>For agents</strong></summary>
+
+### Public regression tests
+
+Run `make regression` with Blood 0.0.23 on the PATH. This CPU-only check exercises the actual prompt generators and graders without model weights, a GPU or downloads. It checks 512 instruction requests and 768 capability requests per split, covering both splits. It tests the harness. A model score requires a checkpoint and the full evaluation environment.
+
+The existing [instruction](post/instruction.blood), [capability](post/capability.blood) and [dialogue](post/review.blood) evaluations are public regression specifications. The historical `dev`, `confirm` and `audit` identifiers remain stable. The dashboard labels `confirm` as **Regression B**. Historical selection commands reproduce the original decisions. These cases cannot establish performance on unseen instructions. Keep them out of training, prompt tuning and rewards. Future claims require new, independent cases kept outside this repository. Raw replies, private inputs, reviewer keys and weights are excluded.
+
+### License and data
+
+The original code and documentation use [Apache 2.0](LICENSE). See [NOTICE](NOTICE) for dependencies. Data and weights have separate terms. The [input recipe](prep/sources.blood) references a [reshuffled ClimbMix dataset](https://huggingface.co/datasets/karpathy/climbmix-400b-shuffle). NVIDIA lists [Nemotron-ClimbMix](https://huggingface.co/datasets/nvidia/Nemotron-ClimbMix) under CC BY-NC 4.0. Review upstream rights before commercial use or weight distribution.
+
+### Operating guide
 
 Read [AGENTS.md](AGENTS.md) for the research plan and operating rules. [results.tsv](results.tsv) drives the charts and dashboard. Regenerate the figures and score tables with `./lab render` and verify them with `./lab audit`.
 
@@ -225,12 +238,12 @@ Use the existing screened V1 checkpoint on the rental. The V4 prefix ends after 
 | Verify the saved weights | `bash post/run.sh validate SFT_ID final` |
 | Run the matched policy stage | `bash post/run.sh rl SFT_ID long8` |
 | Reallocate fresh draws from training outcomes | `bash post/run.sh rl RL_ID focused8` |
-| Inspect the private retention-constrained candidate | `./lab candidate BASE_ID v4` |
+| Inspect the retention-constrained development candidate | `./lab candidate BASE_ID v4` |
 | Check transfer after selection | `bash post/run.sh check MODEL_ID transfer` |
 
 The base in this campaign is `20261227T173012Z-95b8eb`. Use the run ID returned by each stage. Each command is independent. For learning-rate controls use `v4-half-u1503` or `v4-quarter-u1503`. The `v4-cover-u1503` treatment replaces some replay examples with length-matched examples from previously absent domains. It preserves packed positions, response weights and instruction examples. `v4-coverhalf-u1503` also halves the learning rate.
 
-V4 selection requires all four complete evaluations and a terminal validation BPB of at most 0.645. Among eligible candidates, the highest equal-task mean of the eight private accuracies wins, with ties retaining the earlier candidate. CORE and the reference BPBs are diagnostics. The existing public release, its one-time freeze and the one-hour research ranking remain separate.
+V4 selection requires all four complete evaluations and a terminal validation BPB of at most 0.645. Among eligible candidates, the highest equal-task mean of the eight development accuracies wins, with ties retaining the earlier candidate. CORE and the reference BPBs are diagnostics. The existing public release, its one-time freeze and the one-hour research ranking remain separate.
 
 The optional transfer check uses 128 deterministic examples per family. Arithmetic and equivalent word problems use the math prompt and a 256-token limit. Copy, recall, correction and JSON tasks use chat formatting and a 64-token limit. All use greedy decoding and require a complete response. The raw transcript stays on the rental. These are functional checks on six templates. They do not establish general instruction ability or participate in selection.
 
@@ -254,13 +267,13 @@ Run `./lab prepare-requests` after preparing the original supervised inputs. Use
 
 Run `bash post/run.sh check MODEL_ID dev` once for the control and each completed arm. Check the table first. Repeating a recorded check is refused. Each split has 256 situations across eight families. Both requests in a pair must pass. The controller regrades the saved response tokens and stores the counts in the owning model’s development records in [results.tsv](results.tsv). Use `./lab paired-report MODEL_ID` to inspect gains and losses by task. The bootstrap resamples whole families and measures sensitivity to their mix. It cannot quantify seed variation.
 
-`./lab candidate BASE_ID v41` requires four complete evaluations, final validation BPB ≤0.645, an eight-task private mean at least as high as the control’s and a strict gain in complete pairs. The highest pair count wins. Ties go to higher private mean, then earlier entry. Without an eligible improvement the control remains selected. After locking the decision, run `bash post/run.sh check MODEL_ID confirm` for the qualifying finalist and the control to open separate task families. This closes the campaign to further fitting. These controlled tests do not measure general conversational quality. The public comparison and pretraining records are unaffected.
+`./lab candidate BASE_ID v41` requires four complete evaluations, final validation BPB ≤0.645, an eight-task development mean at least as high as the control’s and a strict gain in complete pairs. The highest pair count wins. Ties go to higher development mean, then earlier entry. Without an eligible improvement the control remains selected. After locking the decision, run `bash post/run.sh check MODEL_ID confirm` for the qualifying finalist and the control to open separate task families. This closes the campaign to further fitting. These controlled tests do not measure general conversational quality. The public comparison and pretraining records are unaffected.
 
 ### V5 · Measuring transfer
 
-**V4.1 remains the private control.** We score paired requests alongside retention and generation quality. Extra correct first attempts can still leave a model unable to answer both sides of a changed request. Run `./lab v5-report` to see the measured results, the development decision and confirmation status. The comparison above describes the frozen Chrysalis 1 release.
+**V4.1 remains the regression control.** We score paired requests alongside retention and generation quality. Extra correct first attempts can still leave a model unable to answer both sides of a changed request. Run `./lab v5-report` to see the measured results, the development decision and confirmation status. The comparison above describes the frozen Chrysalis 1 release.
 
-The fixed private control is V4.1 `20261228T055319Z-946419`. The [experiment table](results.tsv) records four full checkpoint checks and a separate transfer measurement for each completed treatment.
+The fixed regression control is V4.1 `20261228T055319Z-946419`. The [experiment table](results.tsv) records four full checkpoint checks and a separate transfer measurement for each completed treatment.
 
 [Transfer tasks](post/capability.blood) cover grounding, constraints, dialogue, reasoning, code and simulated tools. Each split has 384 paired situations across 12 families. The primary score counts requests completed on the first greedy attempt out of 768. A pair succeeds only when both requests pass. Coverage with two extra samples is a separate diagnostic. Code scores require the correct behavior for all 65 inputs in a bounded integer expression language. Tool tasks allow one scoped simulated read and test the answer after the observation. These measures do not establish repository-level coding ability or human preference.
 
@@ -269,14 +282,14 @@ The [curriculum](post/curriculum.blood) combines procedurally generated practice
 | Inspection | Command |
 | --- | --- |
 | Read development results and paired family uncertainty | `./lab v5-report` |
-| Replay all private development responses and compare original versus swapped answer likelihoods | `bash post/run.sh contrast5 RUN_ID` |
+| Replay all development responses and compare original versus swapped answer likelihoods | `bash post/run.sh contrast5 RUN_ID` |
 | Inspect verified reward groups and attributed time | `./lab v5-policy RUN_ID` |
-| Check the private development choice | `./lab candidate BASE_ID v5` |
-| Check the independent decision after confirmation | `./lab candidate BASE_ID v5-confirmed` |
+| Check the development choice | `./lab candidate BASE_ID v5` |
+| Replay the historical regression decision on split B | `./lab candidate BASE_ID v5-confirmed` |
 | Verify retained data, results and evidence | `./lab audit` |
 | Measure warm inference on fixed inputs on an idle GPU | `bash post/workspace.sh time RUN_ID` |
 
-A challenger must improve total first attempts and complete pairs, improve first attempts in at least four areas, stay within the [registered family and retention limits](post/decision.blood), and qualify on a second seed before confirmation opens. The independent families then close the campaign to fitting. [Results](results.tsv) keep each observation attached to its owner. The dashboard reads that table. No inspection command starts training.
+A challenger must improve total first attempts and complete pairs, improve first attempts in at least four areas, stay within the [registered family and retention limits](post/decision.blood), and qualify on a second seed before evaluating split B. Recording that split closes the historical campaign to fitting. [Results](results.tsv) keep each observation attached to its owner. The dashboard reads that table. No inspection command starts training.
 
 [Paired training](post/assignment.blood) compares independent preferences with a joint assignment. Every situation supplies two distinct requests and two different answers. Both treatments score the same four sequences with the same masks. The joint margin measures how strongly the correct assignment is preferred to swapping the answers.
 
@@ -303,7 +316,7 @@ Run each step explicitly in an interactive terminal. Pass the emitted run ID to 
 | Start one continuous V1 run on screened inputs | `bash post/run.sh base scratch v1 20000000000` |
 | Resume an interrupted stage from its committed state | `bash post/run.sh resume RUN_ID` |
 | Check a saved result against the live measurement | `bash post/run.sh validate MODEL_ID final` or replace `final` with a mark in millions, e.g. `250m` |
-| Replay a saved final checkpoint and compare its private evidence without writing any scores | `bash post/run.sh replay MODEL_ID` |
+| Replay a saved final checkpoint and compare its recorded evidence without writing any scores | `bash post/run.sh replay MODEL_ID` |
 | Fill missing measurements on an already saved checkpoint | `bash post/run.sh measure MODEL_ID 100m` or the corresponding snapshot key |
 | Compare packed and interactive scores | `bash post/run.sh check BASE_ID parity` |
 | Supervised fine-tuning | `bash post/run.sh sft BASE_ID broad` |
@@ -318,7 +331,7 @@ Run each step explicitly in an interactive terminal. Pass the emitted run ID to 
 | Verifiable reinforcement learning | `bash post/run.sh rl SFT_ID loo8` |
 | Longer response limit or adaptive training prompt allocation | `bash post/run.sh rl SFT_ID long8` or `bash post/run.sh rl RL_ID focused8` |
 | Prepare the fixed external reference on CPU | `bash post/peer.sh` |
-| Select one complete checkpoint on private development results | `./lab candidate BASE_ID` |
+| Select one complete checkpoint on development results | `./lab candidate BASE_ID` |
 | Score the frozen model once | `bash post/run.sh bench MODEL_ID frozen` |
 
 After verifying an SFT or RL checkpoint with `validate` and `./lab audit`, `./lab retire-post RUN_ID` can free the completed stage’s rolling restart buffers. It preserves the final weights, measurements and answers. Base training snapshots and interrupted stages are ineligible.
@@ -327,7 +340,7 @@ The optional [reference adapter](post/peer.cpp) builds the pinned CPU inference 
 
 The replay needs the archived fresh-data V1 weights, per-horizon scores and original evaluation pack on the host. It compares six measurements at all four checkpoints and binds the pass to the exact native library. A rebuild that changes the library requires another replay. Keep the replay and rehearsal receipts with the screened inputs. Rehearsal checks the actual target masks through the last partial update. Production counts eligible text in warm-up and all later phases. The controller checks each update against the rehearsed schedule and refuses to wrap an exhausted source.
 
-Validation measures the full 640-row holdout at the end of warm-up, every 256 updates and at each target crossing. The **100M, 250M, 500M, 1B, 2B, 4B, 8B, 12B, 16B and 20B** observations come from a single trajectory. They include eight private development tasks. A crossing belongs to the first complete update that reaches it. The last update masks surplus labels to finish at exactly 20B. A recovery transaction saves the sampler, optimizer, weights, averaging state and observation boundary before each milestone. Resume with unchanged inputs only.
+Validation measures the full 640-row holdout at the end of warm-up, every 256 updates and at each target crossing. The **100M, 250M, 500M, 1B, 2B, 4B, 8B, 12B, 16B and 20B** observations come from a single trajectory. They include eight development tasks. A crossing belongs to the first complete update that reaches it. The last update masks surplus labels to finish at exactly 20B. A recovery transaction saves the sampler, optimizer, weights, averaging state and observation boundary before each milestone. Resume with unchanged inputs only.
 
 The archived one-hour control uses `bash post/run.sh base scratch v1 3600`. Its observations use seconds, with `300`, `900`, `1800` and `final` as replay keys. The research chart compares one-hour runs only.
 

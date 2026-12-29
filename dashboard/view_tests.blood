@@ -361,7 +361,7 @@ test "paired scores carry their own split, denominators, family names and stoppi
     let data=std.json.Doc.parse(r#"{"follow":[{"split":"dev","hits":[2,0,0,0,0,0,0,0],"pairs":[1,0,0,0,0,0,0,0]},{"split":"confirm","hits":[1,0,0,0,0,0,0,0],"pairs":[0,0,0,0,0,0,0,0],"cut":6}]}"#)?
     let table=instruction_details(data.root())
     assert std.text.contains(table,"Development · 2/512 requests · 1/256 pairs")
-    assert std.text.contains(table,"Confirmation · 1/512 requests · 0/256 pairs")
+    assert std.text.contains(table,"Regression B · 1/512 requests · 0/256 pairs")
     assert std.text.contains(table,"6 clipped")
     for family in DEV_FAMILIES {assert std.text.contains(table,family)}
     for family in TEST_FAMILIES {assert std.text.contains(table,family)}
@@ -380,14 +380,14 @@ test "a live refresh and a full checkpoint are distinct even at the same update"
     assert measurement_kind(p)=="Full checkpoint · update 2"
 }
 
-test "private transfer scores retain the selected owner, exact attempts and both partitions" {
+test "public regression scores retain the selected owner, exact attempts and both partitions" {
     let c=Capability {hit:4,pairs:1,meaning:5,any_hit:10,clipped:2,repeated:3,tokens:640}
     let r=CapScore {split:"dev",elapsed:1.4,by_family:Vec.filled(12u64,c)}
     let doc=std.json.Doc.parse("{\"caps\":[${std.json.encode<CapScore>(r)}]}")?
     let line=capability_details(doc.root())
     assert std.text.contains(line,"48/768") && std.text.contains(line,"12/384") && std.text.contains(line,"120/768")
     assert std.text.contains(line,"60/768 passed the content check") && std.text.contains(line,"36/384 pairs gave identical replies")
-    assert std.text.contains(line,"Development") && !std.text.contains(line,"Confirmation")
+    assert std.text.contains(line,"Development") && !std.text.contains(line,"Regression B") && std.text.contains(line,"Public regression")
     let empty=std.json.Doc.parse(r#"{"caps":[]}"#)?
     assert capability_details(empty.root())==""
 }

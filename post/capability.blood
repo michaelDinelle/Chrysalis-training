@@ -1,6 +1,6 @@
 namespace lab
 
-// cap5 is a private transfer instrument. Never import its cases, text,
+// cap5 is a public regression suite. Never import its cases, text,
 // keys, seeds or generator into a learning path. Split before rendering.
 const V5_CONTROL:str="20261228T055319Z-946419"
 const V5_WIDE:str="20261228T051416Z-f5b4fc"

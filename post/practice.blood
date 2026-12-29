@@ -3,7 +3,7 @@ namespace lab
 // A training situation has two equally valid requests, not two labels for
 // one question. The alternate answer is wrong *only under this request*.
 // Draw facts and surface forms independently. Disjoint topic dictionaries
-// separate supervised examples, policy practice and both private suites.
+// separate supervised examples, policy practice and both regression suites.
 fn draw_word(text:str,seed:u64) -> str {
     let words=std.text.split(text,"|")
     words[std.hash.mix64(seed)%words.len()].clone()
@@ -185,8 +185,8 @@ fn practice_bytes(root:str) -> std.bytes.Bytes needs {std.sys.Fs} fails {Problem
     for testing in [false,true] {
         for k in 0..8u64 {
             for i in 0..PAIRS {
-                let p=private_pair(testing,k,i)
-                check(seen.insert(p.one.clone()) && seen.insert(p.two.clone()),"Private family collision")?
+                let p=regression_pair(testing,k,i)
+                check(seen.insert(p.one.clone()) && seen.insert(p.two.clone()),"Regression family collision")?
             }
         }
     }

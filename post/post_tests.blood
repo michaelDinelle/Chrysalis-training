@@ -825,7 +825,7 @@ test "a hand-edited choice cannot disagree with its raw measurements" {
     verify_choice(mut b,item.root(),v)?
     assert b.hits==1 && b.norm==0
 }
-test "saved private quarter checks reproduce from their recorded completions" {
+test "saved development quarter checks reproduce from their recorded completions" {
     provide {std.sys.Host} {
         if std.sys.Env.var("CH_RECHECK_DEV") is .Some(root) {
             let b=ledger(root)?
@@ -1015,7 +1015,7 @@ test "replay coverage preserves every non-replay token and every loss weight" {
     }
 }
 
-test "private transfer contracts use only completed generations and reject guessing" {
+test "public regression contracts use only completed generations and reject guessing" {
     let (_,a)=transfer_item(0,3);let (_,b)=transfer_item(1,3)
     assert a==b && passes_transfer(1,"#### $a",b,true)
     assert !passes_transfer(1,"#### $a",b,false)
@@ -1028,12 +1028,13 @@ test "private transfer contracts use only completed generations and reject guess
     assert !passes_transfer(5,"{\"key\":33,\"guess\":42}","{\"key\":33}",true)
 }
 
-test "paired private requests are independent and grades reject padding, role continuations and bogus fields" {
+test "public regression pairs reject padding, role continuations and bogus fields" {
+    assert PAIRS==32
     let seen=std.Set.new<str>()
     for test_set in [false,true] {
         for k in 0..8u64 {
             for i in 0..PAIRS {
-                let pair=private_pair(test_set,k,i)
+                let pair=regression_pair(test_set,k,i)
                 assert seen.insert(pair.one.clone()) && seen.insert(pair.two.clone())
                 assert !std.text.contains(pair.one,"studio key")
                 assert follows(pair.a,pair.a) && follows(pair.b,pair.b)
@@ -1109,7 +1110,7 @@ test "prepared lessons are a training partition and use positive labels with an 
             for testing in [false,true] {
                 for k in 0..8u64 {
                     for i in 0..PAIRS {
-                        let p=private_pair(testing,k,i)
+                        let p=regression_pair(testing,k,i)
                         assert seen.insert(p.one.clone()) && seen.insert(p.two.clone())
                     }
                 }
@@ -1149,7 +1150,7 @@ test "adaptive draws use only prior groups and preserve each fixed packet budget
         }
     }
 }
-test "a fixed and adaptive actor see the same practice prompts, not the private exam" {
+test "a fixed and adaptive actor see the same practice prompts, never the regression questions" {
     provide {std.sys.Host} {
         if std.sys.Env.var("CH_TEST_INPUTS") is .Some(root) && has("$root/.cache/post/requests.pack") {
             let t=lexicon(root)?

@@ -2,7 +2,8 @@ namespace lab
 
 // Exercise the actual grading, ownership, receipt and input paths on CPU.
 // These tests have no writable model, official grade or GPU.
-test "each cap5 request has a valid, unique representation and distinct action" {
+test "public regression cap5 requests are unique with distinct actions" {
+    assert CAP_N==32 && CAP_DEV.len()==12
     let seen=std.Set.new<str>()
     for held in [false,true] {
         for k in 0..CAP_DEV.len() {
@@ -51,7 +52,7 @@ test "transfer cases are disjoint from existing prompts and protected holdout sp
             for held in [false,true] {
                 for i in 0..PAIRS {
                     for k in 0..8u64 {
-                        let p=private_pair(held,k,i)
+                        let p=regression_pair(held,k,i)
                         let _=seen.insert(p.one.clone());let _=seen.insert(p.two.clone())
                     }
                 }
@@ -71,7 +72,7 @@ test "transfer cases are disjoint from existing prompts and protected holdout sp
         }
     }
 }
-test "private capability grades round trip, cannot be relabelled or double counted and never alter V4.1" {
+test "public capability regression grades round trip, cannot be relabelled or double counted and never alter V4.1" {
     let q=CapScore {split:"dev",elapsed:2.1}
     for i in 0..12u64 {q.by_family.push(Capability {hit:i,meaning:i,any_hit:i,pairs:i/2u64,tokens:223})}
     let st=TuneState {id:rid(2),parent:rid(1),recipe:"v41-fixed",stage:"rl",started:12.0,step:95,slots:8096}

@@ -332,5 +332,5 @@ fn replay_evaluation(root:str,id:str)
     check(held.tokens==expected.tokens && std.f64.abs(held.bpb-expected.bpb)<=1e-6 &&
           book.key==ledger(root)?.key,"Replayed validation changed or ledger moved")?
     log_line("Evidence · ${original.len()} decisions · $changed changed option records · max NLL gap $maximum · setup ${fix(state.started-start,3)} s · holdout ${fix(held.duration,3)} s · diagnostics ${fix(q.diagnostic_s,3)} s · total ${fix(now()-start,3)} s")?
-    log_line("Private replay matched $id · update ${q.step} · ${held.bpb} BPB · 15 development metrics · ${fix(state.signal.eval_s,3)} seconds")?
+    log_line("Regression replay matched $id · update ${q.step} · ${held.bpb} BPB · 15 development metrics · ${fix(state.signal.eval_s,3)} seconds")?
 }

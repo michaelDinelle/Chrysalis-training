@@ -1,8 +1,8 @@
 namespace lab
 
-// Private generalization gates are orthogonal to the BPB ladder, the
-// previous private winners and the public release. Never use best-of-N
-// coverage, development diagnostics or a confirmation result to tune weights.
+// Public regression comparisons are orthogonal to the BPB ladder, the
+// previous development winners and the public release. Never use best-of-N
+// coverage, development diagnostics or a second regression split to tune weights.
 fn v5_fit(p:PostRecord) -> bool {
     std.text.starts_with(p.state.recipe,"v5-") && (p.state.stage=="sft" || p.state.stage=="rl")
 }
@@ -114,12 +114,12 @@ fn v5_open(b:Book) -> bool {
 fn approve_cap(b:Book,id:str,split:str) -> u64 fails {Problem} {
     let i=tune_index(b,id)
     if split=="dev" {
-        check(v5_open(b),"V5 confirmation already opened")?
+        check(v5_open(b),"V5 regression split B already recorded")?
         return cap_owner(b,id,split)?
     }
-    check(split=="confirm" && i<b.post.len() && b.post[i].caps.len()==1,"Unknown or repeated V5 confirmation")?
+    check(split=="confirm" && i<b.post.len() && b.post[i].caps.len()==1,"Unknown or repeated V5 regression split B")?
     let (c,a,z)=locked5(b)?
-    check(i==a || i==c || i==z,"Confirmation is restricted to the locked trio")?
+    check(i==a || i==c || i==z,"Regression split B is restricted to the locked trio")?
     i
 }
 fn cap_interval(base:CapScore,arm:CapScore) -> (f64,f64) {
@@ -137,7 +137,7 @@ fn cap_interval(base:CapScore,arm:CapScore) -> (f64,f64) {
 }
 fn confirmed5(b:Book) -> u64 fails {Problem} {
     let (c,winner,rep)=locked5(b)?
-    for j in [c,winner,rep] {check(b.post[j].caps.len()==2,"Missing final V5 confirmation")?}
+    for j in [c,winner,rep] {check(b.post[j].caps.len()==2,"Missing final V5 regression split B")?}
     let checkset:view CapScore=b.post[c].caps[1]
     for j in [winner,rep] {
         let trial:view CapScore=b.post[j].caps[1]
@@ -170,6 +170,6 @@ fn report5(b:Book) needs {std.sys.Stdio} fails {Problem,std.sys.IoError} {
         for q in p.dialogue {log_line("${p.state.id} ${p.state.recipe} dialogue ${q.split} ${dialogue_description(q)}")?}
     }
     let state=if best==c {"incumbent retained"}else{"development candidate"}
-    let hold=if v5_open(b) {"confirmation unopened"}else{"confirmation opened, fitting locked"}
-    log_line("Private dev choice ${b.post[best].state.id} · $state · $hold")?
+    let hold=if v5_open(b) {"second regression split pending"}else{"second regression split recorded, fitting locked"}
+    log_line("Regression dev choice ${b.post[best].state.id} · $state · $hold")?
 }

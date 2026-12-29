@@ -1,6 +1,6 @@
 namespace lab
 
-// Independent prompts, no history shared across test items. Neither generator
+// Public instruction regression prompts, no history shared across test items. Neither generator
 // supplies training instructions, preference alternatives or RL questions.
 const I_CONTROL:str="20261228T020734Z-3523db"
 const I_BASE:str="20261227T173012Z-95b8eb"
@@ -8,7 +8,7 @@ struct RequestPair {one:str,two:str,a:str,b:str}
 fn ask_pair(q:str,a:str,r:str,b:str) -> RequestPair {
     RequestPair {one:chat_turn(q),two:chat_turn(r),a:a.clone(),b:b.clone()}
 }
-fn private_pair(testing:bool,k:u64,i:u64) -> RequestPair {
+fn regression_pair(testing:bool,k:u64,i:u64) -> RequestPair {
     let h=std.hash.mix64(77561u64+k*1000u64+i+if testing {400000u64}else{0u64})
     let u=11u64+i
     let v=53u64+h%42u64
@@ -185,10 +185,10 @@ fn read_instructions(mut b:Book,r:Row,line:str) fails {Problem} {
         "Detached, malformed or repeated instruction evidence")?
     b.post[i].follow.push(move q)
 }
-fn private_requests(t:Lexicon,testing:bool,k:u64) -> Vec<ProblemSet> {
+fn regression_requests(t:Lexicon,testing:bool,k:u64) -> Vec<ProblemSet> {
     let v:Vec<ProblemSet> = []
     for i in 0..PAIRS {
-        let p=private_pair(testing,k,i)
+        let p=regression_pair(testing,k,i)
         v.push(ProblemSet {task:"request",prompt:encode_text(t,p.one),key:p.a.clone()})
         v.push(ProblemSet {task:"request",prompt:encode_text(t,p.two),key:p.b.clone()})
     }
@@ -201,7 +201,7 @@ fn read_responses(t:Lexicon,path:str,id:str,split:str) -> InstructionScore needs
     let names=if split=="confirm" {TEST_FAMILIES}else{DEV_FAMILIES}
     for k in 0..8u64 {
         let h=0u64;let p=0u64;let previous=false
-        let questions=private_requests(t,split=="confirm",k)
+        let questions=regression_requests(t,split=="confirm",k)
         for j in 0..questions.len() {
             let row=std.json.decode<Response>(evidence[k*PAIRS*2u64+j]) ?? fail .Invalid {msg:"Malformed response"}
             let n=row.tokens.len()
@@ -288,7 +288,7 @@ fn authorize_requests(b:Book,id:str,split:str) fails {Problem} {
     check(b.post[i].follow.len()==(if confirm {1u64}else{0u64}),"Instruction split already scored or missing development pass")?
     if confirm {
         let j=choose_instructions(b)?
-        check(j!=tune_index(b,I_CONTROL),"No eligible challenger for final confirmation")?
+        check(j!=tune_index(b,I_CONTROL),"No eligible challenger for the second regression split")?
         check(id==I_CONTROL || i==j,"Only the frozen finalist and control may be confirmed")?
     }
 }
@@ -303,7 +303,7 @@ fn instruction_check(root:str,t:Lexicon,id:str,split:str) needs {Post,std.sys.Fs
         defer {std.sys.Fs.close(move f) ?? ()}
         let names=if split=="confirm" {TEST_FAMILIES}else{DEV_FAMILIES}
         for k in 0..8u64 {
-            let queries=private_requests(t,split=="confirm",k)
+            let queries=regression_requests(t,split=="confirm",k)
             let paths=generate_batch(queries,0,queries.len(),1,0.0f32,PAIR_LIMIT,PAIR_SALT)?
             for j in 0..paths.len() {
                 let p:view Draw=paths[j]
@@ -349,7 +349,7 @@ fn compare_instructions(root:str,id:str) needs {std.sys.Fs,std.sys.Stdio} fails 
     let b=ledger(root)?
     let c=tune_index(b,I_CONTROL);let i=tune_index(b,id)
     check(c<b.post.len() && i<b.post.len() && b.post[c].checks.len()==4 && b.post[i].checks.len()==4 &&
-        release_origin(b,id)==release_origin(b,I_CONTROL),"Need matched private observations")?
+        release_origin(b,id)==release_origin(b,I_CONTROL),"Need matched regression observations")?
     let x:view PostRecord=b.post[c]
     let y:view PostRecord=b.post[i]
     let baseline=development_hits(root,"$root/runs/$I_CONTROL",x.checks[3])?

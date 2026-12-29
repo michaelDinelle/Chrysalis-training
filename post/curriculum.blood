@@ -175,7 +175,7 @@ fn protect_capabilities(mut g:Guard,mut observed:std.Set<str>) fails {Problem} {
         }
         for k in 0..8u64 {
             for i in 0..PAIRS {
-                let p=private_pair(held,k,i)
+                let p=regression_pair(held,k,i)
                 for q in [p.one.clone(),p.two.clone()] {
                     let _=observed.insert(std.text.lower(q))
                     g.row+=1;let _=text_match(mut g,q,g.row)?

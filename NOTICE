@@ -1,0 +1,22 @@
+Chrysalis
+Copyright 2026 Chrysalis contributors
+
+Apache-2.0 covers the original code and documentation in this repository.
+Third-party works retain their own licenses and attribution requirements.
+This repository does not grant rights to separately acquired data,
+benchmark questions, model weights, trademarks or external services.
+
+Build and comparison dependencies
+  Blood UI and standard library: https://github.com/anomalyco/blood
+  FlashAttention: https://github.com/Dao-AILab/flash-attention
+  CUTLASS: https://github.com/NVIDIA/cutlass
+  Flash Linear Attention: https://github.com/fla-org/flash-linear-attention
+  Triton: https://github.com/triton-lang/triton
+  PyTorch: https://github.com/pytorch/pytorch
+  NVIDIA CUDA and NCCL: https://developer.nvidia.com/cuda-toolkit
+  nanochat: https://github.com/karpathy/nanochat
+  Superintelligence 1: https://github.com/CyberTofue/Superintelligence-1
+
+The build scripts identify pinned versions. Preserve upstream notices
+when distributing any bundled dependencies. See prep/sources.blood and
+post/fetch.sh for data sources and the README for evaluation provenance.

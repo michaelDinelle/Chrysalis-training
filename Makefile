@@ -4,6 +4,11 @@ CUDA ?= /usr/local/cuda
 export PATH := $(CURDIR)/.cache/blood/bin:$(CUDA)/bin:$(PATH)
 export BLOOD_TOOLCHAIN := local
 export LD_LIBRARY_PATH := $(CURDIR)/lib:$(CUDA)/lib64:$(LD_LIBRARY_PATH)
+ifneq ($(strip $(MAKECMDGOALS)),)
+ifeq ($(filter-out regression scan-secrets,$(MAKECMDGOALS)),)
+SM := unused
+endif
+endif
 SM ?= $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader -i 0 | tr -d '. ')
 OBJ := .cache/obj-$(SM)
 DEPS ?= .cache/fa2
@@ -200,3 +205,13 @@ verify-depth-plans:
 	bash $(STUDY)/depth.sh $(DEPTH) plans
 verify-depth: depth-build
 	bash $(STUDY)/depth.sh $(DEPTH)
+
+# Local, offline checks. Never upload the repository or a secret report.
+.PHONY: scan-secrets
+scan-secrets:
+	gitleaks git --redact --ignore-gitleaks-allow --log-opts='HEAD -m' .
+	gitleaks git --redact --ignore-gitleaks-allow --staged .
+
+.PHONY: regression
+regression:
+	bash post/regression.sh
