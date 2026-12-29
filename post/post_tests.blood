@@ -919,6 +919,8 @@ test "public grading closes one production family while preserving the independe
     assert pick_post(b,2,true)?==7 && private_pick(b,2)?==4
     assert try {ungraded_candidate(b,rid(8))?;false} catch {_=>true}
     let doc=public_table(b)
+    assert std.text.contains(doc,"post/general.svg)\n\n<details>")
+    assert std.text.contains(doc,"</details>\n\n<details>")
     assert std.text.contains(doc,"20B eligible targets") && std.text.contains(doc,"Earlier frozen comparisons")
     assert std.text.contains(doc,rid(6)) && std.text.contains(doc,rid(2))
     b.post[3].state.parent=""

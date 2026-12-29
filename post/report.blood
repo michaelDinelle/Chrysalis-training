@@ -215,7 +215,7 @@ fn public_table(b:Book) -> str {
     let release:view PostRecord=b.post[j]
     let paired=release.peer.len()==8
     let out="![GSM8K, one greedy answer per question](post/math.svg)\n\n![ARC-Challenge and MATH-500](post/science.svg)\n\n![SciQ, ARC-Easy and WinoGrande](post/general.svg)\n\n"
-    out.push("### Accuracy on the public splits\n\n")
+    out.push("<details>\n<summary><strong>Exact scores, independent rerun and checkpoint</strong></summary>\n\n")
     out.push("The charts use published comparison scores. ")
     if paired {out.push("The table also includes our run of Superintelligence 1 (SI 1) on the same 19,514 questions. The gap is Chrysalis minus our SI 1 measurement, in percentage points.\n\n")}
     else {out.push("A dash means no independent reference measurement is available.\n\n")}
@@ -246,6 +246,7 @@ fn public_table(b:Book) -> str {
         out.push("\n\nPretraining used **20B eligible targets** across ${base.slots} raw slots and ${base.step*V1_BATCH} model positions. ")
         out.push("Grouped targets share positions. The token budget alone does not establish equal training compute.")
     }
+    out.push("\n\n</details>")
     out.push(benchmark_history(b,j))
     out
 }
