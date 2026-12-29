@@ -114,8 +114,50 @@ test "fixed logits preserve the pre-port token sequence for all sampling filters
             let expect=[def,[203u64;7],[203u64,237,220,237,203,237,220],def,[235u64,353,301,353,202,337,253],[243u64,353,303,355,213,343,264]]
             for k in 0..6u64 {
                 let seed=7u32
-                for i in 0..7u64 {assert sample_token(filters[k],t,logits.view_of(),ids,4,mut seed)?==expect[k][i]}
+                let buf=Sampler {}
+                for i in 0..7u64 {assert sample_token(filters[k],t,logits.view_of(),ids,4,mut seed,mut buf)?==expect[k][i]}
             }
+        }
+    }
+}
+
+test "REPL retains whole turns, includes only one BOS and reserves room to decode" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("CH_TEST_INPUTS") is .Some(root) {
+            let t=lexicon(root)?
+            let job=parse_job(r#"{"model":"x","history":["User: A\nAssistant: B","User: C\nAssistant: D"],"prompt":"User: E\nAssistant:","stream":true,"keep_warm":true,"preset":"focused"}"#,3)?
+            assert job.repl && job.warm && job.s==preset("focused")
+            assert job.stop.contains("\nUser:") && job.stop.contains("\nAssistant:")
+            let (all,none)=context_ids(job,t)?
+            assert none==0 && all==encode_text(t,"User: A\nAssistant: B\nUser: C\nAssistant: D\nUser: E\nAssistant:")
+            let last=encode_text(t,"User: C\nAssistant: D\nUser: E\nAssistant:")
+            job.max=CONTEXT-last.len()
+            let (some,one)=context_ids(job,t)?
+            assert one==1 && some==last
+            job.opening="Assistant: Opening."
+            job.max=CONTEXT
+            let (guided,two)=context_ids(job,t)?
+            assert two==2 && guided==encode_text(t,"Assistant: Opening.\nUser: E\nAssistant:")
+            job.opening=""
+            let (single,both)=context_ids(job,t)?
+            assert both==2 && single==encode_text(t,job.prompt)
+            let out=Output {}
+            assert emit_part(mut out,"ok\nUs",job.stop)=="ok"
+            assert emit_part(mut out,"er: hidden",job.stop)=="" && out.reason=="stop"
+            // 1 + a broad tied tail below both initial candidate cutoffs.
+            let logits=Vec.filled(VOCAB,-12.0f32)
+            logits[0]=0.0f32
+            let seed=123u32
+            let scratch=Sampler {}
+            let ids=[0i32]
+            let opts=Options {top_p:0.99}
+            let picked=sample_token(opts,t,logits.view_of(),ids,1,mut seed,mut scratch)?
+            assert scratch.ordered.len()==VOCAB
+            let again=123u32
+            assert picked==sample_token(opts,t,logits.view_of(),ids,1,mut again,mut scratch)?
+            let plain=parse_job(r#"{"model":"x","prompt":"X","keep_warm":true,"stream":true}"#,0)?
+            assert !plain.repl && !plain.warm && plain.stop.is_empty()
+            assert try {let _=parse_job(r#"{"model":"x","prompt":"X","history":[1]}"#,0)?;false} catch {_=>true}
         }
     }
 }

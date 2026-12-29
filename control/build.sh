@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the native services and the two browser entry points in an isolated
+# Build the native services and the integrated browser app in an isolated
 # Blood workspace. This target cannot start a trainer, evaluator or server.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -50,7 +50,7 @@ view=$(cat "$root/dashboard/"*.{blood,css,html,js} "$root/post/points.blood" "$r
 sed -i "s/UI_BUILD:str=\"development\"/UI_BUILD:str=\"$view\"/" pkg/lab/board.blood
 # One wire type is shared by the native reader and WebAssembly consumer.
 sed 's/^namespace lab/namespace board/' "$root/post/points.blood" >pkg/board/points.blood
-cp "$root/playground/worker/"*.blood pkg/worker/
+cp "$root/dashboard/worker/"*.blood pkg/worker/
 # Embed the unchanged standalone packer as a direct Blood dependency.
 sed '/toolchain:/d;s/"prep_\*", //' "$root/prep/packing/package.blood" >pkg/packing/package.blood
 sed '/^@export/d;s/^priv extern service Zlib/pub extern service Zlib/' "$root/prep/packing/pack.blood" >pkg/packing/pack.blood
@@ -81,7 +81,7 @@ if [[ ${1:-} == test ]];then
 fi
 mkdir -p out/dashboard browser
 blood_cmd build lab.main -o lab
-blood_cmd build worker.main -o out/infer
+blood_cmd build worker.main --release --opt 3 --lto full -o out/infer
 blood_cmd build tune.main -o out/tune
 blood_cmd build board --cdylib --target wasm32-unknown-unknown --opt z --lto full -o out/board.wasm
 cp pkg/ui/web/js/{abi,render,trap}.js browser/

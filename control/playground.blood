@@ -87,7 +87,7 @@ fn inference_row(b:Book,id:str) -> Row fails {Problem} {
     for r in inference_rows(b) {if "${r.run}/final"==id {return r.clone()}}
     fail .Invalid {msg:"Unknown checkpoint. Refresh the list."}
 }
-fn models(root:str) -> http.Response needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+fn models(root:str,warm:str) -> http.Response needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     let data:Vec<Listing> = []
     let b=ledger(root)?
     let champ=serving_choice(b).unwrap_or(Row {}).run
@@ -101,12 +101,12 @@ fn models(root:str) -> http.Response needs {std.sys.Fs} fails {Problem,std.sys.I
         } catch {_=>false}
         let phase=if r.protocol==RELEASE && r.status=="base" {"release"}else if r.protocol==RELEASE {r.status.clone()}else{"base"}
         let tag=if phase=="release" {"Base"}else if phase=="sft" {"Supervised"}else if phase=="rl" {"RL"}else{r.revision.clone()}
-        let title=if r.run==frozen {"Chrysalis 1 · Frozen"}else if phase=="base" {"Chrysalis $tag"}else{"Chrysalis 1 · $tag"}
+        let title=if r.run==V5_CONTROL {"Chrysalis V4.1 · RL"}else if r.run==I_BASE {"Chrysalis V1 · 20B base"}else if r.run==frozen {"Chrysalis 1 · Frozen"}else if phase=="base" {"Chrysalis $tag"}else{"Chrysalis 1 · $tag"}
         data.push(Listing {id:"${r.run}/final",title:move title,created:timestamp(r.run).to_i64(),champion:champ==r.run,stage:phase,
             core:if r.core!="" {.Some(decimal(r.core))}else{.None},recipe:r.recipe.clone(),step:integer(r.steps),tokens:integer(r.tokens),available:intact})
     }
     let busy=live_id(root)!="" || live_post(root)!=""
-    let body="{\"object\":\"list\",\"data\":${json(data)},\"device\":\"cuda\",\"reserved\":$busy,\"sampling\":${sampler_config()}}"
+    let body="{\"object\":\"list\",\"data\":${json(data)},\"device\":\"cuda\",\"warm_model\":${json(warm)},\"reserved\":$busy,\"sampling\":${sampler_config()}}"
     http.Response.text(200,move body).with_content_type("application/json").with_header("Cache-Control","no-store")
 }
 fn worker_args(root:str,row:Row) -> std.sys.Command needs {std.sys.Fs,std.sys.Env} fails {Problem} {
@@ -132,12 +132,12 @@ fn worker_args(root:str,row:Row) -> std.sys.Command needs {std.sys.Fs,std.sys.En
     std.sys.Command {program:"/usr/bin/setpriv",args:move args,cwd:root.clone(),env:.Some(move env),stdout:.Capture,
         stderr:.Inherit,timeout_ns:255000000000u64}
 }
-struct Pending { id:http.ConnId,command:std.sys.Command,input:str }
-struct Queue { trace:Journal=Journal {},busy:bool=false,work:Option<Pending> = .None }
+struct Pending { id:http.ConnId,command:std.sys.Command,input:str,key:str="" }
+struct Queue { trace:Journal=Journal {},busy:bool=false,warm:str="",work:Option<Pending> = .None }
 fn begin_job(work:Pending) -> std.sys.IoChild needs {std.sys.Process} fails {std.sys.IoError} {
     let child=std.sys.spawn_io(work.command,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Inherit,own_group:true,reset_sigpipe:true})?
     try {child.write_all(work.input)?} catch {err=>{child.abort();fail err}}
-    child.close_stdin()
+    if work.key=="" {child.close_stdin()}
     child
 }
 fn guard_generation(root:str) -> std.os.Fd from {} needs {std.sys.Fs} fails {std.sys.IoError} {
@@ -156,25 +156,36 @@ fn request_job(root:str,req:http.Request,id:http.ConnId,q:std.sync.Shared<std.sy
     let port=std.sys.Env.var("CH_DASH_PORT") ?? "8686"
     if !(host=="localhost:$port" || host=="127.0.0.1:$port") ||
         (req.header("origin") ?? "http://$host")!="http://$host" {return .Some(api_error(403,"Local playground only"))}
+    if req.route_id==6 {
+        std.sync.Shared.with_mutex(q,{mut state=>state.warm=""})
+        return .Some(http.Response.text(200,"{}").with_content_type("application/json"))
+    }
     let seed=std.sys.Random.bytes(4) ?? fail Problem.Invalid {msg:"Random seed unavailable"}
     let job=try {parse_job(req.body_bytes(),std.bytes.load_u32_le(seed.view_of(),0))?}
         catch {Problem.Invalid {msg}=>return .Some(api_error(400,msg))}
     if std.sync.Shared.with_mutex(q,{s=>s.busy}) {return .Some(api_error(409,"Generation already in progress"))}
     let gpu=try {lock_gpu(root)?} catch {_=>return .Some(api_error(409,"GPU reserved for training or scoring"))}
     defer {std.sys.Fs.close(move gpu) ?? ()}
-    let guard=try {guard_generation(root)?} catch {_=>return .Some(api_error(409,"Generation already in progress"))}
-    defer {std.sys.Fs.close(move guard) ?? ()}
     let model=try {inference_row(ledger(root)?,job.model)?} catch {_=>return .Some(api_error(404,"Unknown checkpoint. Refresh the list."))}
     let _=checkpoint_path(root,model)?
     if model.protocol==RELEASE && !has("$root/${model.checkpoint}/model.safetensors") {
         let _=command("$root/lab",["restore-post",model.run.clone()],root)?
     }
     job.steps=integer(model.steps);job.tokens=integer(model.tokens);job.start=(now()*1000.0).to_u64()
-    let work=Pending {id,command:worker_args(root,model)?,input:json(job)}
+    let worker=worker_args(root,model)?
+    // The pinned historical adapter reads a single prompt and exits at EOF.
+    if job.repl && worker.args.contains("-IBu") {
+        job.warm=false
+        if !job.history.is_empty() {job.prompt="${std.text.join(job.history,"\n")}\n${job.prompt}"}
+        if job.opening!="" {job.prompt="${job.opening}\n${job.prompt}"}
+    }
+    let work=Pending {id,command:move worker,input:"${json(job)}\n",key:if job.warm {job.model.clone()}else{""}}
     if job.stream {
         std.sync.Shared.with_mutex(q,{mut state=>state.work=.Some(work.clone());state.busy=true})
         return .None
     }
+    let guard=try {guard_generation(root)?} catch {_=>return .Some(api_error(409,"GPU in use. Release any warm REPL session."))}
+    defer {std.sys.Fs.close(move guard) ?? ()}
     let child=begin_job(work)?
     let result=child.close()?
     if result.stdout=="" {return .Some(api_error(500,"Inference worker exited"))}
@@ -189,14 +200,15 @@ layer Dashboard(q:std.sync.Shared<std.sync.Mutex<Queue>>):http.StreamApp
         b.add(.Get,"/{asset}",3)?
         b.add(.Get,"/api/state",4)?
         b.add(.Delete,"/api/runs/{id}",5)?
+        b.add(.Post,"/v1/unload",6)?
     }
     fn check_head(req:http.Request) -> http.HeadVerdict {http.HeadVerdict.for_head(req.head)}
     fn handle(id:http.ConnId,mut req:http.Request,date:[u8],close:bool,mut tx:std.bytes.Bytes) -> http.StreamAction {
         let result:Option<http.Response> = try {
             let root=std.sys.Fs.resolve(".")?
             if http.unmatched_response(req) is .Some(r) {.Some(r.clone())}
-            else if req.route_id==1 {.Some(models(root)?)}
-            else if req.route_id==2 {request_job(root,req,id,q)?}
+            else if req.route_id==1 {.Some(models(root,std.sync.Shared.with_mutex(q,{s=>s.warm.clone()}))?)}
+            else if req.route_id==2 || req.route_id==6 {request_job(root,req,id,q)?}
             else if req.route_id==4 {.Some(state_reply(root,req,q)?)}
             else if req.route_id==5 {.Some(deletion(root,req))}
             else {.Some(asset(req))}
@@ -230,18 +242,27 @@ fn pump(mut r:http.Reactor,t:http.SocketTransport,router:http.Router,mut dates:h
         buf.clear()
         let n=try { child.read_stdout_within(mut buf,12000000)? }
             catch {std.sys.IoError {kind:.TimedOut,..}=>NONE, _=>?}
-        if n==0 {return true}
+        if n==0 {return false}
         let cur=dates.now()
         if n!=NONE {
-            let result=r.push_sse_raw_sockets(t,work.id,buf.view_of(),cur.ms)
-            if result!=.Sent && result!=.Queued {return false}
+            let end=work.key!="" && buf.view_of()[buf.len()-1u64]==30
+            let length=if end {buf.len()-1u64}else{buf.len()}
+            if length>0 {
+                let result=r.push_sse_raw_sockets(t,work.id,buf.view_of()[0..length],cur.ms)
+                if result!=.Sent && result!=.Queued {return false}
+            }
+            if end {return true}
         }
         r.wait_until(cur.ms,.Some(0))?
         r.dispatch_stream_service_sockets(t,router,dates.now())?
     }
     false
 }
-fn streamed(mut reactor:http.Reactor,transport:http.SocketTransport,router:http.Router,mut dates:http.DateCache,work:Pending)
+// A warm session owns the same two leases as a single decode. Never
+// keep a CUDA allocation after releasing either lock. The reactor stays
+// responsive to dashboard traffic and can relinquish the device early.
+fn streamed(mut r:http.Reactor,t:http.SocketTransport,router:http.Router,mut dates:http.DateCache,
+    q:std.sync.Shared<std.sync.Mutex<Queue>>,tick: |u64| -> (),mut work:Pending)
     needs {std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Net,std.sys.Poll,std.sys.Clock,http.StreamApp} fails {std.sys.IoError,Problem} {
     let root=work.command.cwd.clone()
     let gpu=lock_gpu(root)?
@@ -249,9 +270,29 @@ fn streamed(mut reactor:http.Reactor,transport:http.SocketTransport,router:http.
     let guard=guard_generation(root)?
     defer {std.sys.Fs.close(move guard) ?? ()}
     let child=begin_job(work)?
-    let finished=try {pump(mut reactor,transport,router,mut dates,work,mut child)?}
-        catch {e=>{child.abort();fail e}}
-    if finished {let _=child.wait()?} else {child.abort()}
+    defer {child.abort()}
+    while true {
+        let reusable=pump(mut r,t,router,mut dates,work,mut child)?
+        drain_stream(mut r,t,work.id,router,mut dates)?
+        if !reusable {return}
+        std.sync.Shared.with_mutex(q,{mut s=>s.busy=false;s.warm=work.key.clone()})
+        let idle=std.time.Timer.start()
+        while idle.elapsed_ms()<30000 {
+            r.wait_capped(dates.now().ms,250)?
+            tick(dates.now().ms)
+            r.dispatch_stream_service_sockets(t,router,dates.now())?
+            if std.sync.Shared.with_mutex(q,{s=>s.busy || s.warm==""}) {break}
+        }
+        let next=std.sync.Shared.with_mutex(q,{mut s=>
+            if s.warm!="" && s.work is .Some(waiting) && waiting.key==work.key {
+                s.warm=""
+                s.work.take()
+            } else {Option<Pending>.None}
+        })
+        let .Some(next_job)=next else {return}
+        work=next_job.clone()
+        child.write_all(work.input)?
+    }
 }
 fn playback(port:u16,tick: |u64| -> ()) needs {std.sys.Net,std.sys.Poll,std.sys.Process,std.sys.Clock,std.sys.Random,std.sys.Fs,std.sys.Env}
     fails {std.sys.IoError,http.RouteConflict} {
@@ -268,17 +309,20 @@ fn playback(port:u16,tick: |u64| -> ()) needs {std.sys.Net,std.sys.Poll,std.sys.
         defer {r.close_sockets(t)}
         let cache=http.DateCache.new()
         while !r.is_drained() {
-            r.wait_capped(cache.now().ms,500)?
-            tick(cache.now().ms)
-            r.dispatch_stream_service_sockets(t,router,cache.now())?
+            if !std.sync.Shared.with_mutex(q,{s=>s.work.is_some()}) {
+                r.wait_capped(cache.now().ms,500)?
+                tick(cache.now().ms)
+                r.dispatch_stream_service_sockets(t,router,cache.now())?
+            }
             let pending=std.sync.Shared.with_mutex(q,{mut s=>s.work.take()})
-            if pending is .Some(work) {
-                try {streamed(mut r,t,router,mut cache,work)?} catch {_=>{
+            if pending is .Some(request) {
+                let work=request.clone()
+                try {streamed(mut r,t,router,mut cache,q,tick,mut work)?} catch {_=>{
                     let data="data: {\"error\":{\"message\":\"Generation unavailable\"}}\n\n"
                     let _=r.push_sse_raw_sockets(t,work.id,data,cache.now().ms)
+                    drain_stream(mut r,t,work.id,router,mut cache)?
                 }}
-                drain_stream(mut r,t,work.id,router,mut cache)?
-                std.sync.Shared.with_mutex(q,{mut s=>s.busy=false})
+                std.sync.Shared.with_mutex(q,{mut s=>s.busy=s.work.is_some();s.warm=""})
             }
         }
     }

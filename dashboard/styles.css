@@ -282,6 +282,31 @@ nav button {white-space:nowrap}
 .studio .send{border-radius:22px;padding:10px 20px;color:white;background:#c1326a;font-size:14px;font-weight:560;box-shadow:inset 0 1px 1px #ffffff42}
 .studio .send:not(:disabled):hover{background:#de4a82}
 .studio .send:disabled{background:var(--raised);color:var(--sub)}
+.studio .repl .prompts{gap:10px}
+.studio .sessionbar{display:flex;align-items:center;flex-wrap:wrap;gap:8px 16px;font-size:12px;color:var(--muted)}
+.studio .sessionbar label{gap:5px;cursor:pointer}
+.studio .sessionbar input{margin:0}
+.studio .sessionbar .status-line{font:12px var(--mono);color:var(--sub)}
+.studio .sessionbar button:not(:disabled):hover{color:var(--accent)}
+.studio .keys{flex-basis:100%;color:var(--muted);font:12px/1.85 var(--mono)}
+.studio .keys b{color:var(--ink)}
+.studio .starter{margin-top:14px;font-size:12px;color:var(--muted);gap:7px 10px;align-items:baseline;flex-wrap:wrap;cursor:pointer}
+.studio .starter input{margin:0;align-self:center}
+.studio .starter b{font-weight:560}
+.studio .starter span{color:var(--sub);font-size:12px;flex:1 1 420px}
+.studio .starter:not(:has(:checked)) span{opacity:.6;text-decoration:line-through}
+.studio .transcript{max-height:clamp(220px,40vh,540px);overflow:auto;scrollbar-width:thin;scrollbar-color:var(--ridge) transparent;overflow-anchor:none}
+.studio .transcript:focus-visible{outline:1px solid var(--ridge)}
+.studio .turn{display:flex;gap:14px;white-space:pre-wrap;overflow-wrap:anywhere;border-top:1px solid var(--line);padding-top:15px;margin-top:16px;font:14px/1.65 var(--mono)}
+.studio .turn>span{color:var(--accent);font-weight:600}
+.studio .repl .out,.studio .recalled{background:color-mix(in srgb,var(--bg) 52%,transparent);border:1px solid var(--line);border-radius:12px;padding:12px 15px;margin-top:11px;min-width:0;box-shadow:none;backdrop-filter:none}
+.studio .repl .ohead{font-size:12px;padding-bottom:0;border:0;gap:5px 14px}
+.studio .repl .ohead .num{margin-left:auto;font-size:11px}
+.studio .repl .text{padding:8px 0 0}
+.studio .repl .entry{border-top:1px solid var(--line);margin-top:16px;display:flex;align-items:baseline;gap:12px}
+.studio .repl .entry>span{font:16px var(--mono);color:var(--accent)}
+.studio .repl textarea{min-height:48px;margin:15px 0 12px}
+.studio .repl .promptfoot button:hover{color:var(--neg)}
 .studio .outs{display:grid;gap:12px;grid-template-columns:minmax(0,1fr)}
 .studio .outs.two{grid-template-columns:repeat(2,minmax(0,1fr))}
 .studio .out{margin-top:14px;min-width:0}

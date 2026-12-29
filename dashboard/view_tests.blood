@@ -401,3 +401,57 @@ test "the visible objective reads the selected recipe even when the loss curve i
     let missing=stage_stats(s.root(),s.root(),0.0,false)
     assert std.text.contains(missing,"Objective</span><b>—")
 }
+
+test "REPL isolates compared transcripts, restores drafts and never replays an aborted answer" {
+    let p=Play {}
+    let _=play_command(mut p,"init",r#"{"format":"repl"}"#,0)
+    let _=play_command(mut p,"models",r#"{"reserved":false,"data":[{"id":"a/final","title":"A","champion":true},{"id":"b/final","title":"B"}]}"#,0)
+    let _=play_command(mut p,"b","b/final",0)
+    assert play_command(mut p,"draft","Hi",0)=="1"
+    let sent=send_jobs(mut p)
+    assert std.text.contains(sent,r#""history":[],"keep_warm":false"#)
+    let _=play_command(mut p,"event",r#"{"choices":[{"text":" alpha","finish_reason":"stop"}]}"#,0)
+    let _=play_command(mut p,"done","",0)
+    let _=play_command(mut p,"event",r#"{"choices":[{"text":" bravo","finish_reason":"stop"}]}"#,1)
+    let _=play_command(mut p,"done","",1)
+    let _=play_command(mut p,"draft","My draft",0)
+    recall_input(mut p,true)
+    assert p.prompt=="Hi"
+    recall_input(mut p,false)
+    assert p.prompt=="My draft"
+    let _=send_jobs(mut p)
+    assert history_for(p,p.a)==r#"["User: Hi\nAssistant: alpha"]"#
+    assert history_for(p,p.b)==r#"["User: Hi\nAssistant: bravo"]"#
+    assert !std.text.contains(persisted(p),"My draft") && !std.text.contains(persisted(p),"alpha")
+    let _=play_command(mut p,"event",r#"{"choices":[{"text":" never"}]}"#,0)
+    let _=play_command(mut p,"cancel","",0)
+    let _=play_command(mut p,"b","",0)
+    assert history_for(p,p.a)=="[]"
+    let _=play_command(mut p,"b","b/final",0)
+    assert history_for(p,p.a)==r#"["User: Hi\nAssistant: alpha"]"#
+    undo_turn(mut p)
+    assert p.prompt=="My draft" && history_for(p,p.a)==r#"["User: Hi\nAssistant: alpha"]"#
+    let _=play_command(mut p,"draft","/clear",0)
+    let _=play_command(mut p,"generate","",0)
+    assert p.past.is_empty() && p.outs.is_empty() && p.prompt==""
+}
+
+test "REPL retry replaces the last answer without duplicating context" {
+    let p=Play {}
+    let _=play_command(mut p,"init",r#"{"format":"repl"}"#,0)
+    let _=play_command(mut p,"models",r#"{"reserved":false,"data":[{"id":"a/final","title":"A","champion":true}]}"#,0)
+    let _=play_command(mut p,"draft","<b>question</b>",0)
+    let jobs=send_jobs(mut p)
+    assert std.text.contains(jobs,r#""keep_warm":true"#)
+    let _=play_command(mut p,"event",r#"{"choices":[{"text":" answer","finish_reason":"stop"}]}"#,0)
+    let _=play_command(mut p,"done","",0)
+    assert std.text.contains(play_view(p),"&lt;b&gt;question&lt;/b&gt;")
+    let _=play_command(mut p,"retry","",0)
+    assert p.past.is_empty() && p.last=="<b>question</b>" && editing(p)
+    let _=play_command(mut p,"cancel","",0)
+    let _=play_command(mut p,"draft","/undo",0)
+    let _=play_command(mut p,"generate","",0)
+    assert p.prompt=="<b>question</b>" && p.last=="" && p.outs.is_empty()
+    let _=play_command(mut p,"guided","false",0)
+    assert !std.text.contains(send_jobs(mut p),OPENING)
+}

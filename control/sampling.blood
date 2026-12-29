@@ -12,13 +12,15 @@ struct Options {
 struct Job {
     model:str,prompt:str,seed:i64,max:u64,want:Option<u64>,stop:Vec<str> = [],stream:bool,s:Options
     steps:u64=0,tokens:u64=0,start:u64=0
+    history:Vec<str> = [],repl:bool=false,warm:bool=false,opening:str=""
 }
 fn preset(key:str) -> Options {
-    if key=="creative" { Options {temperature:1.5,top_p:1.0,top_n_sigma:2.0,dry_multiplier:0.8} }
+    if key=="focused" { Options {temperature:0.4,top_k:40,top_p:0.9,dry_multiplier:0.65} }
+    else if key=="creative" { Options {temperature:1.5,top_p:1.0,top_n_sigma:2.0,dry_multiplier:0.8} }
     else {Options {}}
 }
 fn sampler_config() -> str {
-    "{\"defaults\":${json(Options {})},\"presets\":{\"faithful\":{\"temperature\":1,\"top_p\":0.98},\"creative\":{\"temperature\":1.5,\"top_p\":1,\"top_n_sigma\":2,\"dry_multiplier\":0.8}}}"
+    "{\"defaults\":${json(Options {})},\"presets\":{\"focused\":${json(preset("focused"))},\"faithful\":${json(preset("faithful"))},\"creative\":${json(preset("creative"))}}}"
 }
 fn provided(row:std.json.DocNode,k:str) -> bool {
     if row.get(k) is .Some(v) { !v.is_null() } else {false}
@@ -40,9 +42,9 @@ fn parse_job(raw:[u8],seed:u32) -> Job fails {Problem} {
     let model=field(a,"model");let prompt=field(a,"prompt")
     check(prompt!="" && model!="","Provide a model and a non-empty prompt")?
     let key=if provided(a,"preset") {field(a,"preset")}else{"faithful"}
-    check(key=="faithful" || key=="creative","Unknown sampling preset")?
+    check(key=="faithful" || key=="focused" || key=="creative","Unknown sampling preset")?
     let def=preset(key)
-    let k=int_param(a,"top_k",0)?
+    let k=int_param(a,"top_k",def.top_k.to_i64())?
     let dry=int_param(a,"dry_allowed_length",2)?
     let max=int_param(a,"max_tokens",16)?
     let bound=int_param(a,"logprobs",0)?
@@ -65,6 +67,21 @@ fn parse_job(raw:[u8],seed:u32) -> Job fails {Problem} {
        s.top_n_sigma>=0.0 && s.dry_multiplier>=0.0 && s.dry_base>=1.0,"Sampling parameter out of range")?
     let job=Job { model:move model,prompt:move prompt,seed:int_param(a,"seed",seed.to_i64())?, s:move s,max:max.to_u64(),
         want:if provided(a,"logprobs") {.Some(minn(5,bound.to_u64()))}else{.None},stream:flag(a,"stream")}
+    // The REPL accepts complete, already formatted turns. Keep the current
+    // prompt separate so context eviction can never split a turn.
+    if a.get("history") is .Some(turns) {
+        check(turns.is_array() && turns.len()<=64,"Expected at most 64 previous turns")?
+        job.repl=true
+        job.opening=field(a,"opening")
+        check(job.opening.len()<=4096,"Opening context too long")?
+        job.warm=job.stream && flag(a,"keep_warm")
+        let it=turns.elems()
+        while it.next(turns) is .Some(turn) {
+            let text=turn.as_str() ?? fail .Invalid {msg:"Invalid previous turn"}
+            job.history.push(move text)
+        }
+        job.stop.push("\nUser:");job.stop.push("\nAssistant:")
+    }
     if a.get("stop") is .Some(value) {
         if value.is_str() {if field(a,"stop")!="" {job.stop.push(field(a,"stop"))}}
         else if !value.is_null() {
@@ -119,46 +136,73 @@ fn penalties(s:Options,t:Lexicon,ids:[i32],prompt:u64,mut p:Vec<f64>) {
     }
     for id in penalty.keys_view() {p[id]-=penalty.get(id) ?? 0.0}
 }
-fn sample_token(s:Options,t:Lexicon,raw:[f32],ids:[i32],prompt:u64,mut seed:u32) -> u64 fails {Problem} {
-    let p=Vec.with_capacity<f64>(raw.len())
-    for a in raw {p.push(a.to_f64())}
-    penalties(s,t,ids,prompt,mut p)
-    let best:u64=0;let sum:f64=0.0;let squares:f64=0.0;let count:f64=0.0
-    for i in 0..p.len() {
-        if p[i]==std.f64.NEG_INFINITY {continue}
-        check(finite(p[i]),"Non-finite model output")?
-        if p[i]>p[best] {best=i}
-        if s.top_n_sigma>0.0 {sum+=p[i];squares+=p[i]*p[i];count+=1.0}
+// Reuse the scratch buffers over the whole completion. Greedy decoding
+// with no penalties needs neither a copy nor a probability distribution.
+struct Sampler { p:Vec<f64> = [], ordered:Vec<f64> = [] }
+fn sample_token(s:Options,t:Lexicon,raw:[f32],ids:[i32],prompt:u64,mut seed:u32,mut buf:Sampler) -> u64 fails {Problem} {
+    let greedy=s.temperature==0.0 || s.top_k==1 || s.top_p==0.0
+    let adjust=s.frequency_penalty!=0.0 || s.presence_penalty!=0.0 || s.dry_multiplier>0.0
+    if greedy && !adjust {
+        let best:u64=0
+        for i in 0..raw.len() {
+            if raw[i].to_f64()==std.f64.NEG_INFINITY {continue}
+            if !finite(raw[i].to_f64()) {fail .Invalid {msg:"Non-finite model output"}}
+            if raw[i]>raw[best] {best=i}
+        }
+        check(raw.len()>0 && finite(raw[best].to_f64()),"Empty distribution")?
+        return best
     }
-    check(finite(p[best]),"Empty distribution")?
-    if s.temperature==0.0 || s.top_k==1 || s.top_p==0.0 {return best}
-    let peak=p[best]
+    if buf.p.len()!=raw.len() {buf.p=Vec.filled(raw.len(),0.0f64)}
+    if adjust {
+        for i in 0..raw.len() {buf.p[i]=raw[i].to_f64()}
+        penalties(s,t,ids,prompt,mut buf.p)
+    }
+    let best:u64=0;let sum:f64=0.0;let squares:f64=0.0;let count:f64=0.0
+    for i in 0..raw.len() {
+        if !adjust {buf.p[i]=raw[i].to_f64()}
+        if buf.p[i]==std.f64.NEG_INFINITY {continue}
+        check(finite(buf.p[i]),"Non-finite model output")?
+        if buf.p[i]>buf.p[best] {best=i}
+        if s.top_n_sigma>0.0 {sum+=buf.p[i];squares+=buf.p[i]*buf.p[i];count+=1.0}
+    }
+    check(finite(buf.p[best]),"Empty distribution")?
+    if greedy {return best}
+    let peak=buf.p[best]
     let low=if s.top_n_sigma>0.0 {peak-s.top_n_sigma*maxf(0.0,squares/count-(sum/count)*(sum/count)).sqrt()}else{std.f64.NEG_INFINITY}
     let total:f64=0.0;let entropy:f64=0.0
-    for i in 0..p.len() {
-        let mass=if p[i]<low {0.0}else{((p[i]-peak)/s.temperature).exp()}
-        total+=mass;p[i]=mass
+    for i in 0..buf.p.len() {
+        let mass=if buf.p[i]<low {0.0}else{((buf.p[i]-peak)/s.temperature).exp()}
+        total+=mass;buf.p[i]=mass
         if s.eta>0.0 && mass!=0.0 {entropy-=mass*mass.ln()}
     }
     let threshold=maxf(s.min_p,minf(s.eta*total,s.eta.sqrt()*(-entropy/total).exp()))
     let cutoff=threshold;let ties=VOCAB;let mass=total
     if s.top_k>0 || s.top_p<1.0 || threshold>0.0 {
-        let ordered=p.clone();ordered.sort_unstable()
-        mass=0.0;ties=0
-        let n=if s.top_k==0 {p.len()}else{minn(s.top_k,p.len())}
-        for j in 0..n {
-            let v=ordered[ordered.len()-1u64-j]
-            if j>0 && (mass>=s.top_p*total || v<threshold || v==0.0) {break}
-            ties=if v==cutoff {ties+1u64}else{1u64}
-            cutoff=v;mass+=v
+        // Sort a high-mass prefix only. Widen until it provably contains
+        // all survivors, including cutoff ties. Sum in the original order.
+        let floor=maxf(threshold,1.0/256.0)
+        let n=if s.top_k==0 {buf.p.len()}else{minn(s.top_k,buf.p.len())}
+        while true {
+            buf.ordered.clear()
+            for value in buf.p.view_of() {if value>=floor && value>0.0 {buf.ordered.push(value)}}
+            buf.ordered.sort_unstable()
+            mass=0.0;ties=0
+            for j in 0..minn(n,buf.ordered.len()) {
+                let v=buf.ordered[buf.ordered.len()-1u64-j]
+                if mass>=s.top_p*total {break}
+                ties=if v==cutoff {ties+1u64}else{1u64}
+                cutoff=v;mass+=v
+            }
+            if buf.ordered.len()>=n || mass>=s.top_p*total || floor==threshold {break}
+            floor=if floor>1.0/65536.0 {maxf(threshold,1.0/65536.0)}else{threshold}
         }
     }
     seed=seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
     let draw=mass*(seed.to_f64()/4294967296.0)
-    for i in 0..p.len() {
-        if p[i]<cutoff {continue}
-        if p[i]==cutoff { if ties==0 {continue};ties-=1 }
-        draw-=p[i]
+    for i in 0..buf.p.len() {
+        if buf.p[i]<cutoff {continue}
+        if buf.p[i]==cutoff { if ties==0 {continue};ties-=1 }
+        draw-=buf.p[i]
         if draw<0.0 {return i}
     }
     best

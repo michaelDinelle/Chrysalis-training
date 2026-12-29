@@ -1,7 +1,6 @@
 namespace lab
 
-// This service is provided only by the short-lived inference worker.
-// Neither HTTP listener links the CUDA trainer or creates a device context.
+// The isolated worker owns CUDA. Only weights and the tokenizer survive a turn.
 pub service Weights {
     fn open() -> i32
     fn restore(mut state:[u64]) -> i32
@@ -78,7 +77,7 @@ struct LogProbs {
 @derive(std.Json)
 struct Completion { index:u64=0,text:str,finish_reason:Option<str>,logprobs:Option<LogProbs> }
 @derive(std.Json)
-struct Counts {prompt_tokens:u64,completion_tokens:u64,total_tokens:u64}
+struct Counts {prompt_tokens:u64,completion_tokens:u64,total_tokens:u64,dropped_turns:u64=0}
 @derive(std.Json)
 struct Timing {first_token_ms:u64,prompt_tokens_per_s:f64,tokens_per_s:f64}
 fn reply(job:Job,id:str,items:Vec<Completion>,stats:str) needs {std.sys.Stdio} fails {std.sys.IoError} {
@@ -89,11 +88,34 @@ fn completion(text:str,reason:str,move logprobs:LogProbs,want:bool) -> Completio
     Completion { text:text.clone(),finish_reason:if reason=="" {.None}else{.Some(reason.clone())},
         logprobs:if want {.Some(move logprobs)}else{.None}}
 }
+// Tokenize the exact assembled transcript, including a single BOS. Keep
+// the newest contiguous suffix of complete exchanges, reserving the reply.
+fn context_ids(job:Job,t:Lexicon) -> (Vec<u16>,u64) fails {Problem} {
+    if !job.repl {return (encode_text(t,job.prompt),0u64)}
+    let first:u64=0
+    let hi=job.history.len()
+    let lo:u64=0
+    let lead=if job.opening=="" {""}else{"${job.opening}\n"}
+    let fit=encode_text(t,"$lead${job.prompt}")
+    check(fit.len()<CONTEXT,"Message exceeds the context window. Shorten it and retry.")?
+    let room=maxn(fit.len(),CONTEXT-job.max)
+    while lo<hi {
+        let prefix=lead.clone()
+        for j in first..job.history.len() {prefix.push(job.history[j]);prefix.push("\n")}
+        prefix.push(job.prompt)
+        let attempt=encode_text(t,prefix)
+        if attempt.len()<=room {hi=first;fit=move attempt}
+        else {lo=first+1u64}
+        first=(lo+hi)/2u64
+    }
+    (move fit,hi)
+}
 fn generate(job:Job,t:Lexicon) needs {Weights,std.sys.Stdio,std.sys.Clock,std.sys.Random} fails {Problem,std.sys.IoError} {
     let nonce=std.sys.Random.bytes(8) ?? fail .Invalid {msg:"Unable to create response ID"}
     let id="cmpl-${std.enc.hex_str(nonce.view_of())}"
     let watch=std.time.Timer.start()
-    let prompt=encode_text(t,job.prompt)
+    let (prompt,dropped_turns)=context_ids(job,t)?
+    let sampler=Sampler {}
     let n=minn(prompt.len(),CONTEXT-1u64)
     let max=minn(job.max,CONTEXT-n)
     let ids:Vec<i32> = Vec.with_capacity(CONTEXT)
@@ -107,7 +129,13 @@ fn generate(job:Job,t:Lexicon) needs {Weights,std.sys.Stdio,std.sys.Clock,std.sy
     let text=""
     for i in 0..max {
         check(Weights.logits(ids.view_of(),mut raw.slice_mut(0,VOCAB))==0,"CUDA inference failed")?
-        let next=sample_token(job.s,t,raw.view_of(),ids.view_of(),n,mut seed)?
+        // The guided chat preset requires at least one text token. Keep
+        // the original distribution intact for inspection and all other modes.
+        let special=[0.0f32;16]
+        let start=i==0 && job.opening!=""
+        if start {for k in 0..16u64 {special[k]=raw[k];raw[k]=std.f32.NEG_INFINITY}}
+        let next=sample_token(job.s,t,raw.view_of(),ids.view_of(),n,mut seed,mut sampler)?
+        if start {for k in 0..16u64 {raw[k]=special[k]}}
         ids.push(next.to_i32())
         if i==0 {
             first=watch.elapsed_ns()
@@ -132,7 +160,7 @@ fn generate(job:Job,t:Lexicon) needs {Weights,std.sys.Stdio,std.sys.Clock,std.sy
         if output.reason!="" {break}
     }
     let size=ids.len()-n
-    let usage=Counts {prompt_tokens:prompt.len(),completion_tokens:size,total_tokens:prompt.len()+size}
+    let usage=Counts {prompt_tokens:n,completion_tokens:size,total_tokens:n+size,dropped_turns}
     let ms=watch.elapsed_ns()-first
     let timing=Timing {first_token_ms:first_ms,prompt_tokens_per_s:(n.to_f64()*1e9/maxf(1000.0,first.to_f64())).round(),
         tokens_per_s:if size<2 {NAN}else{((size-1u64).to_f64()*1e10/maxf(1000.0,ms.to_f64())).round()/10.0}}
@@ -145,21 +173,38 @@ fn generate(job:Job,t:Lexicon) needs {Weights,std.sys.Stdio,std.sys.Clock,std.sy
         reply(job,id,[move item],stats)?
     }
 }
-fn infer(job:Job) needs {Weights,std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.sys.Random} fails {Problem,std.sys.IoError} {
+// The parent sends one JSON line at a time, only after the previous reply.
+fn next_request() -> Job needs {std.sys.Stdio} fails {std.sys.IoError,Problem} {
+    let buf=std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)?>0 {
+        check(buf.len()<=4194304,"Input too large")?
+        if buf.view_of()[buf.len()-1u64]==10 {break}
+    }
+    let raw=buf.into_str() ?? fail .Invalid {msg:"Invalid UTF-8"}
+    std.json.decode<Job>(raw) ?? fail .Invalid {msg:"Invalid job"}
+}
+fn infer(move job:Job) needs {Weights,std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.sys.Random} fails {Problem,std.sys.IoError} {
     let t=lexicon(root_dir()?)?
-    check(Weights.open()==0,"Unable to load champion")?
+    check(Weights.open()==0,"Unable to load selected checkpoint")?
     defer {let _=Weights.close()}
     let counters=[0u64;5]
-    check(Weights.restore(mut counters)==0 && counters[0]==job.steps && counters[2]==job.tokens,"Checkpoint and results.tsv disagree")?
-    generate(job,t)?
+    check(Weights.restore(mut counters)==0,"Could not restore checkpoint")?
+    let model=job.model.clone()
+    while true {
+        check(model==job.model && counters[0]==job.steps && counters[2]==job.tokens,"Checkpoint and results.tsv disagree")?
+        generate(job,t)?
+        if !job.warm {break}
+        // Record separator never occurs unescaped inside an SSE JSON string.
+        std.sys.Stdio.write_out([30u8])?
+        job=next_request()?
+    }
 }
 pub fn inference() -> u8 needs {Weights,std.sys.Stdio,std.sys.Clock,std.sys.Fs,std.sys.Random} {
     let stream=false
     try {
-        let raw=read_input(4194304)?
-        let job=std.json.decode<Job>(raw) ?? fail Problem.Invalid {msg:"Invalid job"}
+        let job=next_request()?
         stream=job.stream
-        infer(job)?
+        infer(move job)?
         0u8
     } catch {
         Problem.Invalid {msg}=>{

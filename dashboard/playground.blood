@@ -13,7 +13,13 @@ struct Output {
     model:str,prompt:str,title:str,subtitle:str
     tokens:Vec<Token> = [],running:bool=true,finish:str="",timing:str="",error:str=""
 }
+const OPENING:str="Assistant: Hi there! I'm Chrysalis, your AI assistant. I'm here to help. What can I do for you today?"
+// Scrollback lives only in this Wasm instance. Each checkpoint pairing
+// gets its own transcript. Never replay an error or a cancelled completion.
+struct Round {query:str,models:Vec<str> = [],answers:Vec<str> = [],complete:bool=true}
 struct Play {
+    past:Vec<Round> = [],last:str="",draft:str="",cursor:u64=0,other:str=""
+    focused:bool=false,warm:bool=true,help:bool=false,loaded:str="",guided:bool=true
     prompt:str="",a:str="",b:str="",theme:str="dark",shade:bool=true,more:bool=false
     reserved:bool=true,format:str="raw",follow:bool=true,device:str="",models:Vec<Choice> = [],error:str="",outs:Vec<Output> = []
     settings:Vec<f64> = [1.0f64,0.0,0.0,0.98,0.0,0.0,0.0,0.0,0.0,1.75,2.0,200.0,7.0]
@@ -41,11 +47,15 @@ fn apply_pref(mut p:Play,state:std.json.DocNode) {
     if state.get("sampling") is .Some(s) {from_pref(mut p,s)}
     if state.get("view") is .Some(v) {
         p.more=flag(v,"more")
+        if v.get("guided") is .Some(g) {p.guided=g.as_bool() ?? true}
+        if v.get("warm") is .Some(w) {p.warm=w.as_bool() ?? true}
         if v.get("shade") is .Some(x) {p.shade=x.as_bool() ?? true}
     }
     if state.get("prompt") is .Some(v) {if v.get("text").is_some() {p.prompt=field(v,"text")}}
     if state.get("pick") is .Some(v) {p.a=field(v,"a");p.b=field(v,"b")}
-    if state.get("format") is .Some(fmt) {let k=fmt.as_str() ?? "";if k=="question" || k=="chat" {p.format=k.clone()}}
+    if state.get("format") is .Some(fmt) {let k=fmt.as_str() ?? "";if k=="question" || k=="chat" || k=="repl" {p.format=k.clone()}
+        if k=="" && field(state.get("prompt") ?? state,"text")=="" {p.format="repl";p.focused=true}}
+    if p.format=="repl" {p.other=p.prompt.clone();p.prompt=""}
     p.follow=p.a==""
     if state.get("theme") is .Some(v) { if field(v,"t")=="light" {p.theme="light"} }
 }
@@ -55,8 +65,12 @@ fn refresh_play(mut p:Play,data:std.json.DocNode) {
     let .Some(rows)=data.get("data") else {p.error="No model list";p.reserved=true;return}
     p.models.clear()
     p.device=field(data,"device")
+    p.loaded=field(data,"warm_model")
     p.reserved=flag(data,"reserved")
-    if data.get("sampling") is .Some(v) {p.presets=v.encode()}
+    if data.get("sampling") is .Some(v) {
+        p.presets=v.encode()
+        if p.focused {switch_preset(mut p,"focused");p.focused=false}
+    }
     let it=rows.elems()
     let winner="";let first=""
     let a=false;let b=false
@@ -90,7 +104,7 @@ fn usable(p:Play) -> bool {
         if m.value==p.a {a=m.ready}
         if m.value==p.b {b=m.ready}
     }
-    !p.reserved && a && b && p.prompt!="" && p.error==""
+    !p.reserved && a && b && (if p.format=="repl" {std.text.trim(p.prompt)!=""}else{p.prompt!=""}) && p.error==""
 }
 fn section_pick(p:Play,second:bool) -> str {
     let id=if second {"b"}else{"a"}
@@ -103,7 +117,7 @@ fn section_pick(p:Play,second:bool) -> str {
         let status=if p.reserved {"GPU reserved"}else if editing(p) {"Generating"}else if p.models.is_empty() {"Waiting"}else if !online {"Unavailable"}else{"Ready"}
         result.push("<span class='caption push'>$status</span>")
     }
-    result.push("</div><label class='pick'><select data-option='$id' aria-label='$title'>")
+    result.push("</div><label class='pick'><select data-option='$id' aria-label='$title'${if editing(p) {" disabled"}else{""}}>")
     if second {result.push(option("","Single checkpoint",picked==""))}
     else {result.push(option("","Follow the champion",p.follow))}
     let hint=if second {"Use the same prompt and settings for a second model. The GPU runs them in sequence."}else{"No eligible champion is available."}
@@ -124,7 +138,7 @@ fn section_pick(p:Play,second:bool) -> str {
 }
 fn formatted_prompt(p:Play) -> str {
     if p.format=="question" {math_prompt(p.prompt)}
-    else if p.format=="chat" {chat_turn(p.prompt)}
+    else if p.format=="chat" || p.format=="repl" {chat_turn(p.prompt)}
     else {p.prompt.clone()}
 }
 
@@ -138,23 +152,93 @@ fn serialized(p:Play,job:bool) -> str {
     settings.push("}");settings
 }
 fn persisted(p:Play) -> str {
-    "{\"format\":${js_string(p.format)},\"view\":{\"shade\":${p.shade},\"more\":${p.more}},\"pick\":{\"a\":${js_string(if p.follow {""}else{p.a.clone()})},\"b\":${js_string(p.b)}},\"prompt\":{\"text\":${js_string(p.prompt)}},\"sampling\":${serialized(p,false)}}"
+    "{\"format\":${js_string(p.format)},\"view\":{\"guided\":${p.guided},\"warm\":${p.warm},\"shade\":${p.shade},\"more\":${p.more}},\"pick\":{\"a\":${js_string(if p.follow {""}else{p.a.clone()})},\"b\":${js_string(p.b)}},\"prompt\":{\"text\":${js_string(if p.format=="repl" {p.other.clone()}else{p.prompt.clone()})}},\"sampling\":${serialized(p,false)}}"
 }
 fn editing(p:Play) -> bool { for out in p.outs {if out.running {return true}};false }
+fn response(o:Output) -> str {
+    let text=""
+    for t in o.tokens {text.push(t.text)}
+    text
+}
+fn same_pair(p:Play,r:Round) -> bool {
+    r.models.len()>0 && r.models[0]==p.a && (if r.models.len()==1 {p.b==""}else{p.b==r.models[1]})
+}
+fn remember(mut p:Play) {
+    if p.last!="" {
+        let past=Round {query:p.last.clone()}
+        for o in p.outs {
+            let answer=response(o)
+            if o.running || o.error!="" || (o.finish!="stop" && o.finish!="length") || std.text.trim(answer)=="" {past.complete=false}
+            past.models.push(o.model.clone())
+            past.answers.push(move answer)
+        }
+        if p.past.len()>=64 {let _=p.past.remove(0) ?? Round {query:""}}
+        p.past.push(move past)
+        p.last=""
+    }
+    p.outs.clear();p.cursor=0
+}
+fn history_for(p:Play,model:str) -> str {
+    let turns:Vec<str> = []
+    for r in p.past {
+        if !same_pair(p,r) || !r.complete {continue}
+        let answer=std.text.trim(r.answers[if model==p.a {0u64}else{1u64}])
+        turns.push("${chat_turn(r.query)} $answer")
+    }
+    std.json.encode(turns)
+}
+fn undo_turn(mut p:Play) {
+    p.prompt="";p.cursor=0;p.draft=""
+    if p.last!="" {
+        p.prompt=p.last.clone();p.last="";p.outs.clear()
+        return
+    }
+    for j in 0..p.past.len() {
+        let i=p.past.len()-1u64-j
+        if same_pair(p,p.past[i]) {
+            let old=p.past.remove(i) ?? Round {query:""}
+            p.prompt=old.query.clone()
+            return
+        }
+    }
+}
+fn recall_input(mut p:Play,back:bool) {
+    let queries:Vec<str> = []
+    for row in p.past {if same_pair(p,row) {queries.push(row.query.clone())}}
+    if p.last!="" {queries.push(p.last.clone())}
+    if p.cursor==0 {p.draft=p.prompt.clone()}
+    if back && p.cursor<queries.len() {p.cursor+=1}
+    if !back && p.cursor>0 {p.cursor-=1}
+    p.prompt=if p.cursor==0 {p.draft.clone()}else{queries[queries.len()-p.cursor].clone()}
+}
+fn change_mode(mut p:Play,mode:str) {
+    if p.format==mode {return}
+    if p.format=="repl" || mode=="repl" {
+        remember(mut p)
+        let text=p.prompt.clone()
+        p.prompt=p.other.clone();p.other=move text
+    }
+    p.format=mode.clone()
+}
 fn send_jobs(mut p:Play) -> str {
     if !usable(p) || editing(p) {return "[]"}
     let jobs:Vec<str> = []
-    p.outs.clear()
+    remember(mut p)
+    let repl=p.format=="repl"
+    if repl {p.prompt=std.text.trim(p.prompt).clone();p.last=p.prompt.clone()}
     let opts=serialized(p,true)
     let prompt=formatted_prompt(p)
     for m in p.models {
         if m.value!=p.a && m.value!=p.b {continue}
-        let entry="${opts[0..opts.len()-1u64]},\"stream\":true,\"logprobs\":5,\"model\":${js_string(m.value)},\"prompt\":${js_string(prompt)}}"
-        let output=Output {model:m.value.clone(),prompt:prompt.clone(),title:m.title.clone(),subtitle:""}
+        let opening=if repl && p.guided {OPENING.clone()}else{""}
+        let context=if repl {",\"opening\":${js_string(opening)},\"history\":${history_for(p,m.value)},\"keep_warm\":${p.warm && p.b==""}"}else{""}
+        let entry="${opts[0..opts.len()-1u64]}$context,\"stream\":true,\"logprobs\":5,\"model\":${js_string(m.value)},\"prompt\":${js_string(prompt)}}"
+        let output=Output {model:m.value.clone(),prompt:if repl {""}else{prompt.clone()},title:m.title.clone(),subtitle:""}
         if m.value==p.a && jobs.len()>0 {
             jobs.insert(0,move entry) ?? ();p.outs.insert(0,move output) ?? ()
         } else {jobs.push(move entry);p.outs.push(move output)}
     }
+    if repl {p.prompt="";p.draft=""}
     "[${std.text.join(jobs,",")}]"
 }
 fn active_preset(p:Play,config:std.json.DocNode,name:str) -> bool {
@@ -232,22 +316,65 @@ fn advanced(p:Play) -> str {
     s.push("<label class='check' title='ends the text when a phrase repeats 3 times in a row over 24+ tokens'><input data-option='stop_loops' type='checkbox'${checked(p.loops)}> stop loops</label></div>")
     s
 }
+fn turn_header(prompt:str) -> str {
+    "<div class='turn'><span>You</span><div>${esc(prompt)}</div></div>"
+}
+fn transcript(p:Play) -> str {
+    let s=""
+    let count:u64=0
+    for i in 0..p.past.len() {
+        let row:view Round=p.past[i]
+        if !same_pair(p,row) {continue}
+        count+=1
+        s.push(turn_header(row.query))
+        s.push(if row.models.len()==1 {"<div class='outs'>"}else{"<div class='outs two'>"})
+        for j in 0..row.models.len() {
+            let title=esc(row.models[j])
+            for m in p.models {if m.value==row.models[j] {title=m.title.clone()}}
+            s.push("<div class='recalled'><div class='ohead'><span>$title</span><button data-past='${i*2u64+j}'>Copy</button></div><div class='text'>${esc(row.answers[j])}</div></div>")
+        }
+        s.push("</div>")
+        if !row.complete {s.push("<span class='muted'>Incomplete turn · excluded from context</span>")}
+    }
+    if p.last!="" {count+=1;s.push(turn_header(p.last))}
+    let tools="<div class='sessionbar'><span class='status-line'>${if count==0 {"New session"}else if count==1 {"1 turn"}else{"$count turns"}}</span>"
+    if p.b=="" {
+        tools.push("<label title='Keep this checkpoint on the GPU for 30 seconds between turns'><input type='checkbox' data-option='warm'${checked(p.warm)}${if editing(p) {" disabled"}else{""}}>Keep warm · 30s</label>")
+        if p.loaded==p.a && !editing(p) {tools.push("<button data-action='unload'>Release GPU</button>")}
+    } else {tools.push("<span>Separate context per checkpoint</span>")}
+    if count>0 && !editing(p) {tools.push("<button data-action='undo'${if p.prompt!="" {" disabled"}else{""}}>Undo</button>")}
+    if p.last!="" && !editing(p) {tools.push("<button data-action='retry'${if p.prompt!="" {" disabled"}else{""}}>Retry</button>")}
+    tools.push("<button data-action='help' aria-expanded='${p.help}'>Commands</button></div>")
+    if p.help {tools.push("<p class='keys'><b>/undo</b> Remove the latest turn and edit its input. <b>/retry</b> Repeat the last request with current settings. <b>/clear</b> Clear all REPL sessions in this tab. <b>↑ ↓</b> Recall input. <b>Shift Enter</b> New line. <b>Esc</b> Stop.<br>History is in memory for this tab. Each model selection has its own context. The last 64 exchanges are retained. Older turns drop out first to fit the 4,096-token window. Warm mode reserves the GPU between turns.</p>")}
+    tools.push("</div><label class='starter'><input type='checkbox' data-option='guided'${checked(p.guided)}${if editing(p) {" disabled"}else{""}}><b>Opening context</b><span>${esc(OPENING)}</span></label>")
+    tools.push("<div class='transcript' data-transcript role='log' aria-label='REPL transcript' aria-live='off' tabindex='0'>$s")
+    tools
+}
 fn play_view(p:Play) -> str {
     let s="<div class='hero playhero'>${section_pick(p,false)}<div class='flight' aria-hidden='true'></div>${section_pick(p,true)}</div>"
     if p.error!="" {s.push("<p role='alert' class='caution'>${esc(p.error)}</p>")}
     if p.reserved {s.push("<div class='context'>Training or evaluation has the GPU. You can prepare a prompt while it runs.</div>")}
-    let cls=if p.outs.len()>1 {"outs two"}else{"outs"}
-    s.push("<div class='$cls'>")
-    for i in 0..p.outs.len() {s.push(output_card(p.outs[i],i,p.shade))}
-    s.push("</div><section class='panel prompt'><div class='prompts'><div class='seg'>")
-    for (key,name) in [("raw","Continue"),("question","Solve"),("chat","Ask")] {
+    let repl=p.format=="repl"
+    let output=if p.outs.len()>1 {"<div class='outs two'>"}else{"<div class='outs'>"}
+    for i in 0..p.outs.len() {output.push(output_card(p.outs[i],i,p.shade))}
+    output.push("</div>")
+    if !repl {s.push(output)}
+    s.push("<section class='panel prompt${if repl {" repl"}else{""}}'><div class='prompts'><div class='seg'>")
+    for (key,name) in [("repl","REPL"),("raw","Continue"),("question","Solve"),("chat","Ask")] {
         s.push(button(key,name,p.format==key))
     }
-    s.push("</div><div class='examples'>")
-    for (name,text) in PROMPTS {s.push(button(name,name,p.prompt==text))}
-    s.push("</div></div>")
-    let placeholder=if p.format=="question" {"Ask a math question…"}else if p.format=="chat" {"Give the model an instruction…"}else{"Write a prompt to continue…"}
-    s.push("<textarea data-option='prompt' rows='4' spellcheck='false' aria-label='Prompt' placeholder='$placeholder'>\n${esc(p.prompt)}</textarea>")
+    if repl {
+        s.push("</div>${transcript(p)}$output</div>")
+    } else {
+        s.push("</div><div class='examples'>")
+        for (name,text) in PROMPTS {s.push(button(name,name,p.prompt==text))}
+        s.push("</div></div>")
+    }
+    let placeholder=if repl {"Type a message or /help"}else if p.format=="question" {"Ask a math question…"}else if p.format=="chat" {"Give the model an instruction…"}else{"Write a prompt to continue…"}
+    let rows:u64=if repl {2}else{4}
+    s.push("<div class='entry'>")
+    if repl {s.push("<span aria-hidden='true'>❯</span>")}
+    s.push("<textarea data-option='prompt' rows='$rows' spellcheck='false' aria-label='Prompt' placeholder='$placeholder'>\n${esc(p.prompt)}</textarea></div>")
     s.push("<div class='controls'><select data-option='preset' aria-label='Sampling preset'>")
     let presets=std.json.Doc.parse(p.presets) ?? std.json.Doc.new()
     let active=false
@@ -257,7 +384,7 @@ fn play_view(p:Play) -> str {
             let key=v.key_str()
             let chosen=!active && active_preset(p,presets.root(),key)
             if chosen {active=true}
-            s.push(option(key,if key=="faithful" {"Faithful"}else{"Creative"},chosen))
+            s.push(option(key,if key=="faithful" {"Faithful"}else if key=="focused" {"Focused"}else{"Creative"},chosen))
         }
     }
     s.push(option("greedy","Greedy",p.settings[0]==0.0))
@@ -269,15 +396,17 @@ fn play_view(p:Play) -> str {
     if editing(p) {s.push("<span class='muted'>Esc</span><button data-action='cancel' class='send'>Stop</button>")}
     else {
         let disabled=if usable(p) {""}else{" disabled"}
-        s.push("<span class='muted'>⌘ Enter</span><button data-action='generate' class='send'$disabled>${if p.b=="" {"Generate"}else{"Compare"}} ↗</button>")
+        let key=if repl {"Enter"}else{"⌘ Enter"}
+        let label=if p.b!="" {"Compare"}else if repl {"Send"}else{"Generate"}
+        s.push("<span class='muted'>$key</span><button data-action='generate' class='send'$disabled>$label ↗</button>")
     }
     s.push("</span></div>")
     if p.more {
         s.push("<div class='controls settings'><label>Seed<input data-option='seed' type='number' value='${pref_num(p.settings[12])}'></label><label>Stop<input data-option='stop' class='stop' value='${esc(p.stop)}' placeholder='\\n\\n'></label><label><input type='checkbox' data-option='shade'${checked(p.shade)}> Shade by uncertainty</label></div>")
         s.push(advanced(p))
     }
-    let help=if p.format=="chat" {"User / Assistant format · single turn"}else if p.format=="question" {"Question / Answer format · no tools"}else{"Raw text continuation"}
-    s.push("<div class='promptfoot'><span>$help</span><button data-action='clear'>Clear</button></div></section>")
+    let help=if repl {"↑ ↓ History · Shift Enter for a new line · Esc to stop"}else if p.format=="chat" {"User / Assistant format · single turn"}else if p.format=="question" {"Question / Answer format · no tools"}else{"Raw text continuation"}
+    s.push("<div class='promptfoot'><span>$help</span><button data-action='clear'>${if repl {"Clear sessions"}else{"Clear"}}</button></div></section>")
     s
 }
 
@@ -290,6 +419,8 @@ fn play_event(mut out:Output,x:std.json.DocNode,shade:bool) -> str {
     if x.get("timing") is .Some(timing) {
         let summary="first token ${fixed(num(timing,"first_token_ms"),0)} ms · "
         if x.get("usage") is .Some(usage) {
+            if ok(num(usage,"prompt_tokens")) {summary.push("${group(num(usage,"prompt_tokens"))} in · ")}
+            if num(usage,"dropped_turns")>0.0 {summary.push("${group(num(usage,"dropped_turns"))} older turns omitted · ")}
             if num(usage,"prompt_tokens")>=256.0 && ok(num(timing,"prompt_tokens_per_s")) {
                 summary.push("prompt ${group(num(timing,"prompt_tokens_per_s"))} tok/s · ")
             }
@@ -321,7 +452,13 @@ fn play_event(mut out:Output,x:std.json.DocNode,shade:bool) -> str {
 }
 
 fn play_command(mut p:Play,cmd:str,x:str,i:u64) -> str {
-    if cmd=="copy" && i<p.outs.len() {let s="";for t in p.outs[i].tokens {s.push(t.text)};return s}
+    if cmd=="copy" && i<p.outs.len() {return response(p.outs[i])}
+    if cmd=="past" && i/2u64<p.past.len() {
+        let r:view Round=p.past[i/2u64]
+        if i%2u64<r.answers.len() {return r.answers[i%2u64].clone()}
+        return ""
+    }
+    if cmd=="draft" {p.prompt=x.clone();p.cursor=0;return if usable(p) && !editing(p) {"1"}else{"0"}}
     if cmd=="hint" {
         let index=std.num.parse_u64(x) ?? NONE
         if i<p.outs.len() && index<p.outs[i].tokens.len() {return inspect_tk(p.outs[i].tokens[index])}
@@ -331,7 +468,14 @@ fn play_command(mut p:Play,cmd:str,x:str,i:u64) -> str {
         let d=std.json.Doc.parse(x) ?? std.json.Doc.new()
         if d.is_empty() {return ""}
         if cmd=="init" {apply_pref(mut p,d.root())}
-        if cmd=="models" {refresh_play(mut p,d.root())}
+        if cmd=="models" {
+            let a=p.a.clone();let b=p.b.clone()
+            refresh_play(mut p,d.root())
+            if (a!=p.a || b!=p.b) && p.format=="repl" {
+                if editing(p) {p.a=move a;p.b=move b}
+                else {remember(mut p)}
+            }
+        }
         if cmd=="event" && i<p.outs.len() {
             let shade=p.shade
             return play_event(mut p.outs[i],d.root(),shade)
@@ -341,14 +485,29 @@ fn play_command(mut p:Play,cmd:str,x:str,i:u64) -> str {
     if cmd=="done" && i<p.outs.len() {p.outs[i].running=false}
     if cmd=="error" && i<p.outs.len() {p.outs[i].running=false;p.outs[i].error=x.clone()}
     if cmd=="cancel" {for k in 0..p.outs.len() {if p.outs[k].running {p.outs[k].finish="stopped";p.outs[k].running=false}}}
-    if cmd=="prompt" {p.prompt=x.clone()}
+    if cmd=="prompt" {p.prompt=x.clone();p.cursor=0}
+    if cmd=="up" || cmd=="down" {recall_input(mut p,cmd=="up")}
+    if cmd=="warm" {p.warm=x=="true"}
+    if cmd=="guided" {p.guided=x=="true"}
+    if cmd=="unload" {p.loaded=""}
+    if cmd=="help" {p.help=!p.help}
+    if (cmd=="a" || cmd=="b") && p.format=="repl" && !editing(p) {remember(mut p)}
     if cmd=="stop" {p.stop=x.clone()}
     if cmd=="a" {p.follow=x=="";p.a=x.clone();if p.follow {for m in p.models {if m.champion {p.a=m.value.clone()}}}; if p.a==p.b {p.b=""}}
     if cmd=="b" {p.b=x.clone()}
     if cmd=="theme" {p.theme=if p.theme=="light" {"dark"}else{"light"}}
     if cmd=="more" {p.more=!p.more}
-    if cmd=="raw" || cmd=="chat" || cmd=="question" {p.format=cmd.clone()}
-    if cmd=="clear" {p.prompt="";if !editing(p) {p.outs.clear()}}
+    if !editing(p) && (cmd=="raw" || cmd=="chat" || cmd=="question" || cmd=="repl") {change_mode(mut p,cmd)}
+    let entry=if cmd=="generate" && p.format=="repl" {std.text.trim(p.prompt).clone()}else{""}
+    let action=if entry=="/undo" {"undo"}else if entry=="/retry" {"retry"}else if entry=="/help" {"help"}else if entry=="/clear" {"clear"}else{cmd.clone()}
+    if action=="undo" && !editing(p) && (p.prompt=="" || entry=="/undo") {undo_turn(mut p)}
+    if !editing(p) && action=="clear" {
+        p.prompt="";p.last="";p.cursor=0;p.draft="";p.outs.clear()
+        if p.format=="repl" {p.past.clear();p.help=false}
+    }
+    if entry=="/help" || (entry=="/retry" && p.last=="") {p.prompt="";p.help=true}
+    let retry=action=="retry" && !editing(p) && p.last!="" && (p.prompt=="" || entry=="/retry")
+    if retry {p.prompt=p.last.clone();if usable(p) {p.last=""}}
     if cmd=="preset" {
         if x=="custom" {p.more=true}
         else if x=="greedy" {switch_preset(mut p,"faithful");p.settings[0]=0.0}
@@ -357,14 +516,14 @@ fn play_command(mut p:Play,cmd:str,x:str,i:u64) -> str {
     if cmd=="shade" {p.shade=x=="true"}
     if cmd=="stop_loops" {p.loops=x=="true"}
     if cmd=="creative" || cmd=="faithful" {switch_preset(mut p,cmd)}
-    for (key,prompt) in PROMPTS {if cmd==key {p.prompt=prompt.clone();p.format="raw"}}
+    for (key,prompt) in PROMPTS {if cmd==key && !editing(p) {change_mode(mut p,"raw");p.prompt=prompt.clone()}}
     for k in 0..13u64 {
         if cmd==KNOBS[k] {
             let n=std.num.parse_f64(x) ?? 0.0
             if ok(n) {p.settings[k]=n}
         }
     }
-    let payload=if cmd=="generate" {send_jobs(mut p)}else{"[]"}
+    let payload=if action=="generate" || retry {send_jobs(mut p)}else{"[]"}
     "${persisted(p)}\n$payload\n${play_view(p)}"
 }
 @export("dash_play")
