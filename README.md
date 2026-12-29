@@ -11,10 +11,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/michaelDinelle">Michael Dinelle</a> ·
   <a href="https://x.com/michaeldinelle">X</a> ·
-  <a href="https://huggingface.co/michaelDinelle">Hugging Face</a> ·
-  <a href="https://www.linkedin.com/in/michael-dinelle-1335243aa">LinkedIn</a> ·
   <a href="https://ko-fi.com/michaeldinelle">Ko-fi</a>
 </p>
 
