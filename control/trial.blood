@@ -126,7 +126,7 @@ fn stage_source(root:str,dir:str,engine:str,tree:str,usd:f64) needs {std.sys.Fs,
         let (kind,key)=screen_identity(opts)?
         check(key==pair[0] && recipe_field(opts,"CH_SECONDS")==pair[1],"Incorrect control recipe")?
         let args=trial_arguments(opts,true)?
-        for path in ["main.blood","package.blood","native","chrysalis","v1","control","post","prep","Makefile"] {
+        for path in ["main.blood","package.blood","native","chrysalis","model","control","post","prep","Makefile"] {
             copy_path("$root/$path","$src/$path")?
         }
         let lib=if kind=="first" {"lib/ablation"}else{"lib"}

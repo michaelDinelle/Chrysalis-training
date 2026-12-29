@@ -3,6 +3,7 @@
 # Use the exact verified V1 dependency objects and the unchanged CVE3 ABI.
 set -euo pipefail
 cd "$(dirname "$0")"/..
+source post/model-source.sh
 cuda=${CUDA:-/usr/local/cuda}
 sm=${SM:-120}
 [[ $sm =~ ^[0-9]+$ ]]
@@ -22,7 +23,7 @@ fi
 if [[ ${1:-} == verify ]];then
     [[ $# == 2 && $2 =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ ]]
     [[ -s runs/$2/final/model.safetensors && -f "$dst/compiled" ]]
-    diff -qr v1 "runs/$2/source/v1"
+    check_model_source "runs/$2/source"
     for input in workspace.cuh workspace.patch gradient_test.cu workspace_test.cc; do cmp "$dst/$input" "post/worker/$input";done
     cmp "$dst/libchcuda.so" "$dst/compiled"
     exec 6>>logs/generation.lock 7>>logs/trial.lock 8>>logs/post.lock
@@ -37,7 +38,7 @@ if [[ ${1:-} == verify ]];then
     echo "Verified isolated adapter gradients, zero-output start, causality, recovery and inference"
     exit
 fi
-cp v1/*.{cuh,cu,h} "$dst"/
+cp model/*.{cuh,cu,h} "$dst"/
 cp post/worker/workspace.cuh native/attention.cu "$dst/"
 patch -s --fuzz=0 -d "$dst" -p1 <post/worker/workspace.patch
 "$cuda/bin/nvcc" -std=c++17 -O3 --expt-relaxed-constexpr --expt-extended-lambda \

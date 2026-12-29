@@ -1,7 +1,7 @@
 // Exercise the real sampler on CPU and the exact dense CUDA path on a free GPU.
 // Neither operation loads a checkpoint or performs an optimizer update.
 #include "moe.h"
-#include "../v1/stream.cuh"
+#include "../../model/stream.cuh"
 #include <cmath>
 #include <iostream>
 

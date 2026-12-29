@@ -2,6 +2,7 @@
 # Explicit operations only. No stage submits a successor or a public score.
 set -euo pipefail
 cd "$(dirname "$0")"/..
+source post/model-source.sh
 usage() { echo 'usage: bash post/run.sh base scratch v1 20000000000 | resume ID | replay ID | cap5 ID dev|confirm | dialogue5 ID dev|confirm|audit | blind5|contrast5 ID | validate|measure ID 100m|...|final | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
 [[ -t 0 && -t 1 && $# -ge 2 ]] || usage
 stage=$1 parent=$2 recipe=${3:-}
@@ -69,7 +70,7 @@ if [[ $stage == resume ]];then
         engine="$out/source/lib"
     else cmp "$out/source/lib/libchcuda.so" lib/v1/libchcuda.so;fi
     check_plan "$out/source/recipe.env"
-    diff -qr "$out/source/v1" v1
+    check_model_source "$out/source"
     for f in .cache/post/prompts.tsv .cache/post/audits/*.clean .cache/post/omissions/*/*.bin;do
         [[ -s $f && ! $f -nt $out/source/tune ]] || { echo 'Changed input since launch. Cannot resume.' >&2;exit 1; }
     done
@@ -101,7 +102,7 @@ if [[ $stage == validate || $stage == measure ]];then
     dir="$PWD/runs/$parent"
     at=$recipe; tag=${recipe%m}
     if [[ $at == final ]];then at=;tag=0;fi
-    [[ -d "$dir" && ! -L "$dir" && -s "$dir/source/v1/model.cuh" && -s "$dir/source/lib/libchcuda.so" ]]
+    [[ -d "$dir" && ! -L "$dir" && ( -s "$dir/source/model/model.cuh" || -s "$dir/source/v1/model.cuh" ) && -s "$dir/source/lib/libchcuda.so" ]]
     exec env -i PATH=/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin LC_ALL=C.UTF-8 HOME="$HOME" \
       LD_LIBRARY_PATH="$engine:/usr/local/cuda/lib64" CH_RESUME="$dir" CH_OUT="$dir" CH_AT="$at" CH_EVAL="$PWD/data/eval.bin" \
       .cache/app/tune "$stage" "$parent" "$tag"
@@ -172,9 +173,8 @@ else
             if [[ $recover == 1 ]];then cmp .cache/post/requests.pack "$out/source/requests.pack";fi
         fi
         verify_worker
-        test -s "$base/source/v1/model.cuh"
         check_plan "$base/source/recipe.env"
-        diff -qr "$base/source/v1" v1
+        check_model_source "$base/source"
         env_args+=("CH_RESUME=$checkpoint" CH_OBSERVATIONS=5)
         if [[ $stage == rl ]];then env_args+=("CH_POLICY_REF=$checkpoint");fi
         if [[ $recipe == mixed || $recipe == joint || $recipe == v4-* || $recipe == v5-* || ( $recipe == v41-* && $stage == sft ) ]];then ./lab verify;fi
@@ -202,7 +202,7 @@ else
     out="$PWD/runs/$id"
     mkdir -m700 "$out"
     mkdir -p "$out/source/lib"
-    cp -R post control prep v1 main.blood package.blood Makefile "$out/source/"
+    cp -R post control prep model main.blood package.blood Makefile "$out/source/"
     cp -R native "$out/source/"
     cp -p "$engine/libchcuda.so" "$out/source/lib/"
     if [[ $profile != 0 ]];then

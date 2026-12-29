@@ -22,9 +22,9 @@ trap 'rm -rf -- "$work"' EXIT
 ./lab token-prefixes > "$work/prefix"
 # Independent production byte counter, bound to the requested test plan.
 sed 's/constexpr uint64_t total=20000000000ULL;/const uint64_t total=std::stoull(std::getenv("DEPTH_TARGETS"));/' \
-    v1/continuity_test.cu > "$work/byte-count.cu"
+    model/continuity_test.cu > "$work/byte-count.cu"
 grep -q DEPTH_TARGETS "$work/byte-count.cu"
-nvcc -std=c++17 -O2 -arch=sm_120 -Xcompiler=-pthread -I native -I v1 "$work/byte-count.cu" \
+nvcc -std=c++17 -O2 -arch=sm_120 -Xcompiler=-pthread -I native -I model "$work/byte-count.cu" \
     -Llib/v1 -lchcuda -o "$work/byte-count"
 ./lab token-lengths > "$work/lengths"
 

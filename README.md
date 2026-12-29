@@ -132,7 +132,7 @@ Chrysalis starts by grouping eight tokens into each model position, then switche
 | Active block parameters | 9.83M per position, excluding lookups, copying and vocabulary projection |
 | Optimizers | Muon and AdamW |
 
-[Model code](v1/model.cuh) · [Training recipe](post/base.env) · [Data screening](#data-screening-and-evaluation-boundaries) · [Post-training](#supervised-learning-and-reinforcement-learning)
+[Model code](model/model.cuh) · [Training recipe](post/base.env) · [Data screening](#data-screening-and-evaluation-boundaries) · [Post-training](#supervised-learning-and-reinforcement-learning)
 
 ### What the comparison controls
 
@@ -158,7 +158,7 @@ The original comparison also lists GPT-3 175B at 5.2% and MobileLLM-R1 140M Base
 
 The [stream builder](prep/stream.blood) checks duplicate packed segments, excludes exact 64-token matches against validation and preserves the 640 held-out rows. The release starts from scratch on a separately [screened view](post/screen.blood) of all 20 source pools. Its [reader](post/base.blood) consumes each selected packed row once. A source running out is an error.
 
-The filter checks normalized 13-word windows, complete shorter public questions of at least three words, and 10-token prompt prefixes. One- and two-word questions require a co-occurring choice. All choices participate without consulting the answer key. The initial screen removed 85,948 segments. Having enough text in aggregate did not guarantee enough for each phase and source. We extended 55 of 72 streams from their pinned sources and removed 13,602 further segments. The [rehearsal](v1/stream.cuh) follows the real sampler and counts actual mask-eligible text labels.
+The filter checks normalized 13-word windows, complete shorter public questions of at least three words, and 10-token prompt prefixes. One- and two-word questions require a co-occurring choice. All choices participate without consulting the answer key. The initial screen removed 85,948 segments. Having enough text in aggregate did not guarantee enough for each phase and source. We extended 55 of 72 streams from their pinned sources and removed 13,602 further segments. The [rehearsal](model/stream.cuh) follows the real sampler and counts actual mask-eligible text labels.
 
 The reader applies exclusions to private memory mappings, leaving all source bytes unchanged. Independent scans of all 72 screened streams and their extensions found no further matches under those checks. Matching text can be ordinary prose. Tests can miss paraphrases, very short fragments or material split across boundaries. These checks cover the eight public tasks. WikiText-103 is an additional language diagnostic outside that claim.
 
@@ -208,7 +208,7 @@ make stream
 make verify
 ```
 
-Setup prepares pinned inputs and compiles the [Blood controller](main.blood) and [CUDA kernels](native). The stream builder resumes completed sources. Allow space for original and protected packs plus checkpoints. The [build](v1/fla.sh) uses pinned FLA and Triton ahead of time and uses PyTorch headers for seed compatibility. The V1 worker runs Blood and CUDA without a Python or PyTorch runtime. No setup command starts training.
+Setup prepares pinned inputs and compiles the [Blood controller](main.blood) and [CUDA kernels](native). The stream builder resumes completed sources. Allow space for original and protected packs plus checkpoints. The [build](model/fla.sh) uses pinned FLA and Triton ahead of time and uses PyTorch headers for seed compatibility. The V1 worker runs Blood and CUDA without a Python or PyTorch runtime. No setup command starts training.
 
 ### Screened studies
 

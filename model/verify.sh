@@ -12,7 +12,7 @@ for h in 300 900 1800 3600;do
     test -s "runs/$id/at-$h/model.safetensors"
     awk -F '\t' -v h="$h" -v id="$id" '$1==id&&$29==h{print $4,$5,$6,$7,$8,$9}' OFS=$'\t' results.tsv | cmp - "runs/$id/at-$h/scores"
 done
-g++ -std=c++17 -O3 -I native v1/verify.cc -Llib/v1 -lchcuda -Wl,-rpath-link,"${CUDA:-/usr/local/cuda}/lib64" -o "$dir/replay"
+g++ -std=c++17 -O3 -I native model/verify.cc -Llib/v1 -lchcuda -Wl,-rpath-link,"${CUDA:-/usr/local/cuda}/lib64" -o "$dir/replay"
 cp lib/v1/libchcuda.so "$dir/pending.so"
 LD_LIBRARY_PATH="$PWD/lib/v1:${CUDA:-/usr/local/cuda}/lib64" "$dir/replay" "runs/$id" data/eval.bin
 cmp lib/v1/libchcuda.so "$dir/pending.so"

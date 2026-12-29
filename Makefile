@@ -30,7 +30,7 @@ $(OBJ)/moe.o: native/moe.cu native/moe.h $(DEPS)/ready | $(OBJ)
 	$(NVCC) $(NV) -arch=sm_$(SM) --expt-relaxed-constexpr --expt-extended-lambda -I$(DEPS)/cutlass/include -c $< -o $@
 $(OBJ)/fp4.o: native/fp4.cu native/fp4.h | $(OBJ)
 	$(NVCC) $(NV) -arch=sm_$(SM)a -c $< -o $@
-$(OBJ)/screened.o: native/data.cu v1/stream.cuh v1/masks.h
+$(OBJ)/screened.o: native/data.cu model/stream.cuh model/masks.h
 $(OBJ)/%.o: native/%.cu $(wildcard native/*.cuh native/*.h) | $(OBJ)
 	$(NVCC) $(NV) -arch=sm_$(SM) -c $< -o $@
 # The reference adapters feed the same immutable packed-data reducer.
@@ -86,14 +86,14 @@ V1NV := -std=c++17 -O3 --expt-relaxed-constexpr --expt-extended-lambda -Xcompile
 CH_REFERENCE_PREFIX ?= $(CURDIR)/.venv
 $(FIRST):
 	mkdir -p $@
-$(FIRST)/fla/fla.a: v1/fla.sh | $(FIRST)
+$(FIRST)/fla/fla.a: model/fla.sh | $(FIRST)
 	CH_REFERENCE_PREFIX="$(CH_REFERENCE_PREFIX)" bash $< $(FIRST)/fla
 $(FIRST)/attention.o: native/attention.cu native/attention.h $(DEPS)/ready | $(FIRST)
 	$(NVCC) $(V1NV) --split-compile=3 -I$(DEPS)/flash -DCH_V1_ATTENTION -c $< -o $@
-$(FIRST)/groups.o: v1/groups.cu $(DEPS)/ready | $(FIRST)
+$(FIRST)/groups.o: model/groups.cu $(DEPS)/ready | $(FIRST)
 	$(NVCC) $(V1NV) -c $< -o $@
-$(FIRST)/engine.o: v1/engine.cu v1/seed.cu $(wildcard v1/*.cuh v1/*.h) native/attention.h native/data.cu native/data.h native/eval.h $(FIRST)/fla/fla.a | $(FIRST)
-	$(NVCC) $(V1NV) -Xcompiler=-mavx2,-mfma -I"$(CH_REFERENCE_PREFIX)/lib/python3.12/site-packages/torch/include" -I v1 -c $< -o $@
+$(FIRST)/engine.o: model/engine.cu model/seed.cu $(wildcard model/*.cuh model/*.h) native/attention.h native/data.cu native/data.h native/eval.h $(FIRST)/fla/fla.a | $(FIRST)
+	$(NVCC) $(V1NV) -Xcompiler=-mavx2,-mfma -I"$(CH_REFERENCE_PREFIX)/lib/python3.12/site-packages/torch/include" -I model -c $< -o $@
 $(FIRST)/libchcuda.so: $(FIRST)/engine.o $(FIRST)/groups.o $(FIRST)/attention.o $(OBJ)/eval.o $(FIRST)/fla/fla.a
 	g++ -shared -Wl,-z,defs -o $@.tmp $^ -L$(CUDA)/lib64 -lcudart -lcuda -lcublas -lcublasLt -l:libjson-c.so.5 -pthread -ldl
 	mv $@.tmp $@
@@ -103,16 +103,16 @@ production-data: app
 dry-run:
 	bash post/production.sh dry-run
 recovery-test: | $(OBJ)
-	g++ -O2 -msse4.2 -std=c++17 v1/recovery_test.cc -o $(OBJ)/recovery-test
+	g++ -O2 -msse4.2 -std=c++17 model/recovery_test.cc -o $(OBJ)/recovery-test
 	@tmp=$$(mktemp -d); trap 'rm -rf -- "$$tmp"' EXIT; $(OBJ)/recovery-test "$$tmp"
 lib/v1/libchcuda.so: $(FIRST)/libchcuda.so
 	mkdir -p lib/v1
 	test $< -ef $@ || { ln -f $< $@.tmp && mv $@.tmp $@; }
 	ldd $@ | (! grep -E 'not found|libtorch|libpython')
 verify-v1: lib/v1/libchcuda.so
-	bash v1/verify.sh
+	bash model/verify.sh
 # Artificial records only. The manual GPU test writes no run or score.
-$(OBJ)/continuity-test: v1/continuity_test.cu v1/stream.cuh native/data.cu lib/v1/libchcuda.so | $(OBJ)
+$(OBJ)/continuity-test: model/continuity_test.cu model/stream.cuh native/data.cu lib/v1/libchcuda.so | $(OBJ)
 	$(NVCC) -std=c++17 -O2 -arch=sm_$(SM) -I native -Xcompiler=-pthread $< -Llib/v1 -lchcuda -o $@
 .PHONY: verify-targets verify-continuity
 verify-targets: $(OBJ)/continuity-test
@@ -131,7 +131,7 @@ STUDY := native/study
 AB := $(FIRST)/ablation
 .PHONY: study-build verify-study scale-kit
 study-build: all lib/ablation/libchcuda.so $(OBJ)/study-test $(OBJ)/serving-test $(OBJ)/causal-test $(AB)/replay $(AB)/knockout
-$(OBJ)/study-test: $(STUDY)/study_test.cc $(OBJ)/moe.o native/data.cu v1/stream.cuh v1/masks.h
+$(OBJ)/study-test: $(STUDY)/study_test.cc $(OBJ)/moe.o native/data.cu model/stream.cuh model/masks.h
 	$(NVCC) $(NV) -arch=sm_$(SM) -I native -x cu -c $< -o $@.o
 	$(NVCC) $@.o $(OBJ)/moe.o -lcublas -o $@
 $(OBJ)/causal-test: $(STUDY)/causal_test.cu native/model.cu $(filter-out $(OBJ)/model.o,$(KERNELS))
@@ -139,9 +139,9 @@ $(OBJ)/causal-test: $(STUDY)/causal_test.cu native/model.cu $(filter-out $(OBJ)/
 	$(CXX) $@.o $(filter %.o,$^) -L$(CUDA)/lib64 -lcudart -lcuda -lcublas -lcublasLt -lnccl -l:libzstd.so.1 -ldl -pthread -o $@
 $(OBJ)/serving-test: $(STUDY)/serving_test.cc | $(OBJ)
 	$(CXX) -std=c++17 -O3 -I$(CUDA)/include $< -o $@ -L$(CUDA)/lib64 -lcudart -ldl
-$(AB)/patched: $(STUDY)/v1_control.patch $(wildcard v1/*.cuh v1/*.h v1/*.cu)
+$(AB)/patched: $(STUDY)/v1_control.patch $(wildcard model/*.cuh model/*.h model/*.cu)
 	mkdir -p $(AB)
-	cp -p v1/*.{cuh,h,cu} $(AB)/
+	cp -p model/*.{cuh,h,cu} $(AB)/
 	patch --fuzz=0 -s -d $(AB) -p1 < $<
 	touch $@
 # Staged copies keep the frozen V1 implementation and release ABI intact.
@@ -155,7 +155,7 @@ lib/ablation/libchcuda.so: $(AB)/v1_control.o $(AB_OBJS)
 	mkdir -p $(@D)
 	$(CXX) -shared -Wl,-z,defs -o $@.tmp $^ $(AB_LIBS)
 	mv $@.tmp $@
-$(AB)/replay: v1/verify.cc lib/ablation/libchcuda.so
+$(AB)/replay: model/verify.cc lib/ablation/libchcuda.so
 	$(CXX) -std=c++17 -O3 -I native -Dch_init=v1_init -Dch_restore=v1_restore $< -Llib/ablation -lchcuda -Wl,-rpath-link,$(CUDA)/lib64 -o $@
 verify-study: $(OBJ)/study-test
 	$< data/v4 .cache/post/omissions
@@ -180,9 +180,9 @@ DEPTH := $(FIRST)/depth
 # the release build recipes (or replacing them) on a migrated checkout.
 DEPTH_OBJS := $(foreach f,$(AB_OBJS),$(abspath $(f)))
 DEPTH_FLAGS := $(V1NV) -Xcompiler=-mavx2,-mfma -I"$(CH_REFERENCE_PREFIX)/lib/python3.12/site-packages/torch/include"
-$(DEPTH)/patched: $(STUDY)/depth.patch $(wildcard v1/*.cuh v1/*.h v1/*.cu) Makefile
+$(DEPTH)/patched: $(STUDY)/depth.patch $(wildcard model/*.cuh model/*.h model/*.cu) Makefile
 	mkdir -p $(DEPTH)
-	cp v1/*.{cuh,h,cu} $(DEPTH)/
+	cp model/*.{cuh,h,cu} $(DEPTH)/
 	patch --fuzz=0 -s -d $(DEPTH) -p1 < $<
 	touch $@
 $(DEPTH)/%/engine.o: $(DEPTH)/patched $(abspath $(FIRST)/fla/fla.h)
