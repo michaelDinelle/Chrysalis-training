@@ -8,7 +8,7 @@ if [[ $1 != --recipe ]];then
 fi
 name=$2 budget=$3
 [[ $name =~ ^[a-z0-9-]+$ && ( $budget == 300 || $budget == 3600 ) ]]
-[[ $PWD == /root/chrysalis && $(git branch --show-current) == rental-only ]]
+[[ $PWD == /root/chrysalis && $(git branch --show-current) == main ]]
 ./lab check-original >&2
 ./lab check-holdout >&2
 ./lab verify-stock >&2
