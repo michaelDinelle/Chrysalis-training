@@ -1,0 +1,107 @@
+namespace lab
+
+// UncheatableEval 2026-10, public test/content. Equal category means,
+// byte weighting inside each category. Markdown counts only toward overall.
+const UE_COLS:str="ue_2026_10_bpb\tue_2026_10_code_bpb"
+const UE_CATEGORIES:[str;15]=["ao3_english","ao3_nonenglish","arxiv_cs","arxiv_math","arxiv_other","arxiv_physics","bbc_news","biorxiv_all","github_cpp","github_javascript","github_markdown","github_other","github_python","wikipedia_english","wikipedia_nonenglish"]
+const UE_BYTES:[u64;15]=[4332964u64,2700937,5741996,4179284,5465133,5550384,1525456,5878587,2387544,2761993,2846162,2606164,2754572,1475030,1854886]
+
+@derive(std.Json)
+struct UEScore {overall:f64,code:f64}
+fn ue_reduce(nats:Vec<f64>) -> UEScore fails {Problem} {
+    check(nats.len()==UE_CATEGORIES.len(),"Incomplete UncheatableEval")?
+    let all=0.0;let code=0.0
+    for i in 0..nats.len() {
+        check(finite(nats[i]) && nats[i]>0.0,"Invalid category loss")?
+        let b=nats[i]/0.6931471805599453/UE_BYTES[i].to_f64()
+        all+=b
+        if std.text.starts_with(UE_CATEGORIES[i],"github_") && UE_CATEGORIES[i]!="github_markdown" {code+=b}
+    }
+    UEScore {overall:all/15.0,code:code/4.0}
+}
+fn ue_name(s:TuneState) -> str {
+    if s.id==I_BASE {"$V1_LABEL · base"}
+    else if s.id==V5_CONTROL {"Chrysalis V4.1 · post-trained"}
+    else {"${s.recipe} · ${s.id}"}
+}
+fn ue_line(score:Option<UEScore>) -> str {
+    if score is .Some(v) {"\t${compact_number(v.overall)}\t${compact_number(v.code)}"}else{"\t-\t-"}
+}
+
+// Each segment gets a fresh BOS. Label i is predicted from position i-1.
+// Keep the original bytes, including indentation and trailing whitespace.
+fn ue_batch() -> ValidationBatch {
+    ValidationBatch {x:[],y:[],cu:[0i32],rows:[],ends:[],source:0,bytes:0}
+}
+fn ue_append(mut p:ValidationBatch,tokens:[u16]){
+    for i in 0..tokens.len() {
+        p.rows.push(p.x.len().to_i32())
+        p.x.push(if i==0 {0u16}else{tokens[i-1u64]})
+        p.y.push(tokens[i])
+    }
+    p.cu.push(p.x.len().to_i32());p.ends.push(p.x.len())
+}
+fn ue_flush(mut p:ValidationBatch) -> f64 needs {Post} fails {Problem} {
+    if p.x.is_empty() {return 0.0}
+    let losses=Vec.filled(p.x.len(),0.0f32)
+    refresh_validation(mut p,mut losses.slice_mut(0,losses.len()))?
+    let sum=0.0
+    for loss in losses {sum+=loss.to_f64()}
+    p=ue_batch()
+    sum
+}
+// Audit can reproduce the two ledger cells from the raw category totals.
+fn ue_evidence(path:str) -> UEScore needs {std.sys.Fs} fails {Problem} {
+    let nats=std.json.decode<Vec<f64>>(exact_text(path)?) ?? fail .Invalid {msg:"Invalid UncheatableEval totals"}
+    ue_reduce(nats)?
+}
+fn ue_score(root:str) -> Vec<f64> needs {Post,std.sys.Fs,std.sys.Stdio,std.sys.Clock} fails {Problem,std.sys.IoError} {
+    let t=lexicon(root)?
+    let lines=json_lines("$root/.cache/ue-2026-10.jsonl")?
+    check(lines.len()==7500,"Expected 7,500 UncheatableEval documents")?
+    let start=now()
+    let totals:Vec<f64> = []
+    let count=0u64
+    for k in 0..UE_CATEGORIES.len() {
+        let p=ue_batch()
+        let bytes=0u64;let nats=0.0
+        for j in 0..500u64 {
+            let doc=object(lines[k*500u64+j])
+            check(!doc.is_empty() && field(doc.root(),"category")==UE_CATEGORIES[k],"Unexpected category order")?
+            let content=field(doc.root(),"content")
+            let ids=encode_text(t,content)
+            check(ids.len()>1 && ids[0]==0 && decoded(t,ids.view_of()[1..ids.len()],false)==content,"Tokenizer changed benchmark bytes")?
+            bytes+=content.len();count+=ids.len()-1u64
+            let at=1u64
+            while at<ids.len() {
+                let stop=minn(at+4000u64,ids.len())
+                if p.x.len()+stop-at>16384 {nats+=ue_flush(mut p)?}
+                ue_append(mut p,ids.view_of()[at..stop])
+                at=stop
+            }
+        }
+        check(bytes==UE_BYTES[k],"Wrong UncheatableEval byte coverage")?
+        nats+=ue_flush(mut p)?
+        totals.push(nats)
+        log_line("${UE_CATEGORIES[k]} $bytes bytes $nats nats")?
+    }
+    let scores=ue_reduce(totals)?
+    log_line("UncheatableEval · $count tokens · ${fix(now()-start,2)} s · ${json(scores)}")?
+    totals
+}
+
+test "UncheatableEval isolates chunks and scores the first and last byte-bearing tokens" {
+    let p=ue_batch()
+    ue_append(mut p,[20u16,30,40])
+    ue_append(mut p,[80u16])
+    assert p.x==[0u16,20,30,0] && p.y==[20u16,30,40,80]
+    assert p.cu==[0i32,3,4] && p.rows==[0i32,1,2,3]
+}
+test "UncheatableEval weighs categories equally and excludes markdown from code" {
+    let nats:Vec<f64> = []
+    for i in 0..15u64 {nats.push(UE_BYTES[i].to_f64()*0.6931471805599453*(if i==10 {16.0}else{1.0}))}
+    let score=ue_reduce(nats)?
+    assert (score.overall-2.0).abs()<1e-10 && (score.code-1.0).abs()<1e-10
+    nats.truncate(14)
+    assert try {let _=ue_reduce(nats)?;false} catch {_=>true}
+}

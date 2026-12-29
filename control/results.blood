@@ -96,16 +96,19 @@ fn encode(r:Row,matched:bool) -> str {
 fn dump(book:Book) -> str {
     let output=headed(book.matched)
     let end=""
-    let watching=monitors(book)
+    let ue=false
+    for p in book.post {if p.ue.is_some() {ue=true}}
+    let watching=ue || monitors(book)
     if !book.post.is_empty() || !book.observations.is_empty() {
         output.push("\t$POST_COLS")
         if watching {output.push("\t$WATCH");end.push("\t-\t-")}
+        if ue {output.push("\t$UE_COLS");end.push("\t-\t-")}
         for _ in 0..POST_FIELDS {end.push("\t-")}
     }
     end.push("\n");output.push("\n")
     for r in book.legacy {output.push(encode(r,book.matched));output.push(end)}
     for series in book.series { for r in series.rows { output.push(encode(r,true));output.push(end) } }
-    for p in book.post {output.push(post_lines(p,watching))}
+    for p in book.post {output.push(post_lines(p,watching,ue))}
     for g in book.observations { for r in g.rows {
         output.push(encode(r,true));output.push("\t");output.push(r.targets);output.push(end[2..end.len()])
     } }
@@ -272,7 +275,8 @@ fn validate(book:Book) fails { Problem } {
 fn parse_table(raw:str) -> Book fails { Problem } {
     let lines=std.text.split(std.text.replace(raw,"\r\n","\n"),"\n")
     check(lines.len()>0,"Missing header")?
-    let watching=lines[0]=="${headed(true)}\t$POST_COLS\t$WATCH"
+    let ue=lines[0]=="${headed(true)}\t$POST_COLS\t$WATCH\t$UE_COLS"
+    let watching=ue || lines[0]=="${headed(true)}\t$POST_COLS\t$WATCH"
     let extended=watching || lines[0]=="${headed(true)}\t$POST_COLS"
     let book=Book { matched:extended || lines[0]==headed(true) }
     check(book.matched || lines[0]==BASE,"Invalid results header")?
@@ -281,6 +285,15 @@ fn parse_table(raw:str) -> Book fails { Problem } {
         let entry=lines[i].clone()
         if extended {
             let v=std.text.split(entry,"\t")
+            let score:Option<UEScore> = .None
+            if ue {
+                check(v.len()==59,"Missing UncheatableEval fields")?
+                if v[57]!="-" || v[58]!="-" {
+                    check(v[25]==RELEASE && fitted(v[2]) && positive(v[57]) && positive(v[58]),"Invalid UncheatableEval owner or pair")?
+                    score=.Some(UEScore {overall:decimal(v[57]),code:decimal(v[58])})
+                }
+                v.truncate(57)
+            }
             check(v.len()==33u64+POST_FIELDS+(if watching {2u64}else{0u64}),"Wrong number of post-training fields")?
             entry=std.text.join(v.slice(0,33),"\t")
             if v[2]=="study" || v[2]=="check" || v[2]=="probe" {
@@ -298,6 +311,7 @@ fn parse_table(raw:str) -> Book fails { Problem } {
                 if data.status=="dev-point" {read_point(mut book,data,v)?;continue}
                 if data.status=="peer" {read_peer(mut book,v)?;continue}
                 let post=load_post(data,v)?
+                post.ue=move score
                 valid_post(book,post)?
                 book.post.push(move post)
                 continue

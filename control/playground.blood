@@ -101,7 +101,7 @@ fn models(root:str,warm:str) -> http.Response needs {std.sys.Fs} fails {Problem,
         } catch {_=>false}
         let phase=if r.protocol==RELEASE && r.status=="base" {"release"}else if r.protocol==RELEASE {r.status.clone()}else{"base"}
         let tag=if phase=="release" {"Base"}else if phase=="sft" {"Supervised"}else if phase=="rl" {"RL"}else{r.revision.clone()}
-        let title=if r.run==V5_CONTROL {"Chrysalis V4.1 · RL"}else if r.run==I_BASE {"Chrysalis V1 · 20B base"}else if r.run==frozen {"Chrysalis 1 · Frozen"}else if phase=="base" {"Chrysalis $tag"}else{"Chrysalis 1 · $tag"}
+        let title=if r.run==V5_CONTROL {"Chrysalis V4.1 · RL"}else if r.run==I_BASE {"$V1_LABEL · base"}else if r.run==frozen {"Chrysalis 1 · Frozen"}else if phase=="base" {"Chrysalis $tag"}else{"Chrysalis 1 · $tag"}
         data.push(Listing {id:"${r.run}/final",title:move title,created:timestamp(r.run).to_i64(),champion:champ==r.run,stage:phase,
             core:if r.core!="" {.Some(decimal(r.core))}else{.None},recipe:r.recipe.clone(),step:integer(r.steps),tokens:integer(r.tokens),available:intact})
     }

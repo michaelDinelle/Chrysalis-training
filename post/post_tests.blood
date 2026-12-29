@@ -700,6 +700,27 @@ test "ten fresh target crossings round trip in the ledger, never change hour ran
     assert r.post[0].checks[0].diagnostics.is_empty()
     assert r.post[0].checks[2].diagnostics[0]== -0.025 && r.post[0].checks[8].diagnostics[0]==0.0
     assert try {let _=parse_table(std.text.replace(rows,"\t1.12\t1.22\t","\t\t1.22\t"))?;false} catch {_=>true}
+    let with_ue=r.clone()
+    with_ue.post[0].ue=.Some(UEScore {overall:1.125,code:0.875})
+    let extended=dump(with_ue)
+    let scored=parse_table(extended)?
+    assert dump(scored)==extended && graph(scored)==before
+    assert try {let _=parse_table(std.text.replace(extended,"\t1.125\t0.875","\t1.125\t-"))?;false} catch {_=>true}
+    let stub="<!-- chrysalis:ue -->\n<!-- /chrysalis:ue -->"
+    let table=ue_readme(scored,stub)?
+    assert std.text.contains(table,"1.125") && std.text.contains(table,"0.875")
+    assert ue_readme(scored,table)?==table && ue_readme(r,table)?==stub
+    assert !std.text.contains(table,"compute.svg")
+    let chart_book=scored.clone()
+    chart_book.post[0].state.id=I_BASE
+    assert std.text.contains(ue_readme(chart_book,stub)?,"post/compute.svg")
+    let plot=ue_chart(chart_book)
+    assert std.text.contains(plot,"0.8750 BPB") && std.text.contains(plot,"391M parameters")
+    assert std.text.contains(plot,"20B training tokens") && !std.text.contains(plot,"20B base")
+    assert (v1_compute(34265)-0.000012102497228117333).abs()<1e-15
+    chart_book.post[0].ue=.None
+    assert !std.text.contains(ue_chart(chart_book),"0.8750 BPB")
+    assert ue_readme(chart_book,table)?==stub
     assert replay_point(r.post[0],250)?.step==6900
     assert try {let _=replay_point(r.post[0],900)?;false} catch {_=>true}
     let wrong=r.clone()

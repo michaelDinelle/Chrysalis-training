@@ -581,9 +581,10 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
     }
     if args.len()==3 && args[0]=="dialogue5" {dialogue_measure(root_dir()?,args[1],args[2])?;return}
     if args.len()==3 && args[0]=="cap5" {cap_evaluate(root_dir()?,args[1],args[2])?;return}
+    if args.len()==2 && args[0]=="ue" {inspect_snapshot(root_dir()?,args[1],0,"ue")?;return}
     if args.len()==2 && args[0]=="replay" {replay_evaluation(root_dir()?,args[1])?;return}
     if args.len()==3 && (args[0]=="validate" || args[0]=="measure") {
-        inspect_snapshot(root_dir()?,args[1],natural(args[2])?,args[0]=="measure")?
+        inspect_snapshot(root_dir()?,args[1],natural(args[2])?,args[0])?
         return
     }
     check(args.len()==4 && run_id(args[1]) && (run_id(args[2]) || ((args[0]=="base" || args[0]=="resume") && args[2]=="scratch")) && recipe_name(args[3]),"Expected STAGE ID PARENT RECIPE")?

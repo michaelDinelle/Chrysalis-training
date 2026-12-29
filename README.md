@@ -1,6 +1,6 @@
 <p align="center"><img src="dashboard/logo.svg" width="119" alt="Chrysalis butterfly"></p>
 <h1 align="center">Chrysalis 1</h1>
-<p align="center">A 390.73M-parameter sparse language model trained from scratch on 20B text targets with one RTX 5090.<br>
+<p align="center">A 390.73M-parameter sparse language model trained from scratch on 20B tokens with one RTX 5090.<br>
 <strong>Blood</strong> · CUDA · Sparse experts · WebAssembly</p>
 
 <p align="center">
@@ -25,6 +25,22 @@ Rose shows **Chrysalis 1**. Violet shows [Superintelligence 1 v1.1.0](https://gi
 
 ![SciQ, ARC-Easy and WinoGrande](post/general.svg)
 
+<!-- chrysalis:ue -->
+
+### UncheatableEval · October 2026
+
+![Chrysalis V1 and Prime Intellect’s reference models at their estimated pretraining compute](post/compute.svg)
+
+Chrysalis scored all 2,000 public code files. [Prime Intellect](https://www.primeintellect.ai/pretraining) scored a filtered subset of 894, so the losses are not directly comparable. The blue curve tracks INTELLECT-5-mini.
+
+**Public set** · 7,500 documents · Lower BPB is better.
+
+| Checkpoint | Overall BPB ↓ | Code BPB ↓ |
+|---|---:|---:|
+| Chrysalis V1 · 391M parameters · base | 1.186931 | 1.058691 |
+| Chrysalis V4.1 · post-trained | 1.209053 | 1.086782 |
+<!-- /chrysalis:ue -->
+
 ## Training curves
 
 Each model trained for one hour on a single RTX 5090. Lower validation BPB is better.
@@ -47,6 +63,10 @@ Some historical training data overlapped with public benchmark questions. Treat 
 Run `make regression` with Blood 0.0.23 on the PATH. This CPU-only check exercises the actual prompt generators and graders without model weights, a GPU or downloads. It checks 512 instruction requests and 768 capability requests per split, covering both splits. It tests the harness. A model score requires a checkpoint and the full evaluation environment.
 
 The existing [instruction](post/instruction.blood), [capability](post/capability.blood) and [dialogue](post/review.blood) evaluations are public regression specifications. The historical `dev`, `confirm` and `audit` identifiers remain stable. The dashboard labels `confirm` as **Regression B**. Historical selection commands reproduce the original decisions. These cases cannot establish performance on unseen instructions. Keep them out of training, prompt tuning and rewards. Future claims require new, independent cases kept outside this repository. Raw replies, private inputs, reviewer keys and weights are excluded.
+
+Run `bash post/run.sh ue RUN_ID` to score a retained final checkpoint once. The evaluator checks its validation BPB first. It scores the [public October 2026 test split](https://huggingface.co/datasets/Jellyfish042/UncheatableEval-2026-10/tree/87a300906c15c2433c5285035042dabdcbec0725) as raw UTF-8 content, resetting context with BOS every document and every 4,000 target tokens. Each category contributes total bits divided by total bytes. Overall averages all 15 categories equally. Code averages the four GitHub code categories, excluding Markdown. These diagnostics do not affect selection. Compare only with the same corpus and scoring protocol.
+
+The [reference chart](https://www.primeintellect.ai/pretraining) supplies the 82 raw INTELLECT-5-mini checkpoints and 15 peers. The right panel zooms into that chart’s original range. Chrysalis has one measured base checkpoint. We estimate its compute using six times [26,677,770 active matrix parameters](https://github.com/michaelDinelle/Chrysalis-training/blob/370a366/chrysalis/model.py#L725-L739) times the recorded updates times 262,144 model positions per update. An eight-token bag counts as one position. This approximation includes the full vocabulary projection even during shortlisting and excludes attention interactions. The 1× reference is 3.6B active parameters over 5.5T tokens. Post-training scores appear only in the table.
 
 ### License and data
 
@@ -188,7 +208,7 @@ The checkpoint grid also shows the original 22-task CORE, MMLU, GSM8K, MATH and 
 
 Each supervised and reinforcement stage pauses for read-only development checks at the first complete batch crossing 25%, 50%, 75% and 100% of the examples. The diagnostic set contains 224 GSM8K and 181 MATH training questions reserved before augmentation, plus 4,941 multiple-choice items. Development uses greedy decoding. [WikiText-103](https://huggingface.co/datasets/Salesforce/wikitext) measures next-token accuracy and loss over a [131,072-position budget](https://github.com/CyberTofue/Superintelligence-1/blob/078be52ccd99e4c573dd8d702293bd53bb841727/data.py#L467-L487) with boundary masking. Token losses depend on tokenization.
 
-For the 20B release, the candidate is one complete checkpoint selected by the mean of eight final **development** accuracies with equal weight per task. Ties keep the earlier model. Public evaluation follows that choice once. The separate one-hour research ranking uses validation BPB alone.
+For the release trained on 20B tokens, the candidate is one complete checkpoint selected by the mean of eight final **development** accuracies with equal weight per task. Ties keep the earlier model. Public evaluation follows that choice once. The separate one-hour research ranking uses validation BPB alone.
 
 ### Clock, scoring and historical recipes
 
@@ -224,7 +244,7 @@ Setup prepares pinned inputs and compiles the [Blood controller](main.blood) and
 
 Use `make study-build` for the optional architecture controls. On the rental, `bash control/study.sh ID RECIPE 300` starts exactly one screened development run with a fresh UTC run ID. The five-minute recipe `first-control` preserves V1. The names `first-tokens`, `first-prefix` and `first-plain` remove grouping, auxiliary prefix loss, or both. `dense-base` and `sparse-base` are conventional controls. A 3,600-second conventional run saves four checkpoints for the same six-metric evaluator. These studies have their own screened input mapping and remain outside the historical leaderboard. Each completed run enters [results.tsv](results.tsv) before the runner exits. Filter `status` by `study` for unranked trials, `check` for evaluation jobs or `probe` for frozen interventions. A blank checkpoint field means no saved weight is claimed for that row. `./lab audit` checks the table against the original evidence. `./lab reconcile check` previews recovery and `./lab reconcile write` records missing verified results without training or rescoring.
 
-### V4 post-training on the frozen 20B base
+### V4 post-training on the frozen V1 base
 
 Use the existing screened V1 checkpoint on the rental. The V4 prefix ends after a complete optimizer update. The controller keeps the complete mixed data order and original learning-rate clock. The four evaluation marks track progress through the shorter stage. The last weights are a first-class parent for RL.
 
@@ -246,7 +266,7 @@ The optional transfer check uses 128 deterministic examples per family. Arithmet
 
 ### V4.1 · Can the model change its answer when the instruction changes?
 
-The control is the saved V4 mixed checkpoint `20261228T020734Z-3523db` at update 1,503. Each supervised arm starts from the same screened 20B V1 base with the original per-update learning-rate clock. The data treatments change packing density. Compare the actual input positions and supervised targets as well as update counts.
+The control is the saved V4 mixed checkpoint `20261228T020734Z-3523db` at update 1,503. Each supervised arm starts from the same screened V1 base trained on 20B tokens with the original per-update learning-rate clock. The data treatments change packing density. Compare the actual input positions and supervised targets as well as update counts.
 
 | Comparison | Recipe | Change |
 | --- | --- | --- |
@@ -307,7 +327,7 @@ Run each step explicitly in an interactive terminal. Pass the emitted run ID to 
 | Screen each release pool and check the result | `bash post/screen.sh` |
 | Replay the four original V1 checkpoints on this host | `make verify-v1` |
 | Prepare and independently screen extended source reserves | `make production-data` |
-| Rehearse the full 20B schedule without model updates | `make dry-run` |
+| Rehearse the full 20B-token schedule without model updates | `make dry-run` |
 | Recount text bytes and labels independently | `make verify-exposure` |
 | Test isolated base and post-training recovery using generated inputs | `make verify-continuity` |
 | Start one continuous V1 run on screened inputs | `bash post/run.sh base scratch v1 20000000000` |
@@ -349,7 +369,7 @@ The V1 release worker runs on a single 5090. For the separate native scaling exp
 
 ### Dashboard and playground
 
-Run `bash dashboard.sh` on the host and use a private SSH tunnel to [open the dashboard](http://127.0.0.1:8686/). One Blood server serves the [WebAssembly interface](https://github.com/anomalyco/blood/tree/f3fc22cb0beab5bef698feaf274a7d472deb61af/pkg/ui/web) and the playground. Opening the dashboard never launches an evaluation or loads a model. The playground defaults to V4.1. Select the V1 20B base to compare against it. Historical scores remain in [results.tsv](results.tsv) after their weights are retired.
+Run `bash dashboard.sh` on the host and use a private SSH tunnel to [open the dashboard](http://127.0.0.1:8686/). One Blood server serves the [WebAssembly interface](https://github.com/anomalyco/blood/tree/f3fc22cb0beab5bef698feaf274a7d472deb61af/pkg/ui/web) and the playground. Opening the dashboard never launches an evaluation or loads a model. The playground defaults to V4.1. Select the V1 base trained on 20B tokens to compare against it. Historical scores remain in [results.tsv](results.tsv) after their weights are retired.
 
 **REPL** keeps a conversation in the current tab. Enter sends, Shift+Enter inserts a line, ↑/↓ recall inputs and Esc stops generation. Use `/undo`, `/retry`, `/clear` or `/help`. Compare runs the same request in sequence with independent answers for each checkpoint. The REPL remembers up to 64 previous exchanges. Incomplete turns stay visible but are excluded from context. When the 4,096-token window fills, the worker reports how many older turns it omitted. Reloading clears the transcript.
 

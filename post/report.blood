@@ -269,12 +269,32 @@ fn screened_table(b:Book) -> str {
     if rows=="" {return ""}
     "### Screened one-hour controls\n\nHeld-out validation BPB from each continuous run. Different clocks and token exposure limit the comparison. These controls have no effect on the historical rankings.\n\n| Run | 5 min | 15 min | 30 min | 60 min |\n|---|---:|---:|---:|---:|\n$rows"
 }
+fn ue_readme(b:Book,s:str) -> str fails {Problem} {
+    let start="<!-- chrysalis:ue -->"
+    let end="<!-- /chrysalis:ue -->"
+    let i=std.text.find(s,start) ?? NONE
+    if i==NONE {return s.clone()}
+    let j=std.text.find(s,end) ?? NONE
+    check(j!=NONE && j>i,"Missing README UncheatableEval boundary")?
+    let table=""
+    let plot=if base_code(b).is_some() {
+        "![Chrysalis V1 and Prime Intellect’s reference models at their estimated pretraining compute](post/compute.svg)\n\nChrysalis scored all 2,000 public code files. [Prime Intellect](https://www.primeintellect.ai/pretraining) scored a filtered subset of 894, so the losses are not directly comparable. The blue curve tracks INTELLECT-5-mini.\n\n"
+    }else{""}
+    for p in b.post {
+        if p.ue is .Some(v) {
+            if table=="" {table="\n### UncheatableEval · October 2026\n\n${plot}**Public set** · 7,500 documents · Lower BPB is better.\n\n| Checkpoint | Overall BPB ↓ | Code BPB ↓ |\n|---|---:|---:|\n"}
+            table.push("| ${ue_name(p.state)} | ${fix(v.overall,6)} | ${fix(v.code,6)} |\n")
+        }
+    }
+    "${s[0..i]}$start\n$table${s[j..s.len()]}"
+}
 fn updated_readme(b:Book,s:str) -> str fails {Problem} {
     let i=std.text.find(s,REPORT_START) ?? NONE
     if i==NONE {return s.clone()}
     let j=std.text.find(s,REPORT_END) ?? NONE
     check(j!=NONE && j>i,"Missing README comparison boundary")?
-    let intro="${s[0..i]}$REPORT_START\n\n${public_table(b)}\n\n"
+    let prefix=ue_readme(b,s[0..i].clone())?
+    let intro="$prefix$REPORT_START\n\n${public_table(b)}\n\n"
     let start="<!-- chrysalis:studies -->"
     let end="<!-- /chrysalis:studies -->"
     let a=std.text.find(s,start) ?? NONE

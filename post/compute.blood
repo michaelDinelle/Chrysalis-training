@@ -1,0 +1,136 @@
+namespace lab
+
+// Prime Intellect, https://www.primeintellect.ai/pretraining (lead code chart).
+// Public chart values, not pixel estimates. Raw checkpoints in trillions of
+// tokens, then the 15 comparison models in relative compute units. No EMA.
+const UE_BLUE:str="#84baff"
+const UE_ROSE:str="#ff79ae"
+const UE_MUTED:str="#a5b1c2"
+const UE_WHITE:str="#f3f6fc"
+fn base_code(b:Book) -> Option<UEScore> {
+    let i=tune_index(b,I_BASE)
+    if i==NONE {return .None}
+    b.post[i].ue.clone()
+}
+// From V1's recorded 172649532 FLOPs/position, removing its attention
+// term gives 172649532 / 6 - 2 * 4 * 128 * 2048 active matrix parameters.
+// A bag of eight occupies one position. This is a nominal 6ND estimate.
+fn v1_compute(steps:u64) -> f64 {
+    6.0*26677770.0*V1_BATCH.to_f64()*steps.to_f64() / (6.0*3.6e9*5.5e12)
+}
+fn ue_x(z:f64,zoom:bool) -> f64 {
+    if zoom {548.0+764.0*(z.log10()+1.06)/3.22}else{64.0+374.0*(z.log10()+5.4)/7.56}
+}
+fn ue_y(bpb:f64,zoom:bool) -> f64 {
+    120.0+394.0*(if zoom { (0.444-bpb)/0.134 }else{ (1.16-bpb)/0.86 })
+}
+fn ue_marker(mut s:str,x:f64,y:f64,c:str,estimate:bool,large:bool) {
+    let r=if large {"6"}else{"4"}
+    if estimate {
+        s.push("<rect x='${coord(x-4.0)}' y='${coord(y-4.0)}' width='8' height='8' transform='rotate(45 ${coord(x)} ${coord(y)})' stroke='$c' fill='#090c11' stroke-width='1.6'/>")
+    }else{s.push("<circle cx='${coord(x)}' cy='${coord(y)}' r='$r' fill='$c'/>")}
+}
+fn ue_chart(b:Book) -> str {
+    let curve:[(f64,f64);82]=[
+        (0.07,0.54165),(0.13,0.48227),(0.20,0.45328),(0.27,0.43409),(0.34,0.42281),
+        (0.40,0.41574),(0.47,0.41015),(0.54,0.40583),(0.60,0.40241),(0.67,0.39941),
+        (0.74,0.39683),(0.81,0.39456),(0.87,0.39256),(0.94,0.39090),(1.01,0.38915),
+        (1.07,0.38790),(1.14,0.38674),(1.21,0.38524),(1.28,0.38433),(1.34,0.38402),
+        (1.41,0.38277),(1.48,0.38189),(1.54,0.38099),(1.61,0.38042),(1.68,0.37994),
+        (1.74,0.37899),(1.81,0.37866),(1.88,0.37827),(1.95,0.37757),(2.01,0.37683),
+        (2.08,0.37671),(2.15,0.37611),(2.21,0.37575),(2.28,0.37540),(2.35,0.37489),
+        (2.42,0.37432),(2.48,0.37410),(2.55,0.37366),(2.62,0.37380),(2.68,0.37309),
+        (2.75,0.37277),(2.82,0.37276),(2.89,0.37244),(2.95,0.37243),(3.02,0.37163),
+        (3.09,0.37187),(3.15,0.37173),(3.22,0.37122),(3.29,0.37125),(3.36,0.37103),
+        (3.42,0.37052),(3.49,0.37098),(3.56,0.36970),(3.62,0.37039),(3.69,0.37034),
+        (3.76,0.36991),(3.83,0.36968),(3.89,0.36961),(3.96,0.36928),(4.03,0.36916),
+        (4.09,0.36909),(4.16,0.36876),(4.23,0.36837),(4.29,0.36844),(4.36,0.36793),
+        (4.43,0.36795),(4.50,0.36671),(4.56,0.36502),(4.63,0.36389),(4.70,0.36291),
+        (4.76,0.36170),(4.83,0.36003),(4.90,0.35882),(4.97,0.35746),(5.03,0.35602),
+        (5.10,0.35458),(5.17,0.35318),(5.23,0.35165),(5.30,0.35071),(5.37,0.34947),
+        (5.44,0.34873),(5.50,0.34847)]
+    // Model, relative FLOPs, BPB, estimated token count, label offset and anchor.
+    let peers:[(str,f64,f64,bool,f64,f64,str);15]=[
+        ("DeepSeek-V4 Pro",81.70,0.34874,false,-2.0,-13.0,"middle"),
+        ("ERNIE 5.5 Flash",23.70,0.31761,false,-14.0,5.0,"end"),
+        ("DeepSeek-V4 Flash",21.00,0.36280,false,14.0,-9.0,"start"),
+        ("Nemotron 3 Ultra",55.60,0.33905,false,0.0,29.0,"middle"),
+        ("Marin Mochi",21.10,0.35686,false,-14.0,6.0,"end"),
+        ("Step 3.5 Flash",9.78,0.38459,false,0.0,-14.0,"middle"),
+        ("Nemotron 3 Super",15.20,0.36757,false,-14.0,5.0,"end"),
+        ("Qwen3-Coder-Next",2.27,0.39863,true,-13.0,7.0,"end"),
+        ("Laguna M.1",34.80,0.39130,true,0.0,-15.0,"middle"),
+        ("Gemma 4 26B-A4B",1.11,0.40919,true,13.0,6.0,"start"),
+        ("Qwen3 30B-A3B",6.00,0.42186,false,13.0,6.0,"start"),
+        ("Qwen3.5 35B-A3B",0.69,0.40957,true,-14.0,-11.0,"end"),
+        ("Nemotron 3 Nano",4.42,0.42793,false,0.0,-14.0,"middle"),
+        ("Motif 3",8.33,0.40118,false,13.0,-8.0,"start"),
+        ("MiMo-V2.5",36.40,0.34652,false,-16.0,16.0,"end")]
+    let s="<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1344 600' width='1344' height='600' role='img' aria-label='UncheatableEval code loss versus estimated pretraining compute. Chrysalis uses the public set and Prime Intellect uses a filtered subset.'>"
+    s.push("<style>text{font-family:Arial,Helvetica,sans-serif;font-variant-numeric:tabular-nums;paint-order:stroke;stroke:#090c11;stroke-width:4px;stroke-linejoin:round}.grid{stroke:#394454;stroke-width:1;stroke-dasharray:2 5}.guide{stroke-dasharray:4 4}</style><rect width='1344' height='600' rx='14' fill='#090c11'/>")
+    stext(mut s,26.0,40.0,"Code loss",26.0,UE_WHITE,"start",700,"")
+    stext(mut s,164.0,40.0,"Bits per byte ↓",19.0,UE_MUTED,"start",400,"")
+    ue_marker(mut s,872.0,33.0,UE_WHITE,false,false)
+    stext(mut s,886.0,39.0,"Published token count",17.0,UE_MUTED,"start",400,"")
+    ue_marker(mut s,1104.0,33.0,UE_WHITE,true,false)
+    stext(mut s,1119.0,39.0,"Estimated token count",17.0,UE_MUTED,"start",400,"")
+    ruled(mut s,26.0,61.0,1318.0,61.0,"#2b3340",1.0)
+    ruled(mut s,464.0,82.0,464.0,546.0,"#2b3340",1.0)
+    stext(mut s,26.0,97.0,"Chrysalis",20.0,UE_ROSE,"start",650,"")
+    stext(mut s,138.0,97.0,"2,000 public code files",17.0,UE_MUTED,"start",400,"")
+    stext(mut s,490.0,97.0,"Prime Intellect",20.0,UE_BLUE,"start",650,"")
+    stext(mut s,649.0,97.0,"894 filtered code files",17.0,UE_MUTED,"start",400,"")
+    stext(mut s,1312.0,97.0,"Reference detail",17.0,UE_MUTED,"end",400,"")
+    for zoom in [false,true] {
+        let x0=if zoom {548.0}else{64.0}
+        let x1=if zoom {1312.0}else{438.0}
+        let ticks:Vec<(f64,str)> = if zoom {[(0.1,"0.1×"),(0.2,"0.2×"),(0.5,"0.5×"),(1.0,"1×"),(2.0,"2×"),(5.0,"5×"),(10.0,"10×"),(20.0,"20×"),(50.0,"50×"),(100.0,"100×")]}else{[(1e-5,"10⁻⁵×"),(1e-3,"10⁻³×"),(0.1,"0.1×"),(1.0,"1×"),(100.0,"100×")]}
+        for (z,label) in ticks {
+            let x=coord(ue_x(z,zoom))
+            s.push("<path d='M$x 120V514' class='grid'/>")
+            stext(mut s,ue_x(z,zoom),540.0,label,16.0,if z==1.0 {UE_BLUE}else{UE_MUTED},"middle",500,"")
+        }
+        let levels:Vec<f64> = if zoom {[0.32,0.36,0.38,0.40,0.42,0.44]}else{[0.4,0.6,0.8,1.0]}
+        for loss in levels {
+            let y=ue_y(loss,zoom)
+            s.push("<path d='M${coord(x0)} ${coord(y)}H${coord(x1)}' class='grid'/>")
+            stext(mut s,x0-10.0,y+5.0,fix(loss,if zoom {2u64}else{1u64}),16.0,UE_MUTED,"end",400,"")
+        }
+        ruled(mut s,x0,514.0,x1,514.0,"#617084",1.0)
+        let line="";let area=""
+        for (tokens,loss) in curve {
+            let z=tokens/5.5
+            if zoom && z<0.09 {continue}
+            let pt="${coord(ue_x(z,zoom))},${coord(ue_y(loss,zoom))}"
+            line.push(" $pt");area.push("M${pt}V514")
+        }
+        let px=ue_x(1.0,zoom);let py=ue_y(curve[81].1,zoom)
+        if zoom {
+            s.push("<path d='$area' stroke='#203951' fill='none'/><path d='M548 ${coord(py)}H1312M${coord(px)} ${coord(py)}V514' stroke='$UE_BLUE' opacity='.62' class='guide'/>")
+            stext(mut s,538.0,py+5.0,fix(curve[81].1,4),16.0,UE_BLUE,"end",600,"")
+        }
+        s.push("<polyline points='$line' fill='none' stroke='$UE_BLUE' stroke-width='3' stroke-linejoin='round'/>")
+        for (name,z,loss,estimated,dx,dy,anchor) in peers {
+            let x=ue_x(z,zoom);let y=ue_y(loss,zoom)
+            ue_marker(mut s,x,y,UE_WHITE,estimated,false)
+            if zoom {stext(mut s,x+dx,y+dy,name,16.0,UE_WHITE,anchor,400,"")}
+        }
+        ue_marker(mut s,px,py,UE_BLUE,false,true)
+        if zoom {stext(mut s,px,py+38.0,"INTELLECT-5-mini",18.0,UE_BLUE,"middle",650,"")}
+        else {
+            stext(mut s,px-10.0,py+6.0,"INTELLECT-5-mini",16.0,UE_BLUE,"end",600,"")
+            if base_code(b) is .Some(score) {
+                let ratio=v1_compute(b.post[tune_index(b,I_BASE)].state.step)
+                let x=ue_x(ratio,false);let y=ue_y(score.code,false)
+                s.push("<path d='M64 ${coord(y)}H${coord(x)}V514' class='guide' stroke='$UE_ROSE' opacity='.65'/><circle cx='${coord(x)}' cy='${coord(y)}' r='13' stroke='$UE_ROSE' fill='#371f30'/>")
+                ue_marker(mut s,x,y,UE_ROSE,false,true)
+                stext(mut s,x+26.0,y+5.0,V1_LABEL,19.0,UE_ROSE,"start",650,"")
+                stext(mut s,x+26.0,y+32.0,"Base model · 20B training tokens",17.0,UE_MUTED,"start",400,"")
+                stext(mut s,x+26.0,y+74.0,"${fix(score.code,4)} BPB",26.0,UE_WHITE,"start",650,"")
+                stext(mut s,x+26.0,y+103.0,"≈ ${fix(ratio,6)}× compute",17.0,UE_MUTED,"start",400,"")
+            }
+        }
+    }
+    stext(mut s,672.0,580.0,"Estimated pretraining FLOPs relative to INTELLECT-5-mini  ·  Log scale",18.0,UE_MUTED,"middle",500,"")
+    s.push("</svg>\n");s
+}

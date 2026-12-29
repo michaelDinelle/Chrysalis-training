@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"/..
 source post/model-source.sh
-usage() { echo 'usage: bash post/run.sh base scratch v1 20000000000 | resume ID | replay ID | cap5 ID dev|confirm | dialogue5 ID dev|confirm|audit | blind5|contrast5 ID | validate|measure ID 100m|...|final | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
+usage() { echo 'usage: bash post/run.sh ue RUN_ID | base scratch v1 20000000000 | resume ID | replay ID | cap5 ID dev|confirm | dialogue5 ID dev|confirm|audit | blind5|contrast5 ID | validate|measure ID 100m|...|final | sft|rl|dev|bench|check PARENT_ID RECIPE' >&2; exit 2; }
 [[ -t 0 && -t 1 && $# -ge 2 ]] || usage
 stage=$1 parent=$2 recipe=${3:-}
 token_recipe() { sed 's/^CH_SECONDS=3600$/CH_TARGETS=20000000000/' post/base.env; }
@@ -43,16 +43,31 @@ if [[ $stage != base ]];then [[ $parent =~ ^[0-9]{8}T[0-9]{6}Z-[a-f0-9]{6}$ ]] |
 restore_parent() {
     if [[ -s runs/$1/final/model.safetensors.delta && ! -f runs/$1/final/model.safetensors ]];then ./lab restore-post "$1";fi
 }
-if [[ $stage == replay || $stage == cap5 || $stage == dialogue5 || $stage == blind5 || $stage == contrast5 ]];then
+# Public October 2026 test/content, unfiltered. Keep documents out of Git.
+if [[ $stage == ue ]];then
+    [[ $# == 2 && -s runs/$parent/final/model.safetensors ]] || usage
+    file=.cache/ue-2026-10.parquet
+    exec 7<>.cache/ue-2026-10.lock; flock -nx 7
+    if [[ ! -s $file ]];then
+        curl -qfsSL --proto '=https' --proto-redir '=https' --retry 3 \
+            https://huggingface.co/datasets/Jellyfish042/UncheatableEval-2026-10/resolve/87a300906c15c2433c5285035042dabdcbec0725/data/test-00000-of-00001.parquet -o "$file.part"
+        mv "$file.part" "$file"
+    fi
+    echo "bf8a59a3b4a248bfcb1af454594e83a39eee129340e049a11784a2536840748f  $file" | sha256sum -c -
+    .cache/post/duckdb -init /dev/null -batch -bail :memory: \
+        "COPY (SELECT category,content FROM '$file' ORDER BY category,url) TO '.cache/ue-2026-10.jsonl' (FORMAT JSON)"
+fi
+if [[ $stage == ue || $stage == replay || $stage == cap5 || $stage == dialogue5 || $stage == blind5 || $stage == contrast5 ]];then
     if [[ $stage != cap5 && $stage != dialogue5 ]];then [[ $# == 2 ]] || usage;else [[ $# == 3 && ($recipe == dev || $recipe == confirm || ($stage == dialogue5 && $recipe == audit)) ]] || usage;fi
     [[ -s runs/$parent/final/model.safetensors && ! -L runs/$parent &&
        ! -L runs/$parent/final && ! -L runs/$parent/final/model.safetensors ]]
     verify_worker
     read_engine
     cmp "runs/$parent/source/lib/libchcuda.so" "$engine/libchcuda.so"
-    bash post/production.sh check-post
+    out="$PWD/.cache"
+    if [[ $stage == ue ]];then out="$PWD/runs/$parent";else bash post/production.sh check-post;fi
     exec env -i PATH=/usr/local/cuda/bin:/usr/local/bin:/usr/bin:/bin LC_ALL=C.UTF-8 HOME="$HOME" \
-      LD_LIBRARY_PATH="$engine:/usr/local/cuda/lib64" CH_RESUME="$PWD/runs/$parent" CH_OUT="$PWD/.cache" \
+      LD_LIBRARY_PATH="$engine:/usr/local/cuda/lib64" CH_RESUME="$PWD/runs/$parent" CH_OUT="$out" \
       CH_EVAL="$PWD/data/eval.bin" .cache/app/tune "$@"
 fi
 rate=$(./lab rate)

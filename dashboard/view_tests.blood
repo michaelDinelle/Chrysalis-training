@@ -1,5 +1,13 @@
 namespace board
 
+test "UncheatableEval shows only measured checkpoints in order" {
+    let empty=std.json.Doc.parse(r#"{"post":[{"ue":null}]}"#)?
+    assert ue_table(empty.root())==""
+    let doc=std.json.Doc.parse(r#"{"post":[{"ueName":"RL","ue":{"overall":1.1,"code":0.8}},{"ueName":"missing"},{"ueName":"Base","ue":{"overall":1.2,"code":0.7}}]}"#)?
+    let html=ue_table(doc.root())
+    assert std.text.contains(html,"Base</td><td>1.200000</td><td>0.700000</td></tr><tr><td>RL</td><td>1.100000</td><td>0.800000")
+}
+
 test "live clock freezes while stale or offline, and cannot cross an unconfirmed save" {
     let timer=Clock {live:true,elapsed:298.0,limit:300.0,now:4.0,observed:4.0}
     assert reading(timer,6.0,true).time=="5:00"
@@ -321,7 +329,7 @@ test "production shows text counts and distinct stage identity without interpret
     let .Some(s)=p.get("state") else {assert false;return}
     let (current,total,_,unit)=stage_progress(s)
     assert current==2100000000.0 && total==TEXT_BUDGET.to_f64() && unit=="text targets"
-    assert base_name(s)=="Chrysalis V1 · 20B" && checks_for(field(s,"recipe"))==10
+    assert base_name(s)=="Chrysalis V1 · 391M parameters" && checks_for(field(s,"recipe"))==10
     assert crossed_mark(99999999,100000100)==1 && crossed_mark(100000100,100040000)==0
 }
 test "production forecasts use actual phase lengths and exclude warm-up from both sides" {

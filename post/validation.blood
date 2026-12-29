@@ -186,7 +186,7 @@ fn attach_observation(path:str,mut q:Probe,points:Vec<Validation>) needs {std.sy
     q.diagnostic_s=decimal(plain_text("$path/eval.seconds")?)
     check(finite(q.diagnostic_s) && q.diagnostic_s>0.0,"Missing evaluation time")?
 }
-fn inspect_snapshot(root:str,id:str,h:u64,measure:bool)
+fn inspect_snapshot(root:str,id:str,h:u64,action:str)
     needs {Post,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.sys.Process} fails {Problem,std.sys.IoError} {
     check(run_id(id),"Invalid release ID")?
     let dir="$root/runs/$id"
@@ -217,7 +217,20 @@ fn inspect_snapshot(root:str,id:str,h:u64,measure:bool)
     let gap=std.f64.abs(v.bpb-expected.bpb)
     log_line("$id update ${v.step} · saved ${v.bpb} BPB · recorded ${expected.bpb} BPB · delta $gap")?
     check(v.tokens==expected.tokens && gap<=1e-6,"Stored weights did not reproduce validation BPB")?
-    if !measure {return}
+    if action=="validate" {return}
+    if action=="ue" {
+        check(h==0 && !book.post[k].retired,"Expected retained final weights")?
+        if book.post[k].ue is .Some(saved) {log_line("UncheatableEval already recorded · ${json(saved)}")?;return}
+        let path="$dir/ue-2026-10.nats"
+        let sums=if has(path) {Vec.new<f64>()}else{ue_score(root)?}
+        let lock=write_lock(root)?
+        defer {std.sys.Fs.close(move lock) ?? ()}
+        check(ledger(root)?.key==book.key,"Results changed during UncheatableEval")?
+        if !sums.is_empty() {std.sys.Fs.write_atomic(path,json(sums))?}
+        book.post[k].ue=.Some(ue_evidence(path)?)
+        install(root,book,"")?
+        return
+    }
     let point=NONE
     let path=if h==0 {"$dir/final"}else{"$dir/at-$at"}
     for i in 0..book.post[k].checks.len() {

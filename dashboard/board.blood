@@ -109,6 +109,7 @@ fn render_frame(mut s: Model,new_frame:bool) -> bool {
             overview(mut page,state,runs,sel,s.opt,true)
         }
     }
+    if s.opt.tab=="Overview" {page.body.push(ue_table(state))}
     let rate=hourly(num(state,"price"))
     let info=if rate!="" { "Rental $rate" } else { "Rental rate unavailable" }
     page.body.push("<footer>Updated ${local(num(state,"now"))} · $info · Drag to zoom, double-click to reset<span>Scores from results.tsv · traces from training logs</span></footer></main>")

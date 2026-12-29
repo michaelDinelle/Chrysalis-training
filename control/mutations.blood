@@ -77,6 +77,9 @@ fn projections(root:str,b:Book) -> Vec<Projection> needs {std.sys.Fs} fails {Pro
     let readme=exact_text("$root/README.md")?
     if !std.text.contains(readme,REPORT_START) {return pages}
     pages.push(Projection {path:"README.md",body:updated_readme(b,readme)?})
+    if std.text.contains(readme,"<!-- chrysalis:ue -->") && (base_code(b).is_some() || has("$root/post/compute.svg")) {
+        pages.push(Projection {path:"post/compute.svg",body:ue_chart(b)})
+    }
     if release_index(b)!=NONE || has("$root/post/math.svg") {
         let logo=exact_text("$root/dashboard/logo.svg")?
         for kind in ["math","science","general"] {

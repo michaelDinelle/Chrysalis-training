@@ -63,6 +63,7 @@ struct Rolling {
 // Shared by the release controller, evidence reader and browser. Time is
 // still measured on every run. A production cursor counts fresh text only.
 const V1_TEXT:str="v1-text"
+const V1_LABEL:str="Chrysalis V1 · 391M parameters"
 const TEXT_BUDGET:u64=20000000000
 const TEXT_MARKS:[u64;10]=[100u64,250,500,1000,2000,4000,8000,12000,16000,20000]
 fn is_v1(recipe:str) -> bool {recipe=="v1" || recipe==V1_TEXT}
