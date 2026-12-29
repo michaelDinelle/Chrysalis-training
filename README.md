@@ -8,7 +8,6 @@
   <a href="#training-curves">Training curves</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#playground">Playground</a> ·
-  <a href="#reproduce">Reproduce</a> ·
   <a href="#for-agents">For agents</a>
 </p>
 
@@ -139,14 +138,12 @@ Chrysalis starts by grouping eight tokens into each model position, then switche
 
 With the weights on the GPU host, run `bash dashboard.sh` and open the [dashboard](http://127.0.0.1:8686/) through a private SSH tunnel. The REPL defaults to V4.1. Select the V1 base to compare replies side by side. [Playground controls](#dashboard-and-playground)
 
-## For agents
-
-Read [AGENTS.md](AGENTS.md) for the research plan and operating rules. Use the [reproduction guide](#reproduce) for commands. [results.tsv](results.tsv) drives the charts and dashboard. Regenerate the figures and score tables with `./lab render` and verify them with `./lab audit`.
-
-## Reproduce
+<a name="for-agents"></a>
 
 <details>
-<summary><strong>Reproducing Chrysalis 1 · setup, training, evaluation and release commands</strong></summary>
+<summary><strong>For agents</strong></summary>
+
+Read [AGENTS.md](AGENTS.md) for the research plan and operating rules. [results.tsv](results.tsv) drives the charts and dashboard. Regenerate the figures and score tables with `./lab render` and verify them with `./lab audit`.
 
 [Back to the charts](#benchmarks) · [Setup](#setup) · [Release commands](#release-commands) · [Dashboard](#dashboard-and-playground)
 
