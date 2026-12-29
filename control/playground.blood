@@ -42,8 +42,16 @@ fn api_error(status:u16,msg:str) -> http.Response {
     let kind=if status<500 {"invalid_request_error"}else{"server_error"}
     http.Response.text(status,"{\"error\":{\"message\":${json(msg)},\"type\":\"$kind\"}}").with_content_type("application/json")
 }
+fn serving_choice(book:Book) -> Option<Row> {
+    let best=selected(book)
+    if best is .Some(r) && r.checkpoint!="" {return best}
+    let models=inference_rows(book)
+    for model in models {if model.run==V5_CONTROL {return .Some(model.clone())}}
+    if models.len()==1 {return .Some(models[0].clone())}
+    .None
+}
 fn available_model(root:str) -> Option<Row> needs {std.sys.Fs} fails {Problem} {
-    let r=selected(ledger(root)?)
+    let r=serving_choice(ledger(root)?)
     if r is .Some(model) {
         let _=checkpoint_path(root,model)?
         if model.protocol!="" {directory("$root/${model.source}")?}
@@ -58,18 +66,18 @@ struct Listing {
 fn inference_rows(b:Book) -> Vec<Row> {
     let rows:Vec<Row> = []
     let winner=selected(b)
-    if winner is .Some(r) {rows.push(r.clone())}
+    if winner is .Some(r) && r.checkpoint!="" {rows.push(r.clone())}
     if b.matched {
         let d=decide(b,cohort(b))
         for i in d.ordered {
             let r:view Row=b.series[i].rows[3]
-            if is_reference(r) || r.status!="revision" || i==d.best[3] {continue}
+            if r.checkpoint=="" || is_reference(r) || r.status!="revision" || i==d.best[3] {continue}
             rows.push(r.to_owned())
         }
     }
     for post in b.post {
         let s:view TuneState=post.state
-        if !fitted(s.stage) {continue}
+        if !fitted(s.stage) || post.retired {continue}
         rows.push(Row {run:s.id.clone(),status:s.stage.clone(),engine:"native",recipe:s.recipe.clone(),
             protocol:RELEASE,source:"runs/${s.id}/source",checkpoint:"runs/${s.id}/final",steps:"${s.step}",tokens:"${s.slots}"})
     }
@@ -82,7 +90,7 @@ fn inference_row(b:Book,id:str) -> Row fails {Problem} {
 fn models(root:str) -> http.Response needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     let data:Vec<Listing> = []
     let b=ledger(root)?
-    let champ=selected(b).unwrap_or(Row {}).run
+    let champ=serving_choice(b).unwrap_or(Row {}).run
     let frozen=frozen_model(b)
     for r in inference_rows(b) {
         let intact=try {

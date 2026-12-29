@@ -7,6 +7,8 @@ const POST_COLS:str="targets\texamples\trollouts\trewarded\tmixed_groups\tgsm8k_
 const POST_FIELDS:u64=22
 @derive(std.Json)
 struct PostRecord {
+    // A cleared checkpoint cell preserves the measurement but releases its weights.
+    retired:bool=false
     caps:Vec<CapScore> = [],dialogue:Vec<DialoguePoint> = []
     follow:Vec<InstructionScore> = []
     state:TuneState,rate:f64,scores:Vec<Result> = [],peer:Vec<Result> = []
@@ -121,7 +123,7 @@ fn post_line(p:PostRecord) -> str {
     let r=Row {
         run:s.id.clone(),parent:s.parent.clone(),status:status.clone(),steps:"${s.step}",tokens:"${s.slots}"
         seconds:compact_number(s.elapsed),usd_h:compact_number(p.rate),gpu:GPU.clone()
-        source:"runs/${s.id}/source",checkpoint:if fitted(status) {"runs/${s.id}/final"}else{""}
+        source:"runs/${s.id}/source",checkpoint:if fitted(status) && !p.retired {"runs/${s.id}/final"}else{""}
         description:if status=="bench" {"Chrysalis 1"}else if status=="dev" {"Development only"}else{"Post-training"}
         recipe:s.recipe.clone(),protocol:RELEASE.clone(),engine:"native",diag_state:"complete"
     }
@@ -165,7 +167,8 @@ fn load_post(row:Row,v:Vec<str>) -> PostRecord fails {Problem} {
         recipe:row.recipe.clone(),started:timestamp(row.run),step:natural(row.steps)?,slots:natural(row.tokens)?,
         elapsed:decimal(row.seconds),targets:natural(v[33])?,seen:amount,total:amount,
         samples:natural(v[35])?,correct:natural(v[36])?,groups:natural(v[37])?,finished:true }
-    let record=PostRecord {state:move state,rate:decimal(row.usd_h)}
+    let record=PostRecord {state:move state,rate:decimal(row.usd_h),
+        retired:fitted(stage) && row.checkpoint==""}
     if exam || stage=="dev" {
         record.scores=read_counts(v,exam)?
         if exam && row.val_bpb!="" {
@@ -193,6 +196,8 @@ fn validate_scores(scores:Vec<Result>,exam:bool) fails {Problem} {
 }
 fn valid_post(book:Book,r:PostRecord) fails {Problem} {
     let s:view TuneState=r.state
+    // Parent IDs describe history. Launching from a parent still requires live weights.
+    check(!r.retired || fitted(s.stage),"Only a fitted stage can retire weights")?
     check(run_id(s.id) && (s.parent=="" || run_id(s.parent)) && s.id!=s.parent && s.finished && recipe_name(s.recipe) &&
           finite(s.elapsed) && s.elapsed>0.0 && finite(r.rate) && r.rate>0.0 && s.targets>0 && s.step>0 && s.seen>0 && s.seen==s.total &&
           s.correct<=s.samples && s.groups<=s.seen && tune_index(book,s.id)==NONE && index_of(book,s.id)==NONE &&
@@ -463,7 +468,7 @@ fn post_parent(root:str,st:TuneState) needs {std.sys.Fs,std.sys.Env} fails {Prob
     let at=std.sys.Env.var("CH_AT") ?? ""
     let path=std.sys.Env.var("CH_RESUME") ?? ""
     if k!=NONE {
-        check(fitted(b.post[k].state.stage),"Expected trained weights")?
+        check(fitted(b.post[k].state.stage) && !b.post[k].retired,"Expected available trained weights")?
         if train && std.text.starts_with(st.recipe,"v41-") {
             for prior in b.post {
                 check(prior.follow.len()<2,"The confirmation split is open. This campaign is closed to new training.")?
@@ -559,15 +564,24 @@ fn post_parent(root:str,st:TuneState) needs {std.sys.Fs,std.sys.Env} fails {Prob
     }
 }
 fn check_post_files(root:str,p:PostRecord) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
+    check(!p.retired,"Weights were retired for ${p.state.id}")?
+    audit_post_files(root,p)?
+}
+fn audit_post_files(root:str,p:PostRecord) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     let st:view TuneState=p.state
     let id=st.id.clone()
     let dir="$root/runs/$id"
     let _=plain_file("$dir/source/tune")?
     let _=plain_file("$dir/source/lib/libchcuda.so")?
-    if workspace_kind(st.recipe)>0 {workspace_files(root,st.id,st.recipe)?}
+    if p.retired {
+        check(p.checks.len()==checks_for(st.recipe) && !has("$dir/resume") && !has("$dir/resume.prev"),"Incomplete or recoverable stage $id")?
+        for name in ["model.safetensors","model.safetensors.delta","model.safetensors.basis"] {
+            check(!has("$dir/final/$name"),"Retired weights still present for $id")?
+        }
+    }else if workspace_kind(st.recipe)>0 {workspace_files(root,st.id,st.recipe)?}
     if correction(st.recipe) {audit_correction(root,st)?}
     if fitted(st.stage) {
-        let _=checkpoint_path(root,Row {run:id.clone(),engine:"native",protocol:RELEASE,checkpoint:"runs/$id/final"})?
+        if !p.retired {let _=checkpoint_path(root,Row {run:id.clone(),engine:"native",protocol:RELEASE,checkpoint:"runs/$id/final"})?}
         if st.stage=="rl" {let _=training_outcomes(root,st)?}
         if has("$dir/source/stage") {
             for observation in p.checks {verify_development(root,dir,observation)?}
@@ -581,7 +595,7 @@ fn check_post_files(root:str,p:PostRecord) needs {std.sys.Fs} fails {Problem,std
 fn audit_post(root:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
     let b=ledger(root)?
     for p in b.post {
-        check_post_files(root,p)?
+        audit_post_files(root,p)?
         let .Some(last)=stage_tail("$root/runs/${p.state.id}") else { fail .Invalid {msg:"Missing stage trace"} }
         if last.stage=="sft" && correction(last.recipe) && sft_recipe(last.recipe)?.projection {
             let x:view Signals=last.signal
@@ -591,7 +605,7 @@ fn audit_post(root:str) needs {std.sys.Fs} fails {Problem,std.sys.IoError} {
         }
         if !p.checks.is_empty() || p.wiki.tokens>0 || !p.validation.is_empty() {
             // Replay the terminal schedule from the actual trainer evidence.
-            let check_copy=PostRecord {state:last.clone(),rate:p.rate,scores:p.scores.clone()}
+            let check_copy=PostRecord {state:last.clone(),rate:p.rate,scores:p.scores.clone(),retired:p.retired}
             attach_results(root,"$root/runs/${p.state.id}",mut check_copy)?
             for q in p.follow {
                 let graded=read_responses(lexicon(root)?,"$root/runs/${p.state.id}/follow-${q.split}.jsonl",p.state.id,q.split)?

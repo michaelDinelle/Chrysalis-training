@@ -176,6 +176,20 @@ test "a local SFT receipt round trips and deletion clears the model and files" {
         assert try {let _=parse_table(std.text.replace(raw,"11/224","11/0"))?;false} catch {_=>true}
         assert selected(table).unwrap_or(Row {}).run==rid(1)
         assert graph(table)==graph(b)
+        std.sys.Fs.remove("$p/final/model.safetensors")?
+        assert try {audit_post(root)?;false} catch {_=>true}
+        table.post[0].retired=true
+        install(root,table,"")?
+        let saved=ledger(root)?
+        assert dump(saved)==std.text.replace(raw,"runs/$id/final\t","\t")
+        assert saved.post[0].checks.len()==4 && inference_rows(saved).len()==1
+        assert try {let _=inference_row(saved,"$id/final")?;false} catch {_=>true}
+        assert try {check_post_files(root,saved.post[0])?;false} catch {_=>true}
+        audit_post(root)?
+        let child=saved.post[0].clone()
+        child.state.id=rid(3);child.state.parent=id.clone();child.retired=false
+        valid_post(saved,child)?
+        assert child.state.parent==id
         delete_run(root,id,identity(p))?
         assert !folder(p) && dump(ledger(root)?)==dump(b)
     }

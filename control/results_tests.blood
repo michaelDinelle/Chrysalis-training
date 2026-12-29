@@ -310,6 +310,22 @@ test "a study can release only unearned intermediate weights" {
     }
 }
 
+test "only retained weights are served without changing the historical champion" {
+    let b=Book {series:[equal_loss(1,0.7,0)]}
+    let figure=graph(b)
+    for i in 0..4u64 {b.series[0].rows[i].checkpoint=""}
+    let retired=parse_table(dump(b))?
+    assert selected(retired).unwrap_or(Row {}).run==rid(1)
+    assert graph(retired)==figure && inference_rows(retired).is_empty()
+    assert !serving_choice(retired).is_some()
+    let s=TuneState {id:rid(2),parent:rid(1),stage:"sft",recipe:"broad",started:0.0,finished:true,
+        step:10,slots:120,targets:80,elapsed:5.0,seen:10,total:10}
+    retired.post.push(PostRecord {state:s,rate:0.5})
+    let live=parse_table(dump(retired))?
+    assert inference_rows(live).len()==1 && serving_choice(live).unwrap_or(Row {}).run==rid(2)
+    assert selected(live).unwrap_or(Row {}).run==rid(1)
+}
+
 test "only exact run IDs reach filesystem operations" {
     assert run_id("20261227T002433Z-3783e2")
     for s in ["", "20261227T002433Z-3783E2", "20261227T002433Z-../abc", "../", "/etc/passwd", "20261227T002433Z-3783e2/"] {

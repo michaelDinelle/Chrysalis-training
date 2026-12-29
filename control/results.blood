@@ -222,7 +222,7 @@ fn history_row(book:Book,r:Row) fails { Problem } {
     }
     check(positive(r.val_bpb) && (r.diag_state=="pending" || r.diag_state=="incomplete" || complete(r)),"Invalid evaluation")?
     if r.status=="keep" {
-        check(r.checkpoint!="" && (leader==NONE || decimal(r.val_bpb)<decimal(book.legacy[leader].val_bpb)),"Invalid legacy champion")?
+        check(leader==NONE || decimal(r.val_bpb)<decimal(book.legacy[leader].val_bpb),"Invalid legacy champion")?
     } else {
         check(r.status=="discard" && (r.parent=="" || decimal(r.val_bpb)>=decimal(book.legacy[leader].val_bpb)),"Invalid legacy discard")?
     }
@@ -265,9 +265,6 @@ fn validate(book:Book) fails { Problem } {
             check(prior.recipe!=first.recipe && prior.revision!=first.revision,"Duplicate revision or recipe")?
         }
         check(parent,"Missing or incompatible parent")?
-        for r in g.rows {
-            if r.target_s=="3600" || r.record_at_entry=="1" { check(r.checkpoint!="","Missing checkpoint locator")? }
-        }
     }
     for g in book.observations {validate_observation(book,g)?}
     check(!(waiting && admitted),"Cannot mix verified and admitted results")?
