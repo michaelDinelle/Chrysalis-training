@@ -149,6 +149,10 @@ fn watch_chart(past:std.json.DocNode,mut page:Page,p:std.json.DocNode,rows:Vec<S
     card(mut page,move series,unit,desc,if train {smoothing(o)}else{""},"Waiting for a logged update.",false)
 }
 fn check_value(q:std.json.DocNode,i:u64) -> f64 {
+    if i>=ROLLING_METRICS {
+        let .Some(ue)=q.get("ue") else {return NULL}
+        return num(ue,if i==ROLLING_METRICS {"overall"}else{"code"})
+    }
     if i>=10 {
         let .Some(values)=q.get("diagnostics") else {return NULL}
         let .Some(x)=values.at(i-10u64) else {return NULL}
@@ -167,7 +171,7 @@ fn check_value(q:std.json.DocNode,i:u64) -> f64 {
 }
 // The x-axis counts completed checks along one parent chain. An unrelated
 // branch, a partial tally, or a frozen public result cannot enter this plot.
-struct DevMark {x:u64,name:str,values:[f64;15]=[NULL;15]}
+struct DevMark {x:u64,name:str,values:[f64;17]=[NULL;17]}
 struct DevHistory {marks:Vec<DevMark> = [],end:u64=4}
 fn add_dev(mut h:DevHistory,q:std.json.DocNode,x:u64,label:str) {
     if count(q,"scores")!=8 {return}
@@ -271,8 +275,7 @@ fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<S
         let stream=online && rows[rows.len()-1u64].rolling is .Some(current) && i<current.dev.len()
         let plot=Plot {id:WATCH_NAMES[i].clone(),axis:"check",link:"checks:$id",height:125.0,points:true,
             checks:h.end,stages:Vec.filled(h.end+1u64,"")}
-        let title=if stream {"${field(s,"recipe")} · ${short_id(id)}"}else{stage_identity(state)}
-        let line=Line {id:id.clone(),label:title.clone(),rgb:PINK}
+        let line=Line {id:id.clone(),label:"${field(s,"recipe")} · ${short_id(id)}",rgb:PINK}
         if stream {
             plot.axis=opt.stage_axis.clone()
             plot.until=observed_x(s,opt.stage_axis)
@@ -298,6 +301,11 @@ fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<S
         }
         if online && !stream {note.push(" · checkpoints")}
         let count=line.data.len()
+        if !stream && count>0 {
+            let last=line.data[count-1u64].x.to_u64()
+            line.label=plot.stages[last].clone()
+            if last<h.marks[n-1u64].x {note.push(" · Last measured at check $last")}
+        }
         if count>=2 {
             let d=line.data[count-1u64].y-line.data[count-2u64].y
             note.push(" · ${if d>=0.0 {"+"}else{""}}${fixed(d,metric_digits(i))}${if unit=="%" {" pp"}else{""}}")
@@ -311,7 +319,7 @@ fn dev_charts(mut page:Page,state:std.json.DocNode,s:std.json.DocNode,rows:Vec<S
     page.body.push("</section>")
     if online && rows[rows.len()-1u64].rolling is .Some(last) {
         let current=rows[rows.len()-1u64].step
-        let detail=if last.complete {"All development measurements were refreshed together at update $current."}
+        let detail=if last.complete {"All live measurements were refreshed together at update $current."}
             else if last.anchor is .Some(anchor) {"Last complete refresh at update $anchor. ${last.math_current} of ${DEV_MATH[0]+DEV_MATH[1]} math answers are from update $current."}
             else {"Historical live window with no recorded full refresh marker."}
         page.body.push("<p class='foot'>$detail Oldest math answer · update ${group(last.oldest.to_f64())}. Each point uses measured examples. The table shows full checkpoint evaluations.</p>")
@@ -520,10 +528,10 @@ fn validation_chart(past:std.json.DocNode,mut page:Page,p:std.json.DocNode,s:std
     card(mut page,move plot,"BPB","Full holdout · $HOLDOUT_ROWS rows · $HOLDOUT_SOURCES sources","<b class='devmetric push'>$value</b>",empty,false)
 }
 fn check_table(mut page:Page,h:DevHistory) {
-    let t="<section class='panel results checktable'><div class='heading'><h3>Development results by checkpoint</h3><span class='caption push'>CORE centered · task accuracy in % · Wiki loss in nats</span></div><div class='scroll'><table><thead><tr><th>Checkpoint</th>"
+    let t="<section class='panel results checktable'><div class='heading'><h3>Development results by checkpoint</h3><span class='caption push'>CORE centered · accuracy in % · Wiki loss in nats · UncheatableEval in BPB</span></div><div class='scroll'><table><thead><tr><th>Checkpoint</th>"
     for i in DISPLAY_ORDER {t.push("<th>${WATCH_NAMES[i]}</th>")}
     t.push("</tr></thead><tbody>")
-    if h.marks.is_empty() {t.push("<tr><td colspan='16'>No completed development evaluations yet.</td></tr>")}
+    if h.marks.is_empty() {t.push("<tr><td colspan='${DISPLAY_ORDER.len()+1u64}'>No completed development evaluations yet.</td></tr>")}
     for q in h.marks {
         t.push("<tr><td>${q.x} · ${esc(q.name)}</td>")
         for j in DISPLAY_ORDER {t.push("<td>${if ok(q.values[j]) {fixed(q.values[j],if j==8 {4u64}else{metric_digits(j)})}else{"—"}}</td>")}
@@ -637,7 +645,7 @@ fn eval_schedule(state:std.json.DocNode,s:std.json.DocNode) -> str {
         else {for b in BUDGETS {marks.push("${release_at(total,b)/60u64}")}}
         out.push("<p>V1 validation and development checks · ${std.text.join(marks,", ")} ${if prod {"text targets"}else{"timed minutes"}}.</p>")
     }
-    out.push("<p>Supervised and RL checks run at 25%, 50%, 75% and 100% of examples. CORE and the four reference BPBs are recorded alongside development scores. Only a frozen model receives the public comparison.</p><ul>")
+    out.push("<p>Supervised and RL checks run at 25%, 50%, 75% and 100% of examples. CORE and the four reference BPBs accompany development scores. UncheatableEval covers 7,500 public documents, including 2,000 code files, at each scheduled checkpoint. Only a frozen model receives the public comparison.</p><ul>")
     for i in 0..8u64 {
         let .Some(row)=list.at(i) else {continue}
         out.push("<li><b>${WATCH_NAMES[i]}</b>${group(num(row,"dev"))} dev · ${group(num(row,"official"))} public</li>")

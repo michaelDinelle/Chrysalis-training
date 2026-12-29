@@ -153,10 +153,11 @@ fn card(mut page: Page, move p: Plot, unit: str, sub: str, controls: str, empty:
             let l = p.lines[i]
             if !l.faint {
                 let y = l.data[l.data.len()-1u64].y
-                page.body.push("<span data-focus='${esc(l.id)}'>${marker(l.rgb,l.dotted)}${esc(l.label)}<b data-idx='$i'>${short(y,4)}</b></span>")
+                page.body.push("<span data-focus='${esc(l.id)}'>${marker(l.rgb,l.dotted)}${if p.checks>0 {""}else{esc(l.label)}}<b data-idx='$i'>${short(y,4)}</b></span>")
             }
         }
-        page.body.push("<small><span data-cursor></span><em>${p.axis}</em></small></div>")
+        let caption=if p.checks>0 && !p.lines.is_empty() {esc(p.lines[0].label)}else{""}
+        page.body.push("<small><span data-cursor>$caption</span><em>${p.axis}</em></small></div>")
         page.plots.push(move p)
     }
     page.body.push("</section>")
@@ -360,7 +361,7 @@ fn readout(p: Plot, target: f64) -> str {
         mark = "<i class='seam guide' style='height:${pixel(bottom(p)-12.0)}px;left:${pixel(sx(p,x))}px'></i>"
     }
     let values = if hover && p.checks>0 && x>=0.0 && x.to_u64()<p.stages.len() {p.stages[x.to_u64()].clone()}
-        else if hover { "${short(x,5)} ${p.axis}" } else { "" }
+        else if hover { "${short(x,5)} ${p.axis}" } else if p.checks>0 {p.lines[0].label.clone()} else { "" }
     for l in p.lines {
         if l.faint { continue }
         let d = if hover { nearest(l.data,x) } else { l.data[l.data.len()-1u64] }

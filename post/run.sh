@@ -44,8 +44,8 @@ restore_parent() {
     if [[ -s runs/$1/final/model.safetensors.delta && ! -f runs/$1/final/model.safetensors ]];then ./lab restore-post "$1";fi
 }
 # Public October 2026 test/content, unfiltered. Keep documents out of Git.
-if [[ $stage == ue ]];then
-    [[ $# == 2 && -s runs/$parent/final/model.safetensors ]] || usage
+if [[ $stage == ue || $stage == replay || $stage == base || $stage == sft || $stage == rl || $stage == resume ]];then
+    if [[ $stage == ue ]];then [[ $# == 2 && -s runs/$parent/final/model.safetensors ]] || usage;fi
     file=.cache/ue-2026-10.parquet
     exec 7<>.cache/ue-2026-10.lock; flock -nx 7
     if [[ ! -s $file ]];then

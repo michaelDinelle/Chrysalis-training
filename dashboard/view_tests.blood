@@ -1,13 +1,5 @@
 namespace board
 
-test "UncheatableEval shows only measured checkpoints in order" {
-    let empty=std.json.Doc.parse(r#"{"post":[{"ue":null}]}"#)?
-    assert ue_table(empty.root())==""
-    let doc=std.json.Doc.parse(r#"{"post":[{"ueName":"RL","ue":{"overall":1.1,"code":0.8}},{"ueName":"missing"},{"ueName":"Base","ue":{"overall":1.2,"code":0.7}}]}"#)?
-    let html=ue_table(doc.root())
-    assert std.text.contains(html,"Base</td><td>1.200000</td><td>0.700000</td></tr><tr><td>RL</td><td>1.100000</td><td>0.800000")
-}
-
 test "live clock freezes while stale or offline, and cannot cross an unconfirmed save" {
     let timer=Clock {live:true,elapsed:298.0,limit:300.0,now:4.0,observed:4.0}
     assert reading(timer,6.0,true).time=="5:00"
@@ -153,11 +145,36 @@ test "a live evaluation shows a denominator but cannot create a completed point"
     post_page(mut page,j.root(),Options {stage_axis:"step"},[])
     assert std.text.contains(page.body,"Development check 2 of 4")
     assert std.text.contains(page.body,"22 graded")
-    assert page.plots.len()==15 && page.plots[0].lines[0].data.len()==1
+    assert page.plots.len()==DISPLAY_ORDER.len() && page.plots[0].lines[0].data.len()==1
     assert page.plots[0].id=="CORE" && page.plots[0].lines[0].data[0].y==0.123456
     assert page.plots[1].id=="GSM8K" && page.plots[1].lines[0].data[0].x==1.0
     assert std.f64.abs(page.plots[1].lines[0].data[0].y-900.0/224.0)<1e-10
     assert page.plots[14].lines[0].data[0].y==1.55
+    assert page.plots[15].lines.is_empty() && page.plots[16].lines.is_empty()
+}
+
+test "UncheatableEval follows completed checkpoints, gaps, hover and selected lineage" {
+    let inputs=r#""finished":true,"wiki":{"tokens":100,"hits":30,"nll":2},"scores":[{"hits":3,"n":10},{"hits":4,"n":10},{"norm":3,"n":10},{"hits":7,"n":10},{"hits":6,"n":10},{"hits":2,"n":10},{"norm":4,"n":10},{"hits":2,"n":10}]"#
+    let raw="{\"protocol\":\"post-v1\",\"selection\":\"policy\",\"post\":[{\"state\":{\"id\":\"policy\",\"stage\":\"rl\",\"recipe\":\"policy\",\"parent\":\"base\"},\"checks\":[{\"ordinal\":1,$inputs},{\"ordinal\":2,$inputs,\"ue\":{\"overall\":1.125,\"code\":0.975}},{\"ordinal\":3,$inputs}]},{\"state\":{\"id\":\"base\",\"stage\":\"base\",\"recipe\":\"v1\"},\"checks\":[{\"ordinal\":1,$inputs,\"ue\":{\"overall\":1.25,\"code\":1.0}}]}]}"
+    let doc=std.json.Doc.parse(raw)?
+    let page=Page {}
+    dev_charts(mut page,doc.root(),doc.root(),[],Options {})
+    assert page.plots.len()==DISPLAY_ORDER.len() && std.text.contains(page.body,"Last measured at check 3")
+    assert std.text.contains(page.body,"0.97500") && std.text.contains(page.body,"-0.02500")
+    for i in [15u64,16u64] {
+        let plot=page.plots[i].clone()
+        assert plot.id==WATCH_NAMES[i] && plot.points && plot.link==page.plots[0].link
+        assert std.text.contains(plot.lines[0].label,"policy 50%")
+        assert plot.lines[0].data.len()==2 && plot.lines[0].data[1].x==3.0
+        plot.width=500.0
+        autoscale(mut plot)
+        assert std.text.contains(readout(plot,3.0),"policy 50%")
+        assert std.text.contains(readout(plot,1.0),"Base") && !std.text.contains(readout(plot,1.0),"policy")
+        assert std.text.contains(readout(plot,NULL),"policy 50%")
+    }
+    let base=std.json.Doc.parse(std.text.replace(raw,"\"selection\":\"policy\"","\"selection\":\"base\""))?
+    let only=dev_history(base.root())
+    assert only.marks.len()==1 && only.marks[0].values[15]==1.25 && only.marks[0].values[16]==1.0
 }
 test "long development plots never inherit the one-hour x-axis" {
     let line=Line {id:"long",label:"label",rgb:1,data:[Pt{x:10.0,y:5.0},Pt{x:180.0,y:3.0}]}
@@ -186,7 +203,7 @@ test "development charts keep honest axes before measurement and the header neve
         assert render(mut m)
         assert std.text.contains(m.page.body,"data-option='cohort'")
         if tab!="Overview" {continue}
-        assert std.text.split(m.page.body,"Awaiting evaluation").len()==16
+        assert std.text.split(m.page.body,"Awaiting evaluation").len()==DISPLAY_ORDER.len()+1u64
         for plot in m.page.plots {
             assert plot.lines.is_empty()
             let v=plot.clone()

@@ -10,7 +10,7 @@ const UE_WHITE:str="#f3f6fc"
 fn base_code(b:Book) -> Option<UEScore> {
     let i=tune_index(b,I_BASE)
     if i==NONE {return .None}
-    b.post[i].ue.clone()
+    final_ue(b.post[i])
 }
 // From V1's recorded 172649532 FLOPs/position, removing its attention
 // term gives 172649532 / 6 - 2 * 4 * 128 * 2048 active matrix parameters.

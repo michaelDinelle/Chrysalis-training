@@ -97,7 +97,7 @@ fn dump(book:Book) -> str {
     let output=headed(book.matched)
     let end=""
     let ue=false
-    for p in book.post {if p.ue.is_some() {ue=true}}
+    for p in book.post {for q in p.checks {if q.ue.is_some() {ue=true}}}
     let watching=ue || monitors(book)
     if !book.post.is_empty() || !book.observations.is_empty() {
         output.push("\t$POST_COLS")
@@ -279,6 +279,7 @@ fn parse_table(raw:str) -> Book fails { Problem } {
     let watching=ue || lines[0]=="${headed(true)}\t$POST_COLS\t$WATCH"
     let extended=watching || lines[0]=="${headed(true)}\t$POST_COLS"
     let book=Book { matched:extended || lines[0]==headed(true) }
+    let backfill:Vec<(u64,UEScore)> = []
     check(book.matched || lines[0]==BASE,"Invalid results header")?
     for i in 1..lines.len() {
         if lines[i]=="" && (i+1u64==lines.len() || !book.matched) { continue }
@@ -289,7 +290,7 @@ fn parse_table(raw:str) -> Book fails { Problem } {
             if ue {
                 check(v.len()==59,"Missing UncheatableEval fields")?
                 if v[57]!="-" || v[58]!="-" {
-                    check(v[25]==RELEASE && fitted(v[2]) && positive(v[57]) && positive(v[58]),"Invalid UncheatableEval owner or pair")?
+                    check(v[25]==RELEASE && (fitted(v[2]) || (v[2]=="dev-point" && v[9]=="complete")) && positive(v[57]) && positive(v[58]),"Invalid UncheatableEval owner or pair")?
                     score=.Some(UEScore {overall:decimal(v[57]),code:decimal(v[58])})
                 }
                 v.truncate(57)
@@ -308,10 +309,18 @@ fn parse_table(raw:str) -> Book fails { Problem } {
             if v[25]==RELEASE {
                 let data=row_from(entry,true)?
                 if data.status=="val-point" {read_holdout(mut book,data,v)?;continue}
-                if data.status=="dev-point" {read_point(mut book,data,v)?;continue}
+                if data.status=="dev-point" {
+                    read_point(mut book,data,v)?
+                    if score.is_some() {
+                        let k=book.post.len()-1u64
+                        let last=book.post[k].checks.len()-1u64
+                        book.post[k].checks[last].ue=move score
+                    }
+                    continue
+                }
                 if data.status=="peer" {read_peer(mut book,v)?;continue}
                 let post=load_post(data,v)?
-                post.ue=move score
+                if score is .Some(v) {backfill.push((book.post.len(),v.clone()))}
                 valid_post(book,post)?
                 book.post.push(move post)
                 continue
@@ -330,6 +339,13 @@ fn parse_table(raw:str) -> Book fails { Problem } {
             if pos==NONE { book.series.push(Series { rows:[move r] }) }
             else { book.series[pos].rows.push(move r) }
         }
+    }
+    // The first preview stored the two final scores on the owner row.
+    for (i,v) in backfill {
+        let last=checks_for(book.post[i].state.recipe)-1u64
+        check(book.post[i].checks.len()==last+1u64 && book.post[i].checks[last].ue.is_none() &&
+            book.post[i].checks[last].slots==book.post[i].state.slots,"Missing or duplicate final checkpoint")?
+        book.post[i].checks[last].ue=.Some(v.clone())
     }
     validate(book)?
     for p in book.post {

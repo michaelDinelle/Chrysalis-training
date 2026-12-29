@@ -220,14 +220,17 @@ fn inspect_snapshot(root:str,id:str,h:u64,action:str)
     if action=="validate" {return}
     if action=="ue" {
         check(h==0 && !book.post[k].retired,"Expected retained final weights")?
-        if book.post[k].ue is .Some(saved) {log_line("UncheatableEval already recorded · ${json(saved)}")?;return}
+        let mark=book.post[k].checks.len()
+        check(mark==checks_for(book.post[k].state.recipe) && book.post[k].checks[mark-1u64].step==v.step &&
+            book.post[k].checks[mark-1u64].slots==v.slots,"Missing final evaluation checkpoint")?
+        if final_ue(book.post[k]) is .Some(saved) {log_line("UncheatableEval already recorded · ${json(saved)}")?;return}
         let path="$dir/ue-2026-10.nats"
-        let sums=if has(path) {Vec.new<f64>()}else{ue_score(root)?}
+        let sums=if has(path) {Vec.new<f64>()}else{ue_score(ue_inputs(lexicon(root)?,root)?)?}
         let lock=write_lock(root)?
         defer {std.sys.Fs.close(move lock) ?? ()}
         check(ledger(root)?.key==book.key,"Results changed during UncheatableEval")?
         if !sums.is_empty() {std.sys.Fs.write_atomic(path,json(sums))?}
-        book.post[k].ue=.Some(ue_evidence(path)?)
+        book.post[k].checks[mark-1u64].ue=.Some(ue_evidence(path)?)
         install(root,book,"")?
         return
     }
@@ -310,6 +313,7 @@ fn replay_evaluation(root:str,id:str)
     let t=lexicon(root)?
     let data=validation_prefix(root)?
     let w=live_panels(t,"$root/.cache/post",data.view_of())?
+    w.ue=ue_inputs(t,root)?
     state.started=now();state.finished=false;state.signal.eval_s=0.0
     let plan=evaluation_plan(state.stage,state.recipe,mark)?
     measure_snapshot(t,tmp,mut state,plan,data.view_of(),mut w)?
@@ -322,6 +326,10 @@ fn replay_evaluation(root:str,id:str)
         std.f64.abs(q.wiki.nll-prev.wiki.nll)<=1e-6,"Replayed checkpoint identity or language scores changed")?
     for k in 0..5u64 {
         check(std.f64.abs(q.diagnostics[k]-prev.diagnostics[k])<=1e-6,"Replayed diagnostic changed")?
+    }
+    if prev.ue is .Some(old) {
+        let .Some(new)=q.ue else {fail .Invalid {msg:"Missing UncheatableEval replay"}}
+        check((old.overall-new.overall).abs()<=1e-6 && (old.code-new.code).abs()<=1e-6,"UncheatableEval replay changed")?
     }
     let original=json_lines("$dir/dev-$mark.jsonl")?
     let observed=json_lines("$tmp/dev-$mark.jsonl")?
@@ -345,5 +353,6 @@ fn replay_evaluation(root:str,id:str)
     check(held.tokens==expected.tokens && std.f64.abs(held.bpb-expected.bpb)<=1e-6 &&
           book.key==ledger(root)?.key,"Replayed validation changed or ledger moved")?
     log_line("Evidence · ${original.len()} decisions · $changed changed option records · max NLL gap $maximum · setup ${fix(state.started-start,3)} s · holdout ${fix(held.duration,3)} s · diagnostics ${fix(q.diagnostic_s,3)} s · total ${fix(now()-start,3)} s")?
-    log_line("Regression replay matched $id · update ${q.step} · ${held.bpb} BPB · 15 development metrics · ${fix(state.signal.eval_s,3)} seconds")?
+    let matched=if prev.ue.is_some() {WATCH_NAMES.len()}else{ROLLING_METRICS}
+    log_line("Regression replay matched $id · update ${q.step} · ${held.bpb} BPB · $matched development metrics · ${fix(state.signal.eval_s,3)} seconds")?
 }

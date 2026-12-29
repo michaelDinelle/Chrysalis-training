@@ -627,6 +627,7 @@ fn post_launch(args:Vec<str>) needs {Post,std.sys.Env,std.sys.Fs,std.sys.Clock,s
         let t=lexicon(root)?
         let held=validation_prefix(root)?
         let panels=evaluation_inputs(t,data,held.view_of(),stage=="bench")?
+        if train {panels.ue=ue_inputs(t,root)?}
         if resumed {
             let r=read_recovery(out,st,counters)?
             st=r.state.clone()

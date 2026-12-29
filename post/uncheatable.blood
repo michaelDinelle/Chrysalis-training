@@ -19,6 +19,11 @@ fn ue_reduce(nats:Vec<f64>) -> UEScore fails {Problem} {
     }
     UEScore {overall:all/15.0,code:code/4.0}
 }
+fn final_ue(p:PostRecord) -> Option<UEScore> {
+    let n=p.checks.len()
+    if n==0 || p.checks[n-1u64].step!=p.state.step || p.checks[n-1u64].slots!=p.state.slots {return .None}
+    p.checks[n-1u64].ue.clone()
+}
 fn ue_name(s:TuneState) -> str {
     if s.id==I_BASE {"$V1_LABEL · base"}
     else if s.id==V5_CONTROL {"Chrysalis V4.1 · post-trained"}
@@ -55,23 +60,37 @@ fn ue_evidence(path:str) -> UEScore needs {std.sys.Fs} fails {Problem} {
     let nats=std.json.decode<Vec<f64>>(exact_text(path)?) ?? fail .Invalid {msg:"Invalid UncheatableEval totals"}
     ue_reduce(nats)?
 }
-fn ue_score(root:str) -> Vec<f64> needs {Post,std.sys.Fs,std.sys.Stdio,std.sys.Clock} fails {Problem,std.sys.IoError} {
-    let t=lexicon(root)?
+// Tokenize once per process. Each checkpoint still gets a fresh full pass.
+fn ue_inputs(t:Lexicon,root:str) -> Vec<Vec<u16>> needs {std.sys.Fs} fails {Problem} {
     let lines=json_lines("$root/.cache/ue-2026-10.jsonl")?
     check(lines.len()==7500,"Expected 7,500 UncheatableEval documents")?
-    let start=now()
-    let totals:Vec<f64> = []
-    let count=0u64
+    let docs:Vec<Vec<u16>> = []
     for k in 0..UE_CATEGORIES.len() {
-        let p=ue_batch()
-        let bytes=0u64;let nats=0.0
+        let bytes=0u64
         for j in 0..500u64 {
             let doc=object(lines[k*500u64+j])
             check(!doc.is_empty() && field(doc.root(),"category")==UE_CATEGORIES[k],"Unexpected category order")?
             let content=field(doc.root(),"content")
             let ids=encode_text(t,content)
             check(ids.len()>1 && ids[0]==0 && decoded(t,ids.view_of()[1..ids.len()],false)==content,"Tokenizer changed benchmark bytes")?
-            bytes+=content.len();count+=ids.len()-1u64
+            bytes+=content.len()
+            docs.push(move ids)
+        }
+        check(bytes==UE_BYTES[k],"Wrong UncheatableEval byte coverage")?
+    }
+    docs
+}
+fn ue_score(docs:Vec<Vec<u16>>) -> Vec<f64> needs {Post,std.sys.Stdio,std.sys.Clock} fails {Problem,std.sys.IoError} {
+    check(docs.len()==7500,"Missing UncheatableEval inputs")?
+    let start=now()
+    let totals:Vec<f64> = []
+    let count=0u64
+    for k in 0..UE_CATEGORIES.len() {
+        let p=ue_batch()
+        let nats=0.0
+        for j in 0..500u64 {
+            let ids:view Vec<u16> = docs[k*500u64+j]
+            count+=ids.len()-1u64
             let at=1u64
             while at<ids.len() {
                 let stop=minn(at+4000u64,ids.len())
@@ -80,10 +99,9 @@ fn ue_score(root:str) -> Vec<f64> needs {Post,std.sys.Fs,std.sys.Stdio,std.sys.C
                 at=stop
             }
         }
-        check(bytes==UE_BYTES[k],"Wrong UncheatableEval byte coverage")?
         nats+=ue_flush(mut p)?
         totals.push(nats)
-        log_line("${UE_CATEGORIES[k]} $bytes bytes $nats nats")?
+        log_line("${UE_CATEGORIES[k]} ${UE_BYTES[k]} bytes $nats nats")?
     }
     let scores=ue_reduce(totals)?
     log_line("UncheatableEval · $count tokens · ${fix(now()-start,2)} s · ${json(scores)}")?

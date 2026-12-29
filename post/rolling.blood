@@ -62,6 +62,7 @@ struct ChoiceSlice {
     packets:Vec<ChoiceBatch> = [],tasks:Vec<u64> = [],hits:[u64;6]=[0u64;6]
 }
 struct StreamEval {
+    ue:Vec<Vec<u16>> = []
     exam:bool=false
     hold:ChoiceBatch, language:Vec<ChoiceBatch>,science:Vec<ChoiceSlice>
     full_choices:Vec<ChoiceSlice> = [], full_wiki:Vec<ChoiceBatch> = []
@@ -269,7 +270,7 @@ fn rebase_window(mut w:StreamEval,mut st:TuneState,q:Probe) fails {Problem} {
     w.snapshot=.Some(st.step)
     if w.ticks==0 {
         w.first=st.step;w.ticks=1
-        if st.rolling is .Some(prior) && prior.dev.len()==WATCH_NAMES.len() {
+        if st.rolling is .Some(prior) && prior.dev.len()==ROLLING_METRICS {
             w.first=prior.first;w.ticks=prior.tick+1u64
             w.reviewed=prior.generated;w.spent=prior.spent
         }

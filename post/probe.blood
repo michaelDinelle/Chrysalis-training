@@ -16,6 +16,7 @@ struct Signals {
 struct Language {tokens:u64=0,hits:u64=0,nll:f64=0.0}
 @derive(std.Json)
 struct Probe {
+    ue:Option<UEScore> = .None
     ordinal:u64,step:u64,examples:u64,slots:u64,at:f64
     elapsed:f64=0.0,task:str="",done:u64=0,total:u64=0,finished:bool=false
     wiki:Language=Language {},scores:Vec<Result> = []
@@ -192,6 +193,10 @@ fn task_plan() -> Vec<TaskPlan> {
             dev:sizes[j],official:0,
             denominator:if j<2 {"input slots"}else if j==2 {"questions"}else{"reference continuations"}})
     }
+    for (i,key,n) in [(15u64,"ue_2026_10_bpb",7500u64),(16u64,"ue_2026_10_code_bpb",2000u64)] {
+        tasks.push(TaskPlan {task:key.clone(),name:WATCH_NAMES[i].clone(),kind:"likelihood",unit:metric_unit(i),
+            input:"test/content",protocol:"UncheatableEval-2026-10",score:"category-mean-bpb",dev:n,official:0,denominator:"documents"})
+    }
     tasks.push(TaskPlan {task:"val_bpb",name:"Validation loss",kind:"likelihood",unit:"BPB",
         input:"data/eval.bin",protocol:"CVE3",score:"equal-source",dev:HOLDOUT_ROWS,official:0,denominator:"rows"})
     tasks.push(TaskPlan {task:"follow",name:"Instruction following",kind:"generation",unit:"%",
@@ -249,6 +254,10 @@ fn measure_snapshot(t:Lexicon,out:str,mut st:TuneState,plan:EvaluationPlan,data:
             for n in q.diagnostics {fields.push(compact_number(n))}
             fresh_text("$out/scores",std.text.join(fields,"\t"))?
         }else{
+            probe_tick(out,mut st,mut q,"UncheatableEval",0,7500)?
+            let start=now()
+            q.ue=.Some(ue_reduce(ue_score(w.ue)?)?)
+            q.diagnostic_s+=now()-start
             rebase_window(mut w,mut st,q)?
         }
     }

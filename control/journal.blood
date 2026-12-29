@@ -35,7 +35,7 @@ fn append_trace(mut t:Journal,owner:str,id:str,chunk:str) fails {Problem} {
                 if r.rolling is .Some(v) && v.complete && !t.points.is_empty() {
                     let i=t.points.len()-1u64
                     if t.points[i].step==q.step && t.points[i].positions==q.slots && t.points[i].seen==r.seen {
-                        check(v.anchor==.Some(q.step) && v.oldest==q.step && v.dev.len()==WATCH_NAMES.len() &&
+                        check(v.anchor==.Some(q.step) && v.oldest==q.step && v.dev.len()==ROLLING_METRICS &&
                             v.changed==ALL_LIVE && r.step==q.step && r.slots==q.slots,
                             "Misaligned checkpoint observation")?
                         t.points[i].rolling=.Some(v.clone())

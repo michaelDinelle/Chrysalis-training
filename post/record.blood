@@ -7,7 +7,6 @@ const POST_COLS:str="targets\texamples\trollouts\trewarded\tmixed_groups\tgsm8k_
 const POST_FIELDS:u64=22
 @derive(std.Json)
 struct PostRecord {
-    ue:Option<UEScore> = .None
     // A cleared checkpoint cell preserves the measurement but releases its weights.
     retired:bool=false
     caps:Vec<CapScore> = [],dialogue:Vec<DialoguePoint> = []
@@ -307,7 +306,6 @@ fn training_mix(s:TuneState) -> TrainingMix {
 }
 @derive(std.Json)
 struct PostView {
-    ue:Option<UEScore> = .None,ueName:str=""
     caps:Vec<CapScore> = [],dialogue:Vec<DialoguePoint> = []
     follow:Vec<InstructionScore> = [],mix:TrainingMix=TrainingMix {}
     planned:Vec<u64> = [],paused:bool=false,
@@ -416,7 +414,7 @@ fn post_view(root:str,b:Book,view:str) -> Vec<PostView> needs {std.sys.Fs} {
         let key=identity("$root/runs/$id")
         let paired:Vec<f64> = []
         for r in p.peer {paired.push(observed(r))}
-        list.push(PostView {ue:p.ue.clone(),ueName:ue_name(p.state),state:p.state.clone(),caps:p.caps.clone(),dialogue:p.dialogue.clone(),follow:p.follow.clone(),scores:p.scores.clone(),paired:move paired,checks:p.checks.clone(),validation:p.validation.clone(),wiki:p.wiki.clone(),frozen:p.frozen.clone(),name:id.clone(),title:"Chrysalis · ${p.state.stage}",
+        list.push(PostView {state:p.state.clone(),caps:p.caps.clone(),dialogue:p.dialogue.clone(),follow:p.follow.clone(),scores:p.scores.clone(),paired:move paired,checks:p.checks.clone(),validation:p.validation.clone(),wiki:p.wiki.clone(),frozen:p.frozen.clone(),name:id.clone(),title:"Chrysalis · ${p.state.stage}",
             rate:p.rate,deletionKey:if key!="" {key.clone()}else{b.key.clone()}})
     }
     for i in 0..list.len() {
@@ -667,11 +665,14 @@ fn report_line(owner:TuneState,q:Probe) -> str {
 fn post_lines(p:PostRecord,observe:bool,ue:bool) -> str {
     let s=post_line(p)
     if observe {s.push(language_line(p.wiki))}
-    if ue {s.push(ue_line(p.ue))}
     let end=if ue {"\t-\t-\n"}else{"\n"}
-    s.push("\n")
+    s.push(end)
     for v in p.validation {s.push(holdout_line(p.state,v));s.push(end)}
-    for q in p.checks {s.push(report_line(p.state,q));s.push(end)}
+    for q in p.checks {
+        s.push(report_line(p.state,q))
+        if ue {s.push(ue_line(q.ue))}
+        s.push("\n")
+    }
     for q in p.follow {s.push(instruction_line(p.state,q));s.push(end)}
     for q in p.caps {s.push(cap_line(p.state,q));s.push(end)}
     for q in p.dialogue {s.push(dialogue_line(p.state,q));s.push(end)}
@@ -692,6 +693,9 @@ fn validate_point(p:PostRecord,q:Probe) fails {Problem} {
         (q.diagnostics.len()==5 && q.diagnostic_s>0.0 && finite(q.diagnostic_s)),"Partial checkpoint metrics")?
     for i in 0..q.diagnostics.len() {
         check(finite(q.diagnostics[i]) && (i==0 || q.diagnostics[i]>0.0),"Invalid checkpoint measurement")?
+    }
+    if q.ue is .Some(v) {
+        check(finite(v.overall) && v.overall>0.0 && finite(v.code) && v.code>0.0,"Invalid UncheatableEval pair")?
     }
     if !p.checks.is_empty() {
         let last:view Probe=p.checks[p.checks.len()-1u64]
@@ -749,7 +753,12 @@ fn attach_results(root:str,dir:str,mut p:PostRecord) needs {std.sys.Fs} fails {P
     let events=eval_events(dir)?
     if fitted(kind) {
         let ue="$dir/ue-2026-10.nats"
-        if has(ue) {p.ue=.Some(ue_evidence(ue)?)}
+        if has(ue) {
+            let i=checks_for(p.state.recipe)-1u64
+            check(events.len()==i+1u64 && events[i].step==p.state.step && events[i].slots==p.state.slots &&
+                events[i].ue.is_none(),"Ambiguous UncheatableEval evidence")?
+            events[i].ue=.Some(ue_evidence(ue)?)
+        }
         for i in 0..events.len() {
             if !events[i].diagnostics.is_empty() {continue}
             let checkpoint=observation_path(dir,p.state,events[i])

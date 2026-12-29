@@ -312,6 +312,7 @@ test "all development checks complete without a weight update or an official ans
             let next=1u64
             let held=validation_prefix(root)?
             let panels=live_panels(t,"$root/.cache/post",held.view_of())?
+            panels.ue=ue_inputs(t,root)?
             tune_log(path,mut s)?
             checkpoint_eval(t,path,mut s,mut next,held.view_of(),mut panels)?
             assert next==1
@@ -330,7 +331,7 @@ test "all development checks complete without a weight update or an official ans
             assert records.len()==1 && next==2 && s.evaluation.is_none()
             let p:view Probe=records[0]
             assert p.scores.len()==8 && p.scores[0].n==224 && p.scores[1].n==181
-            assert p.diagnostics.len()==5 && p.diagnostics[0]==0.125
+            assert p.diagnostics.len()==5 && p.diagnostics[0]==0.125 && p.ue.is_some()
             assert p.wiki.nll==3.0 && p.wiki.hits==0 && p.wiki.tokens>100000
             assert s.step==200 && s.seen==500 && s.targets==810000 && s.samples==0
             assert !has("$path/measurements") && !has("$path/scores")
@@ -348,9 +349,11 @@ test "all development checks complete without a weight update or an official ans
             let retry=marker.state.clone()
             retry.rolling=.None
             let clean=live_panels(t,"$root/.cache/post",held.view_of())?
+            clean.ue=panels.ue.clone()
             finish_recovery(scratch,t,held.view_of(),mut retry,marker,mut clean,5)?
             assert retry.step==200 && retry.seen==500 && retry.targets==s.targets
             assert eval_events(scratch)?.len()==1 && clean.reviewed==405
+            assert ue_line(eval_events(scratch)?[0].ue)==ue_line(p.ue)
             let .Some(refreshed)=retry.rolling else {assert false;return}
             assert refreshed.period==4 && refreshed.complete && refreshed.dev==full.dev
             assert refreshed.math_current==405 && refreshed.oldest==200 && refreshed.bpb==full.bpb
@@ -701,7 +704,8 @@ test "ten fresh target crossings round trip in the ledger, never change hour ran
     assert r.post[0].checks[2].diagnostics[0]== -0.025 && r.post[0].checks[8].diagnostics[0]==0.0
     assert try {let _=parse_table(std.text.replace(rows,"\t1.12\t1.22\t","\t\t1.22\t"))?;false} catch {_=>true}
     let with_ue=r.clone()
-    with_ue.post[0].ue=.Some(UEScore {overall:1.125,code:0.875})
+    with_ue.post[0].checks[2].ue=.Some(UEScore {overall:1.25,code:0.98})
+    with_ue.post[0].checks[9].ue=.Some(UEScore {overall:1.125,code:0.875})
     let extended=dump(with_ue)
     let scored=parse_table(extended)?
     assert dump(scored)==extended && graph(scored)==before
@@ -711,6 +715,9 @@ test "ten fresh target crossings round trip in the ledger, never change hour ran
     assert std.text.contains(table,"1.125") && std.text.contains(table,"0.875")
     assert ue_readme(scored,table)?==table && ue_readme(r,table)?==stub
     assert !std.text.contains(table,"compute.svg")
+    let checks=scored.post[0].checks.clone()
+    assert checks[2].ue.is_some() && checks[8].ue.is_none() && checks[9].ue.is_some()
+    assert checks[8].diagnostics.len()==5 && checks[9].diagnostics.is_empty()
     let chart_book=scored.clone()
     chart_book.post[0].state.id=I_BASE
     assert std.text.contains(ue_readme(chart_book,stub)?,"post/compute.svg")
@@ -718,7 +725,7 @@ test "ten fresh target crossings round trip in the ledger, never change hour ran
     assert std.text.contains(plot,"0.8750 BPB") && std.text.contains(plot,"391M parameters")
     assert std.text.contains(plot,"20B training tokens") && !std.text.contains(plot,"20B base")
     assert (v1_compute(34265)-0.000012102497228117333).abs()<1e-15
-    chart_book.post[0].ue=.None
+    chart_book.post[0].checks[9].ue=.None
     assert !std.text.contains(ue_chart(chart_book),"0.8750 BPB")
     assert ue_readme(chart_book,table)?==stub
     assert replay_point(r.post[0],250)?.step==6900
@@ -1275,12 +1282,12 @@ test "one protocol covers ten text milestones, four post-training checks and dis
     assert try {let _=evaluation_plan("bench","greedy",0)?;false} catch {_=>true}
     assert try {let _=evaluation_plan("unknown","frozen",0)?;false} catch {_=>true}
     let tasks=task_plan()
-    assert tasks.len()==17
+    assert tasks.len()==19
     let questions=0u64
     for i in 0..tasks.len() {
         let entry:view TaskPlan=tasks[i]
         for j in 0..i {assert tasks[j].task!=entry.task}
-        if i<15 {assert entry.name==WATCH_NAMES[i] && entry.unit==metric_unit(i)}
+        if i<WATCH_NAMES.len() {assert entry.name==WATCH_NAMES[i] && entry.unit==metric_unit(i)}
         if i>=8 {assert entry.official==0;continue}
         assert entry.task==SUITE[i] && entry.official==EXAM_N[i]
         if i<2 {
@@ -1290,7 +1297,7 @@ test "one protocol covers ten text milestones, four post-training checks and dis
         }
         questions+=entry.dev
     }
-    assert questions==5346 && tasks[10].dev==91037 && tasks[15].dev==640 && tasks[16].dev==512
+    assert questions==5346 && tasks[10].dev==91037 && tasks[15].dev==7500 && tasks[16].dev==2000 && tasks[17].dev==640 && tasks[18].dev==512
 }
 
 test "rollout budgets and displayed sources come from the model recipe" {

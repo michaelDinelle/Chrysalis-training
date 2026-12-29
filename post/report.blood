@@ -281,7 +281,7 @@ fn ue_readme(b:Book,s:str) -> str fails {Problem} {
         "![Chrysalis V1 and Prime Intellect’s reference models at their estimated pretraining compute](post/compute.svg)\n\nChrysalis scored all 2,000 public code files. [Prime Intellect](https://www.primeintellect.ai/pretraining) scored a filtered subset of 894, so the losses are not directly comparable. The blue curve tracks INTELLECT-5-mini.\n\n"
     }else{""}
     for p in b.post {
-        if p.ue is .Some(v) {
+        if final_ue(p) is .Some(v) {
             if table=="" {table="\n### UncheatableEval · October 2026\n\n${plot}**Public set** · 7,500 documents · Lower BPB is better.\n\n| Checkpoint | Overall BPB ↓ | Code BPB ↓ |\n|---|---:|---:|\n"}
             table.push("| ${ue_name(p.state)} | ${fix(v.overall,6)} | ${fix(v.code,6)} |\n")
         }

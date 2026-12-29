@@ -6,8 +6,10 @@ const SUITE:[str;8]=["gsm8k","math500","arc_challenge","sciq","arc_easy","winogr
 const EXAM_N:[u64;8]=[1319u64,500,1172,1000,2376,1267,10042,1838]
 const DEV_MATH:[u64;2]=[224u64,181u64]
 const DEV_N:[u64;6]=[299u64,1000,570,1024,1024,1024]
-const WATCH_NAMES:[str;15]=["GSM8K","MATH","ARC-Challenge","SciQ","ARC-Easy","WinoGrande","HellaSwag","PIQA","WikiText-103 loss","WikiText-103 token accuracy","CORE","MMLU BPB","GSM8K BPB","MATH BPB","HumanEval BPB"]
-const DISPLAY_ORDER:[u64;15]=[10u64,0,1,2,3,4,5,6,7,8,9,11,12,13,14]
+// The rolling wire format is fixed. Additional checkpoint metrics are sparse.
+const ROLLING_METRICS:u64=15
+const WATCH_NAMES:[str;17]=["GSM8K","MATH","ARC-Challenge","SciQ","ARC-Easy","WinoGrande","HellaSwag","PIQA","WikiText-103 loss","WikiText-103 token accuracy","CORE","MMLU BPB","GSM8K BPB","MATH BPB","HumanEval BPB","UncheatableEval","UncheatableEval Code"]
+const DISPLAY_ORDER:[u64;17]=[10u64,0,1,2,3,4,5,6,7,8,9,11,12,13,14,15,16]
 fn metric_unit(i:u64) -> str {if i==8 {"nats / token"}else if i==10 {"centered"}else if i>10 {"BPB"}else{"%"}}
 fn metric_digits(i:u64) -> u64 {if i>=10 {5u64}else if i==8 {3u64}else{2u64}}
 const WIKI_SLOTS:u64=131072
@@ -15,7 +17,7 @@ const CORE_TASKS:u64=22
 const CORE_ITEMS:u64=91037
 const HOLDOUT_SOURCES:u64=20
 const HOLDOUT_ROWS:u64=640
-const ALL_LIVE:u64=32767
+const ALL_LIVE:u64=(1u64<<ROLLING_METRICS)-1u64
 
 fn normalized_task(name:str) -> bool {name=="arc_challenge" || name=="hellaswag"}
 fn question_count(i:u64,official:bool) -> u64 {

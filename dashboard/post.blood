@@ -1,19 +1,5 @@
 namespace board
 
-fn ue_table(state:std.json.DocNode) -> str {
-    let .Some(rows)=state.get("post") else {return ""}
-    let body=""
-    for i in 0..rows.len() {
-        let .Some(p)=rows.at(rows.len()-1u64-i) else {continue}
-        let .Some(v)=p.get("ue") else {continue}
-        let a=num(v,"overall");let b=num(v,"code")
-        if !ok(a) || !ok(b) {continue}
-        body.push("<tr><td>${text(p,"ueName")}</td><td>${fixed(a,6)}</td><td>${fixed(b,6)}</td></tr>")
-    }
-    if body=="" {return ""}
-    "<section class='panel results checktable'><div class='heading'><h3>UncheatableEval · October 2026</h3><span class='caption push'>Public set · lower is better</span></div><div class='scroll'><table><thead><tr><th>Checkpoint</th><th>Overall BPB ↓</th><th>Code BPB ↓</th></tr></thead><tbody>$body</tbody></table></div></section>"
-}
-
 fn stage_name(key:str) -> str {
     match key {
         "base"=>"Release pretraining"
