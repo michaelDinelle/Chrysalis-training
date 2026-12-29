@@ -175,7 +175,7 @@ fn benchmark_history(b:Book,last:u64) -> str {
     let count=0u64
     for p in b.post {if p.state.stage=="bench" {count+=1}}
     if count<2 {return ""}
-    let out="\n\n<details>\n<summary><strong>Earlier frozen comparisons</strong></summary>\n\n"
+    let out="\n\n### Earlier frozen comparisons\n\n"
     out.push("Each comparison uses one checkpoint on all eight tasks. The development curves and public tests use separate splits.\n")
     for i in 0..last {
         let q:view PostRecord=b.post[i]
@@ -200,8 +200,7 @@ fn benchmark_history(b:Book,last:u64) -> str {
             out.push(" |\n")
         }
     }
-    out.push("\n</details>")
-    out
+    std.text.strip_suffix(out,"\n") ?? out.clone()
 }
 fn draw_accuracy(table:Vec<Result>,i:u64) -> str {
     if table.is_empty() {return "—"}
@@ -214,8 +213,7 @@ fn public_table(b:Book) -> str {
     if j==NONE {return "The public comparison is pending. Development runs stay separate."}
     let release:view PostRecord=b.post[j]
     let paired=release.peer.len()==8
-    let out="![GSM8K, one greedy answer per question](post/math.svg)\n\n![ARC-Challenge and MATH-500](post/science.svg)\n\n![SciQ, ARC-Easy and WinoGrande](post/general.svg)\n\n"
-    out.push("<details>\n<summary><strong>Exact scores, independent rerun and checkpoint</strong></summary>\n\n")
+    let out="### Exact scores, independent rerun and checkpoint\n\n"
     out.push("The charts use published comparison scores. ")
     if paired {out.push("The table also includes our run of Superintelligence 1 (SI 1) on the same 19,514 questions. The gap is Chrysalis minus our SI 1 measurement, in percentage points.\n\n")}
     else {out.push("A dash means no independent reference measurement is available.\n\n")}
@@ -246,7 +244,6 @@ fn public_table(b:Book) -> str {
         out.push("\n\nPretraining used **20B eligible targets** across ${base.slots} raw slots and ${base.step*V1_BATCH} model positions. ")
         out.push("Grouped targets share positions. The token budget alone does not establish equal training compute.")
     }
-    out.push("\n\n</details>")
     out.push(benchmark_history(b,j))
     out
 }
