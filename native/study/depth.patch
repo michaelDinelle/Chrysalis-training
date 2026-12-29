@@ -1,0 +1,167 @@
+--- a/state.cuh
++++ b/state.cuh
+@@ -42,7 +42,9 @@
+ using B=__nv_bfloat16;
+ using Stream=cudaStream_t;
+ using I64=int64_t;
+-constexpr int D=256,H=4,K=128,V=65536,L=8,E=128,A=3,FH=240,Width=32768;
++constexpr int D=256,H=4,K=128,V=65536,L=CH_DEPTH,E=128,A=3,FH=240,Width=32768;
++static_assert(L==4 || L==8 || L==12 || L==16, "unsupported study geometry");
++constexpr int Units=L/4;
+ constexpr int Positions=262144, MaxLen=16384, Big=5*V;
+ constexpr float Scale=.08838834764831844f;
+ void require(bool ok,const string& why){if(!ok)throw std::runtime_error(why);}
+@@ -202,12 +204,13 @@
+         linear("head",V,D,Adam,1,1,false);
+         linear("pointer",D,D,Pointer);add("pointer.sink",{K},PtrNoDecay);add("pointer.gain",{},PtrNoDecay);
+         add("bigram.table",{Big,D},Bigrams);add("bigram.lam",{},NoDecay);
+-        require(entries.size()==469&&size==390734174,"V1 tensor count mismatch");
++        // Shared embeddings, head, pointer and bigrams plus four-block units.
++        require(entries.size()==13+228*Units && size==117573250+136580462*Units,"depth tensor count mismatch");
+     }
+     bool train=false;
+     void init(bool training,bool post=false){
+         schema();train=training;
+-        store.init((training?size_t(5700):size_t(1890))<<20);
++        store.init(size_t(training ? 1640+1880*Units : 540+556*Units)<<20);
+         for(auto* p:ordered){
+             auto& a=*p;
+             if(a.index)a.ids=store.get<I64>(a.n);
+@@ -258,7 +261,7 @@
+         std::sort(spans.begin(),spans.end());size_t next=0;
+         for(auto [b,e]:spans){require(next==b,"overlapping or missing weights");next=e;}
+         require(8+bytes+next==fs::file_size(file),"unclaimed weights");
+-        for(int i:{3,7}){auto map=download((*this)["blocks."+std::to_string(i)+".mix.mome.row_of"].ids,V,s);
++        for(int i=3;i<L;i+=4){auto map=download((*this)["blocks."+std::to_string(i)+".mix.mome.row_of"].ids,V,s);
+             for(auto id:map)require(id>=0&&id<32768,"invalid MoME mapping");}
+     }
+     void sync(Stream);
+@@ -286,18 +289,26 @@
+     I64 *limits=nullptr,*index=nullptr,*offset=nullptr;
+     bool train=false;
+     string trace;
++    int replay=0;
++    size_t path_end=0;
+     void init(bool training,bool post=false,int rows=Width){
++        const auto remat=getenv1("CH_DEPTH_REPLAY");
++        require(remat.empty() || remat=="0" || remat=="4","expected zero or four replayed layers");
++        replay=remat.empty() ? (L==16 ? 4 : 0) : (remat=="4" ? 4 : 0);
++        require(replay<L,"must retain at least one block unit");
+         CUDA1(cudaStreamCreateWithFlags(&s,cudaStreamNonBlocking));
+         CUDA1(cublasLtCreate(&lt));
+         CUDA1(cublasCreate(&blas));CUDA1(cublasSetStream(blas,s));
+         p.init(training,post);
+-        permanent.init(size_t(240)<<20);
++        permanent.init(size_t(112+64*Units)<<20);
+         work=permanent.get<char>(32u<<20);CUDA1(cublasSetWorkspace(blas,work,32u<<20));
+         x=permanent.get<int>(rows*8);pos=permanent.get<int>(rows);cu=permanent.get<int>(rows+1);
+         y=permanent.get<int>(rows*8);pick=permanent.get<int>(rows);prefix=permanent.get<int>(V);
+         limits=permanent.get<I64>(rows+1);index=permanent.get<I64>(rows*2);offset=permanent.get<I64>(rows+1);
+-        tmp.init(size_t(training?5400:3600)<<20);
+-        slots.init(size_t(training?10240:1230)<<20);
++        // MiB ceilings cover the largest warm-up backward pass and the full
++        // readout. Arena::get checks every allocation against its own limit.
++        tmp.init(size_t(training ? 4608 : 3600)<<20);
++        slots.init(size_t(training ? 560+992*(L-replay)+32*replay : 1024+128*Units)<<20);
+     }
+     ~Context(){
+         for(auto [_,v]:plans)attention_destroy(v);
+--- a/seed.cu
++++ b/seed.cu
+@@ -39,6 +39,9 @@
+     vector<int64_t> map(row.begin()+64,row.end());
+     for(auto i:map)require(i>=0&&i<32768,"bad vocabulary row");
+     Generator gen;
++    const auto seed=getenv1("CH_DEPTH_SEED");
++    require(seed=="0" || seed=="1","expected explicit initialization seed 0 or 1");
++    gen.rng.seed(seed=="1"?1:0);
+     for(Param* entry:p.ordered){
+         auto& a=*entry;
+         const auto& k=a.name;
+@@ -66,7 +69,7 @@
+         else if(k=="pointer.qk"||a.rule==Memory)gen.fill(u,std::sqrt(3./D));
+         else if(a.project){
+             gen.fill(u,1./std::sqrt(double(a.c)));
+-            bool full=k.find("blocks.3.")==0||k.find("blocks.7.")==0;
++            bool full=k.rfind("blocks.",0)==0 && std::stoi(k.substr(7))%4==3;
+             if(full&&(ends(k,".mix.qkv.weight")||ends(k,".mix.o.weight"))){
+                 float factor=float(std::sqrt(3.*a.c/D)/2.);
+                 for(float& v:u)v*=factor;
+--- a/checkpoint.cuh
++++ b/checkpoint.cuh
+@@ -72,7 +72,7 @@
+     std::ofstream description;
+     description.exceptions(std::ios::failbit|std::ios::badbit);
+     description.open(dir/"meta.json");
+-    description<<"{\"step\":"<<meta[0]<<",\"tokens_seen\":"<<meta[2]<<",\"config\":{\"d\":256,\"layers\":8,\"d_ff\":640},"
++    description<<"{\"step\":"<<meta[0]<<",\"tokens_seen\":"<<meta[2]<<",\"config\":{\"d\":256,\"layers\":"<<L<<",\"d_ff\":640},"
+                <<"\"train_ns\":"<<meta[1]<<",\"targets\":"<<meta[3]<<",\"bag_updates\":"<<meta[4]<<"}\n";
+     description.close();
+ }
+@@ -85,7 +85,7 @@
+         auto* v=json_object_object_get(obj,k);if(!v)return 0;
+         int64_t n=json_object_get_int64(v);require(n>=0,"bad checkpoint counters");return uint64_t(n);
+     };
+-    require(val(cfg,"layers")==8&&val(cfg,"d")==D&&val(cfg,"d_ff")==640,"wrong checkpoint geometry");
++    require(val(cfg,"layers")==L&&val(cfg,"d")==D&&val(cfg,"d_ff")==640,"wrong checkpoint geometry");
+     Counters meta{val(doc.get(),"step"),val(doc.get(),"train_ns"),val(doc.get(),"tokens_seen"),
+                   val(doc.get(),"targets"),val(doc.get(),"bag_updates")};
+     require(meta[0]>0&&meta[2]>0,"empty V1 checkpoint");
+--- a/engine.cu
++++ b/engine.cu
+@@ -319,6 +319,15 @@
+         fs::rename(output.string()+".pending",output);
+     });
+ }
++// Private test instrumentation. Peaks are actual bytes requested, not
++// the size of each reserved arena. Sample after each stage, before teardown.
++int ch_depth_stats(uint64_t* x,size_t n){
++    return guard([=]{
++        require(active&&n==6,"depth probe");
++        auto& c=*active;
++        x[0]=L;x[1]=c.p.size;x[2]=c.p.store.peak;x[3]=c.permanent.peak;x[4]=c.tmp.peak;x[5]=c.slots.peak;
++    });
++}
+ int ch_close(){active.reset();return 0;}
+ }
+ }
+--- a/model.cuh
++++ b/model.cuh
+@@ -31,7 +31,7 @@
+         B* x=n2.forward(c,t+"n2.",res.read2);
+         auto* dest=path+(i+1)*n*2*D;
+         if(i%2){
+-            float* a=moe.forward(c,t+"mlp.",x,c.train&&history?history+micro*(n/4)*E:nullptr);
++            float* a=moe.forward(c,t+"mlp.",x,c.train&&history&&micro>=0?history+micro*(n/4)*E:nullptr);
+             c.sample(t+"mlp",a,n*D);
+             experts=c.slots.get<float>(n*D);
+             canon<<<n,D,0,c.s>>>(a,c.pos,c[t+"canon.w"].w,experts,n,D,0);
+@@ -75,10 +75,10 @@
+         if(width==8)input_rows<8><<<n,D,0,s>>>(x,pos,emb.eff,big.b,p["bigram.lam"].w,path,n);
+         else input_rows<1><<<n,D,0,s>>>(x,pos,emb.eff,big.b,p["bigram.lam"].w,path,n);
+         sample("src0",path,n*2*D);
+-        size_t start=slots.at;
++        path_end=slots.at;
+         for(int i=0;i<L;i++){
+             layers[i].forward(*this,i,path,phases,micro);
+-            if(!train)slots.at=start;
++            if(!train||i<replay)slots.at=path_end;
+         }
+         end.saved=train?slots.get<float>(n*(L+1)*6):nullptr;
+         end.lse=slots.get<float>(n*4);pair=slots.get<float>(n*2*D);
+--- a/depth_grad.cuh
++++ b/depth_grad.cuh
+@@ -179,6 +179,13 @@
+     }
+     for(int i=L-1;i>=0;i--){
+         Scope temp(tmp);
++        // All later layers are finished. Rebuild only this layer from
++        // the saved residual path. A negative micro suppresses router
++        // history and load updates, which must occur exactly once.
++        if(i<replay){
++            slots.at=path_end;
++            layers[i].forward(*this,i,path,phases,-1);
++        }
+         Layer& u=layers[i];auto& h=u.res;
+         string t="blocks."+std::to_string(i)+".";
+         const B* delta=grads+(i+1)*n*2*D;

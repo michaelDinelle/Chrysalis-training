@@ -1,0 +1,32 @@
+namespace lab
+
+// Linked only into an isolated test worker. Use the production scheduler,
+// masks and immutable packs. The worker's cwd owns only disposable plans.
+pub fn depth_plan() -> u8 needs {Post,std.sys.Stdio,std.sys.Env} {
+    try {
+        let target=std.num.parse_u64(std.sys.Env.var("DEPTH_TARGETS") ?? "") ?? 0u64
+        check(target==2000000000 || target==4000000000 || target==8000000000 || target==TEXT_BUDGET,"Unexpected target budget")?
+        let seen=0u64;let step=0u64;let bags=0u64;let next=1u64
+        let info=[0u64;4];let phases=[0u64;4]
+        while seen<target {
+            let a=v1_step(step,text_progress(seen,target),1.0)
+            check(Post.dry(step.to_i32(),a.phase.to_i32(),a.window,target,mut info)==0,"Dry-run sampler failed at $step")?
+            step+=1
+            if a.phase==0 {bags+=1}
+            check(info[0]>0 && info[1]==seen+info[0] && info[1]<=target && info[2]==(step+7u64*bags)*V1_BATCH && info[3]==step*V1_BATCH,"Inconsistent batch")?
+            seen=info[1]
+            phases[a.phase]+=info[0]
+            if seen>=target/4u64*next {
+                log_line("crossing $next step=$step targets=$seen phase=${a.phase}")?
+                next+=1
+            }
+        }
+        check(next==5 && phases[3]>0,"Missing crossing or phase")?
+        check(Post.dry(step.to_i32(),4,0,target,mut info)==0,"Invalid sampler cursor or incomplete source reserve")?
+        log_line("targets=$seen raw=${info[2]} positions=${info[3]} grouped=${phases[0]} individual=${seen-phases[0]} updates=$step")?
+        0u8
+    } catch {
+        Problem.Invalid {msg}=>{std.sys.Stdio.eprintln(msg);2u8}
+        std.sys.IoError {kind,path}=>{std.sys.Stdio.eprintln("Study I/O $path · $kind");1u8}
+    }
+}

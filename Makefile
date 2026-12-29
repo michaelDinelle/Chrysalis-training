@@ -173,3 +173,30 @@ scale-kit: $(KIT)/libchcuda.so
 	find .cache/post/omissions -mindepth 2 -maxdepth 2 -type f -name '*.bin' -printf '%P\n' | LC_ALL=C sort >$(KIT)/pools
 	test "$$(wc -l <$(KIT)/pools)" = 72
 	cp $(STUDY)/scale_test.sh $(KIT)/smoke.sh
+
+# Depth study. Only patch private build copies, never the V1 reference.
+DEPTH := $(FIRST)/depth
+# Link the exact support objects of the provisioned V1 build. Avoid running
+# the release build recipes (or replacing them) on a migrated checkout.
+DEPTH_OBJS := $(foreach f,$(AB_OBJS),$(abspath $(f)))
+DEPTH_FLAGS := $(V1NV) -Xcompiler=-mavx2,-mfma -I"$(CH_REFERENCE_PREFIX)/lib/python3.12/site-packages/torch/include"
+$(DEPTH)/patched: $(STUDY)/depth.patch $(wildcard v1/*.cuh v1/*.h v1/*.cu) Makefile
+	mkdir -p $(DEPTH)
+	cp v1/*.{cuh,h,cu} $(DEPTH)/
+	patch --fuzz=0 -s -d $(DEPTH) -p1 < $<
+	touch $@
+$(DEPTH)/%/engine.o: $(DEPTH)/patched $(abspath $(FIRST)/fla/fla.h)
+	mkdir -p $(@D)
+	$(NVCC) $(DEPTH_FLAGS) -DCH_DEPTH=$* -I$(DEPTH) -c $(DEPTH)/engine.cu -o $@
+$(DEPTH)/%/libchcuda.so: $(DEPTH)/%/engine.o $(DEPTH_OBJS)
+	$(CXX) -shared -Wl,-z,defs -o $@.tmp $^ $(AB_LIBS)
+	mv $@.tmp $@
+$(DEPTH)/check: $(STUDY)/depth_test.cc native/eval.h $(DEPTH)/patched
+	$(CXX) -std=c++17 -O2 -I native -I$(CUDA)/include $< -Llib/v1 -lchcuda -L$(CUDA)/lib64 -lcudart -Wl,-rpath-link,$(CUDA)/lib64 -o $@.tmp
+	mv $@.tmp $@
+.PHONY: depth-build verify-depth-plans verify-depth
+depth-build: $(DEPTH)/check $(foreach l,4 8 12 16,$(DEPTH)/$(l)/libchcuda.so)
+verify-depth-plans:
+	bash $(STUDY)/depth.sh $(DEPTH) plans
+verify-depth: depth-build
+	bash $(STUDY)/depth.sh $(DEPTH)
